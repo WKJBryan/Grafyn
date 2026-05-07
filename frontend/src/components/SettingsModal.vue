@@ -335,6 +335,51 @@
           </button>
         </div>
 
+        <div
+          v-if="!isSetup"
+          class="setting-section"
+        >
+          <label class="setting-label">
+            <span class="label-icon">🧬</span>
+            Personal Twin Export
+          </label>
+          <p class="setting-description">
+            Export canonical atomic notes into separate <code>self</code> and <code>knowledge</code> corpora, plus raw canvas traces as evidence. <code>frontmatter</code> mode only includes notes with an explicit <code>twin_domain</code>.
+          </p>
+          <div class="inline-controls">
+            <select
+              v-model="twinRoutingMode"
+              class="inline-select"
+            >
+              <option value="frontmatter">
+                Frontmatter Routing
+              </option>
+              <option value="heuristic">
+                Heuristic Routing
+              </option>
+            </select>
+            <input
+              v-model="twinBundleName"
+              type="text"
+              class="inline-input"
+              placeholder="Bundle name (optional)"
+            >
+          </div>
+          <button
+            class="action-btn"
+            :disabled="isExportingTwin"
+            @click="handleTwinExport"
+          >
+            {{ isExportingTwin ? 'Exporting Twin Data...' : 'Export Note-Based Twin Data' }}
+          </button>
+          <p
+            v-if="lastTwinExportSummary"
+            class="setting-hint"
+          >
+            {{ lastTwinExportSummary }}
+          </p>
+        </div>
+
         <!-- Feedback Section (non-setup only) -->
         <div
           v-if="!isSetup"
@@ -379,7 +424,7 @@
 <script setup>
 import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
-import { settings as settingsApi, mcp as mcpApi, canvas as canvasApi, isDesktopApp } from '@/api/client'
+import { settings as settingsApi, mcp as mcpApi, canvas as canvasApi, twin as twinApi, isDesktopApp } from '@/api/client'
 import { useToast } from '@/composables/useToast'
 import { useThemeStore } from '@/stores/theme'
 
@@ -417,6 +462,10 @@ const savedTheme = ref('system')
 const llmModel = ref('anthropic/claude-3.5-haiku')
 const smartWebSearch = ref(true)
 const keyValidationState = ref(null) // 'validating' | 'valid' | 'invalid' | null
+const twinRoutingMode = ref('frontmatter')
+const twinBundleName = ref('')
+const isExportingTwin = ref(false)
+const lastTwinExportSummary = ref('')
 
 // LLM model state
 const availableModels = ref([])
@@ -632,6 +681,33 @@ const validateKey = async () => {
   } catch (e) {
     console.error('Failed to validate API key:', e)
     keyValidationState.value = 'invalid'
+  }
+}
+
+const handleTwinExport = async () => {
+  isExportingTwin.value = true
+
+  try {
+    const request = {
+      routing_mode: twinRoutingMode.value
+    }
+
+    if (twinBundleName.value.trim()) {
+      request.bundle_name = twinBundleName.value.trim()
+    }
+
+    const result = await twinApi.exportData(request)
+    const selfCount = result?.self_corpus?.included_notes ?? 0
+    const knowledgeCount = result?.knowledge_corpus?.included_notes ?? 0
+    const evidenceCount = result?.evidence?.count ?? 0
+
+    lastTwinExportSummary.value = `Exported ${selfCount} self notes, ${knowledgeCount} knowledge notes, and ${evidenceCount} evidence traces to ${result.output_dir}`
+    toast.success(`Twin export complete: ${selfCount} self, ${knowledgeCount} knowledge, ${evidenceCount} evidence`, 3500)
+  } catch (e) {
+    console.error('Failed to export twin data:', e)
+    toast.error('Failed to export twin data: ' + e.message)
+  } finally {
+    isExportingTwin.value = false
   }
 }
 
@@ -1225,6 +1301,30 @@ onMounted(() => {
   background: var(--accent-color, #7c3aed);
   color: white;
   border-color: var(--accent-color, #7c3aed);
+}
+
+.inline-controls {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.inline-select,
+.inline-input {
+  border: 1px solid var(--border-color, #e0e0e0);
+  border-radius: 8px;
+  padding: 10px 12px;
+  font-size: 0.9rem;
+  background: var(--bg-primary, #fff);
+  color: var(--text-primary, #1a1a1a);
+}
+
+.inline-select {
+  min-width: 180px;
+}
+
+.inline-input {
+  flex: 1;
 }
 
 /* Dark mode support */

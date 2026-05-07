@@ -228,23 +228,41 @@ pub struct TwinExportRequest {
     pub holdout_percentage: Option<u8>,
     #[serde(default)]
     pub bundle_name: Option<String>,
+    #[serde(default)]
+    pub routing_mode: Option<TwinRoutingMode>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TwinRoutingMode {
+    #[default]
+    Frontmatter,
+    Heuristic,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ExportFileSummary {
     pub path: String,
     pub count: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExportBundle {
-    pub output_dir: String,
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CorpusExportSummary {
     pub train: ExportFileSummary,
     pub eval: ExportFileSummary,
     pub holdout: ExportFileSummary,
+    pub included_notes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportBundle {
+    pub output_dir: String,
+    pub self_corpus: CorpusExportSummary,
+    pub knowledge_corpus: CorpusExportSummary,
+    pub evidence: ExportFileSummary,
     pub manifest_path: String,
-    pub included_records: usize,
-    pub excluded_records: usize,
+    #[serde(default)]
+    pub skipped_counts: HashMap<String, usize>,
 }
 
 pub fn default_record_confidence() -> f32 {

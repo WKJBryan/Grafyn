@@ -408,4 +408,43 @@ describe('CanvasContainer', () => {
     expect(toastSuccess).toHaveBeenCalledWith('Updated preset "Quality"', 2500)
     expect(wrapper.text()).toContain('Updated preset "Quality"')
   })
+
+  it('shows auto-link details after saving the canvas as a note', async () => {
+    getOpenRouterStatus.mockResolvedValue({ has_key: true, is_configured: true })
+    store.saveAsNote.mockResolvedValueOnce({
+      note_id: 'note-1',
+      title: 'Canvas: Session',
+      updated: false,
+      links_created: 2,
+      link_warning: null
+    })
+
+    const wrapper = mountContainer()
+    await flushPromises()
+
+    await wrapper.find('[data-guide="canvas-save-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(store.saveAsNote).toHaveBeenCalled()
+    expect(wrapper.text()).toContain('Saved as "Canvas: Session" and linked 2 notes')
+  })
+
+  it('shows a non-blocking warning when note save succeeds but auto-link discovery warns', async () => {
+    getOpenRouterStatus.mockResolvedValue({ has_key: true, is_configured: true })
+    store.saveAsNote.mockResolvedValueOnce({
+      note_id: 'note-2',
+      title: 'Canvas: Session',
+      updated: false,
+      links_created: 0,
+      link_warning: 'link discovery timed out'
+    })
+
+    const wrapper = mountContainer()
+    await flushPromises()
+
+    await wrapper.find('[data-guide="canvas-save-btn"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('saved, but auto-link discovery hit a warning')
+  })
 })

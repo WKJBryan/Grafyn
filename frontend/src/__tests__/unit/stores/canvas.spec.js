@@ -387,10 +387,13 @@ describe('Canvas Store', () => {
     expect(store.currentSession.debates.map(debate => debate.id)).toEqual(['debate-b'])
   })
 
-  it('recordPreferenceFeedback stores explicit canvas feedback against the current session', async () => {
-    const feedbackSpy = vi.spyOn(apiClient.twin, 'recordCanvasFeedback').mockResolvedValue({
-      trace_event_id: 'evt-1',
-      created_record_ids: ['rec-1']
+  it('saveAsNote preserves the note export metadata returned by the backend', async () => {
+    const exportSpy = vi.spyOn(apiClient.canvas, 'exportToNote').mockResolvedValue({
+      note_id: 'note-1',
+      title: 'Canvas: Session 1',
+      updated: false,
+      links_created: 2,
+      link_warning: null
     })
 
     const store = useCanvasStore()
@@ -400,31 +403,16 @@ describe('Canvas Store', () => {
       debates: []
     }
 
-    const result = await store.recordPreferenceFeedback('tile-1', 'model-a', 'accept', 'This answer matches me')
+    const result = await store.saveAsNote()
 
-    expect(feedbackSpy).toHaveBeenCalledWith('session-1', {
-      feedback_type: 'accept',
-      response: {
-        tile_id: 'tile-1',
-        model_id: 'model-a'
-      },
-      rationale: 'This answer matches me',
-      content: null
+    expect(exportSpy).toHaveBeenCalledWith('session-1')
+    expect(store.currentSession.linked_note_id).toBe('note-1')
+    expect(result).toEqual({
+      note_id: 'note-1',
+      title: 'Canvas: Session 1',
+      updated: false,
+      links_created: 2,
+      link_warning: null
     })
-    expect(result.created_record_ids).toEqual(['rec-1'])
-  })
-
-  it('exportTwinData proxies export requests to the twin API', async () => {
-    const exportSpy = vi.spyOn(apiClient.twin, 'exportData').mockResolvedValue({
-      train: { count: 3 },
-      eval: { count: 1 },
-      holdout: { count: 1 }
-    })
-
-    const store = useCanvasStore()
-    const result = await store.exportTwinData({ eval_percentage: 20 })
-
-    expect(exportSpy).toHaveBeenCalledWith({ eval_percentage: 20 })
-    expect(result.eval.count).toBe(1)
   })
 })

@@ -114,6 +114,39 @@
         placeholder="Tags (comma-separated)"
         @input="handleTagsInput"
       >
+      <select
+        v-model="twinDomain"
+        class="twin-domain-select"
+        @change="handleDirty"
+      >
+        <option value="">
+          Twin Domain: Unset
+        </option>
+        <option value="self">
+          Twin Domain: Self
+        </option>
+        <option value="knowledge">
+          Twin Domain: Knowledge
+        </option>
+      </select>
+    </div>
+
+    <div
+      v-if="canvasProvenance.source || canvasProvenance.sessionId"
+      class="note-properties"
+    >
+      <div
+        v-if="canvasProvenance.source"
+        class="property-chip"
+      >
+        Source: {{ canvasProvenance.source }}
+      </div>
+      <div
+        v-if="canvasProvenance.sessionId"
+        class="property-chip"
+      >
+        Session: {{ canvasProvenance.sessionId }}
+      </div>
     </div>
 
     <!-- Distill Status Message -->
@@ -157,7 +190,15 @@ const props = defineProps({
 const emit = defineEmits(['save', 'delete', 'distill-success', 'close'])
 const toast = useToast()
 
-const localNote = ref({ ...props.note })
+function normalizeNote(note) {
+  return {
+    ...note,
+    tags: Array.isArray(note.tags) ? [...note.tags] : [],
+    properties: { ...(note.properties || {}) }
+  }
+}
+
+const localNote = ref(normalizeNote(props.note))
 const mode = ref('edit')
 const isDirty = ref(false)
 const tagsInput = ref(props.note.tags ? props.note.tags.join(', ') : '')
@@ -169,17 +210,37 @@ const isDiscovering = ref(false)
 const linkCandidates = ref([])
 const linkError = ref(null)
 
+const twinDomain = computed({
+  get: () => localNote.value.properties?.twin_domain || '',
+  set: (value) => {
+    if (!localNote.value.properties) {
+      localNote.value.properties = {}
+    }
+
+    if (value) {
+      localNote.value.properties.twin_domain = value
+    } else {
+      delete localNote.value.properties.twin_domain
+    }
+  }
+})
+
+const canvasProvenance = computed(() => ({
+  source: localNote.value.properties?.source || '',
+  sessionId: localNote.value.properties?.source_session_id || ''
+}))
+
 // Computed: can distill if status is evidence, has canvas-export tag, or source is mcp
 const canDistill = computed(() => {
   const status = localNote.value.frontmatter?.status || localNote.value.status
   const tags = localNote.value.frontmatter?.tags || localNote.value.tags || []
-  const source = localNote.value.frontmatter?.source
+  const source = localNote.value.properties?.source || localNote.value.frontmatter?.source
   return status === 'evidence' || tags.includes('canvas-export') || source === 'mcp'
 })
 
 // Watch for prop changes
 watch(() => props.note, (newNote) => {
-  localNote.value = { ...newNote }
+  localNote.value = normalizeNote(newNote)
   tagsInput.value = newNote.tags ? newNote.tags.join(', ') : ''
   isDirty.value = false
 }, { deep: true })
@@ -260,7 +321,8 @@ function handleSave() {
     content: localNote.value.content,
     status: localNote.value.status,
     tags: localNote.value.tags,
-    note_type: localNote.value.note_type
+    note_type: localNote.value.note_type,
+    properties: localNote.value.properties
   })
   isDirty.value = false
 }
@@ -603,6 +665,7 @@ function handleLinksApplied() {
 
 .editor-footer {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--spacing-md);
   padding: var(--spacing-md);
   border-top: 1px solid var(--bg-tertiary);
@@ -615,6 +678,27 @@ function handleLinksApplied() {
 
 .tags-input {
   flex: 1;
+}
+
+.twin-domain-select {
+  min-width: 190px;
+}
+
+.note-properties {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--spacing-xs);
+  padding: 0 var(--spacing-md) var(--spacing-md);
+}
+
+.property-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 10px;
+  border-radius: 999px;
+  background: var(--bg-tertiary);
+  color: var(--text-secondary);
+  font-size: 0.8125rem;
 }
 
 .distill-mode-select {

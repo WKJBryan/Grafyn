@@ -56,6 +56,7 @@ describe('NoteEditor', () => {
       content: 'Test content',
       status: 'draft',
       tags: ['test', 'sample'],
+      properties: {},
     }
   })
 
@@ -144,6 +145,38 @@ describe('NoteEditor', () => {
 
       const tagsInput = wrapper.find('.tags-input')
       expect(tagsInput.element.value).toBe('')
+    })
+
+    it('renders twin domain select with note-backed properties', () => {
+      wrapper = mount(NoteEditor, {
+        props: {
+          note: {
+            ...mockNote,
+            properties: {
+              twin_domain: 'self'
+            }
+          }
+        },
+      })
+
+      expect(wrapper.find('.twin-domain-select').element.value).toBe('self')
+    })
+
+    it('shows canvas provenance chips when note properties include source metadata', () => {
+      wrapper = mount(NoteEditor, {
+        props: {
+          note: {
+            ...mockNote,
+            properties: {
+              source: 'canvas',
+              source_session_id: 'session-123'
+            }
+          }
+        },
+      })
+
+      expect(wrapper.text()).toContain('Source: canvas')
+      expect(wrapper.text()).toContain('Session: session-123')
     })
   })
 
@@ -461,6 +494,8 @@ describe('NoteEditor', () => {
           content: 'Updated content',
           status: 'draft',
           tags: ['test', 'sample'],
+          note_type: undefined,
+          properties: {},
         },
       ])
     })
@@ -514,6 +549,23 @@ describe('NoteEditor', () => {
 
       // Check that save button is disabled again
       expect(saveButton.attributes('disabled')).toBeDefined()
+    })
+
+    it('persists twin_domain in note properties when saving', async () => {
+      wrapper = mount(NoteEditor, {
+        props: { note: mockNote },
+      })
+
+      await wrapper.find('.twin-domain-select').setValue('knowledge')
+
+      const saveButton = wrapper.findAll('button').find((btn) =>
+        btn.text().includes('Save')
+      )
+      await saveButton.trigger('click')
+
+      expect(wrapper.emitted('save')[0][1].properties).toEqual({
+        twin_domain: 'knowledge'
+      })
     })
   })
 

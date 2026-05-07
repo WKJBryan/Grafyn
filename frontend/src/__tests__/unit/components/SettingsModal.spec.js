@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import SettingsModal from '@/components/SettingsModal.vue'
 
-const { settingsGet, settingsStatus, settingsUpdate, pickVaultFolder, validateOpenRouterKey, getModels, getMcpStatus, themeStore, toast, routerPush } = vi.hoisted(() => ({
+const { settingsGet, settingsStatus, settingsUpdate, pickVaultFolder, validateOpenRouterKey, getModels, getMcpStatus, exportTwinData, themeStore, toast, routerPush } = vi.hoisted(() => ({
   settingsGet: vi.fn(),
   settingsStatus: vi.fn(),
   settingsUpdate: vi.fn(),
@@ -10,12 +10,14 @@ const { settingsGet, settingsStatus, settingsUpdate, pickVaultFolder, validateOp
   validateOpenRouterKey: vi.fn(),
   getModels: vi.fn(),
   getMcpStatus: vi.fn(),
+  exportTwinData: vi.fn(),
   themeStore: {
     setTheme: vi.fn()
   },
   toast: {
     warning: vi.fn(),
-    error: vi.fn()
+    error: vi.fn(),
+    success: vi.fn()
   },
   routerPush: vi.fn()
 }))
@@ -33,6 +35,9 @@ vi.mock('@/api/client', () => ({
   },
   canvas: {
     getModels
+  },
+  twin: {
+    exportData: exportTwinData
   },
   isDesktopApp: () => true
 }))
@@ -63,6 +68,12 @@ describe('SettingsModal', () => {
     settingsStatus.mockResolvedValue({ has_key: true })
     getModels.mockResolvedValue([])
     getMcpStatus.mockResolvedValue({ available: false, config_snippet: '' })
+    exportTwinData.mockResolvedValue({
+      output_dir: 'C:\\TwinExports',
+      self_corpus: { included_notes: 2 },
+      knowledge_corpus: { included_notes: 3 },
+      evidence: { count: 4 }
+    })
     themeStore.setTheme.mockReset()
     window.matchMedia = vi.fn().mockReturnValue({
       matches: false,
@@ -146,5 +157,47 @@ describe('SettingsModal', () => {
 
     expect(themeStore.setTheme).toHaveBeenLastCalledWith('light')
     expect(wrapper.emitted('update:modelValue')?.at(-1)).toEqual([false])
+  })
+
+  it('exports note-based twin data from Settings using frontmatter routing by default', async () => {
+    const wrapper = mount(SettingsModal, {
+      props: {
+        modelValue: true,
+        isSetup: false
+      }
+    })
+
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('Personal Twin Export')
+    expect(wrapper.text()).toContain('Export Note-Based Twin Data')
+
+    await wrapper.findAll('.action-btn')[1].trigger('click')
+    await flushPromises()
+
+    expect(exportTwinData).toHaveBeenCalledWith({ routing_mode: 'frontmatter' })
+    expect(wrapper.text()).toContain('Exported 2 self notes, 3 knowledge notes, and 4 evidence traces')
+    expect(toast.success).toHaveBeenCalledWith('Twin export complete: 2 self, 3 knowledge, 4 evidence', 3500)
+  })
+
+  it('passes the selected routing mode and optional bundle name to twin export', async () => {
+    const wrapper = mount(SettingsModal, {
+      props: {
+        modelValue: true,
+        isSetup: false
+      }
+    })
+
+    await flushPromises()
+
+    await wrapper.find('.inline-select').setValue('heuristic')
+    await wrapper.find('.inline-input').setValue('april-snapshot')
+    await wrapper.findAll('.action-btn')[1].trigger('click')
+    await flushPromises()
+
+    expect(exportTwinData).toHaveBeenCalledWith({
+      routing_mode: 'heuristic',
+      bundle_name: 'april-snapshot'
+    })
   })
 })

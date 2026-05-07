@@ -1,4 +1,5 @@
 use crate::commands::sync_chunk_index_for_note;
+use crate::commands::zettelkasten::auto_discover_and_apply_links;
 use crate::models::canvas::{
     AddModelsRequest, AvailableModel, CanvasSession, CanvasStreamEvent, ContextMode,
     CanvasViewport, Debate, DebateContinueRequest, DebateResponse, DebateRound,
@@ -573,6 +574,22 @@ pub async fn export_to_note(
         }
     }
 
+    let mut note_tags = session.tags.clone();
+    if !note_tags.iter().any(|tag| tag == "canvas-export") {
+        note_tags.push("canvas-export".to_string());
+    }
+
+    let note_properties = HashMap::from([
+        (
+            "source".to_string(),
+            serde_json::Value::String("canvas".to_string()),
+        ),
+        (
+            "source_session_id".to_string(),
+            serde_json::Value::String(session_id.clone()),
+        ),
+    ]);
+
     // Create note via knowledge store
     let mut ks = state.knowledge_store.write().await;
 
@@ -580,8 +597,8 @@ pub async fn export_to_note(
         title: session.title.clone(),
         content,
         status: NoteStatus::Evidence,
-        tags: session.tags.clone(),
-        properties: HashMap::new(),
+        tags: note_tags,
+        properties: note_properties,
     }).map_err(|e| e.to_string())?;
 
     drop(ks);
@@ -605,6 +622,19 @@ pub async fn export_to_note(
 
     sync_chunk_index_for_note(state.inner(), &note).await;
 
+    let auto_link_result = auto_discover_and_apply_links(state.inner(), &note.id, "algorithm", 10).await;
+    let (links_created, link_warning) = match auto_link_result {
+        Ok(result) => (result.links_created, None),
+        Err(error) => {
+            log::warn!(
+                "Auto link discovery failed for exported canvas note '{}': {}",
+                note.id,
+                error
+            );
+            (0, Some(error))
+        }
+    };
+
     append_canvas_trace(
         state.twin_store.clone(),
         &session_id,
@@ -612,6 +642,8 @@ pub async fn export_to_note(
         json!({
             "note_id": note.id.clone(),
             "title": note.title.clone(),
+            "links_created": links_created,
+            "link_warning": link_warning.clone(),
         }),
     )
     .await;
@@ -620,6 +652,8 @@ pub async fn export_to_note(
         "note_id": note.id,
         "title": note.title,
         "updated": false,
+        "links_created": links_created,
+        "link_warning": link_warning,
     }))
 }
 

@@ -259,8 +259,8 @@ describe('API Client (Tauri)', () => {
     })
 
     it('exportData() invokes export_twin_data', async () => {
-      const request = { eval_percentage: 20 }
-      mockInvoke.mockResolvedValue({ train: { count: 1 }, eval: { count: 1 }, holdout: { count: 0 } })
+      const request = { routing_mode: 'heuristic', eval_percentage: 20 }
+      mockInvoke.mockResolvedValue({ self_corpus: { included_notes: 1 } })
       await twin.exportData(request)
       expect(mockInvoke).toHaveBeenCalledWith('export_twin_data', { request })
     })

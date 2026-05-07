@@ -1,6 +1,6 @@
 import { defineStore } from 'pinia'
 import { ref, shallowRef, computed, triggerRef, toRaw } from 'vue'
-import { canvas as canvasApi, twin as twinApi } from '@/api/client'
+import { canvas as canvasApi } from '@/api/client'
 
 export const DEFAULT_WEB_SEARCH_MAX_RESULTS = 5
 export const THINK_HARDER_WEB_SEARCH_MAX_RESULTS = 8
@@ -986,50 +986,6 @@ export const useCanvasStore = defineStore('canvas', () => {
     )
   }
 
-  async function recordCanvasFeedback(request) {
-    if (!currentSession.value) {
-      throw new Error('No active session')
-    }
-
-    return twinApi.recordCanvasFeedback(currentSession.value.id, request)
-  }
-
-  async function recordPreferenceFeedback(tileId, modelId, feedbackType, rationale = null, content = null) {
-    return recordCanvasFeedback({
-      feedback_type: feedbackType,
-      response: {
-        tile_id: tileId,
-        model_id: modelId
-      },
-      rationale,
-      content
-    })
-  }
-
-  async function recordSelectionRanking(responseRefs, rationale = null, content = null) {
-    return recordCanvasFeedback({
-      feedback_type: 'ranking',
-      ranked_responses: responseRefs,
-      rationale,
-      content
-    })
-  }
-
-  async function captureInsight(kind, content, options = {}) {
-    return recordCanvasFeedback({
-      feedback_type: 'insight',
-      kind,
-      content,
-      rationale: options.rationale ?? null,
-      response: options.response ?? null,
-      confidence: options.confidence ?? 0.8
-    })
-  }
-
-  async function exportTwinData(request = {}) {
-    return twinApi.exportData(request)
-  }
-
   return {
     // State
     sessions,
@@ -1072,11 +1028,6 @@ export const useCanvasStore = defineStore('canvas', () => {
     thinkHarderFromResponse,
     addModelToTile,
     regenerateResponse,
-    updatePinnedNotes,
-    recordCanvasFeedback,
-    recordPreferenceFeedback,
-    recordSelectionRanking,
-    captureInsight,
-    exportTwinData
+    updatePinnedNotes
   }
 })

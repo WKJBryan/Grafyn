@@ -534,38 +534,28 @@ impl DiscoverMode {
     }
 }
 
-// ── Tauri commands ───────────────────────────────────────────────────────
-
-/// Discover potential links for a note using multiple strategies
-#[tauri::command]
-pub async fn discover_links(
-    state: State<'_, AppState>,
-    #[allow(non_snake_case)] noteId: String,
-    mode: Option<String>,
-    #[allow(non_snake_case)] maxLinks: Option<usize>,
-) -> Result<DiscoverLinksResponse, String> {
-    let discover_mode = DiscoverMode::parse(mode.as_deref());
-    let max_links = maxLinks.unwrap_or(10);
-
+async fn discover_links_for_note(
+    state: &AppState,
+    note_id: &str,
+    discover_mode: DiscoverMode,
+    max_links: usize,
+) -> Result<Vec<ZettelLinkCandidate>, String> {
     if discover_mode == DiscoverMode::Manual {
-        return Ok(DiscoverLinksResponse {
-            note_id: noteId,
-            links: Vec::new(),
-        });
+        return Ok(Vec::new());
     }
 
     // Get the source note
     let (title, content, tags) = {
         let store = state.knowledge_store.read().await;
-        let note = store.get_note(&noteId).map_err(|e| e.to_string())?;
+        let note = store.get_note(note_id).map_err(|e| e.to_string())?;
         (note.title.clone(), note.content.clone(), note.tags.clone())
     };
 
     // Run all three strategies
-    let search_links = find_search_links(&state, &noteId, &title, &content, max_links).await;
-    let keyword_links = find_keyword_links(&state, &noteId, &content, &tags).await;
+    let search_links = find_search_links(state, note_id, &title, &content, max_links).await;
+    let keyword_links = find_keyword_links(state, note_id, &content, &tags).await;
     let llm_links = if discover_mode.include_llm() {
-        find_llm_links(&state, &noteId, &title, &content, max_links).await
+        find_llm_links(state, note_id, &title, &content, max_links).await
     } else {
         Vec::new()
     };
@@ -583,6 +573,152 @@ pub async fn discover_links(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     links.truncate(max_links);
+
+    Ok(links)
+}
+
+async fn apply_link_candidates(
+    state: &AppState,
+    note_id: &str,
+    requested_candidates: Vec<ZettelLinkCandidate>,
+) -> Result<ApplyLinksResponse, String> {
+    let links_attempted = requested_candidates.len();
+    let mut links_created = 0;
+    let mut dirty_note_ids: HashSet<String> = HashSet::new();
+
+    for candidate in &requested_candidates {
+        let (target_title, target_content) = {
+            let store = state.knowledge_store.read().await;
+            let target = match store.get_note(&candidate.target_id) {
+                Ok(t) => t,
+                Err(_) => continue,
+            };
+            (target.title.clone(), target.content.clone())
+        };
+        let mut target_updated = false;
+
+        // Add forward link (source → target)
+        let source_updated = {
+            let store = state.knowledge_store.read().await;
+            let source = store.get_note(note_id).map_err(|e| e.to_string())?;
+
+            if let Some(new_content) =
+                add_wikilink_to_content(&source.content, &target_title, &candidate.link_type)
+            {
+                drop(store);
+                let mut store = state.knowledge_store.write().await;
+                store
+                    .update_note(
+                        note_id,
+                        NoteUpdate {
+                            content: Some(new_content),
+                            ..Default::default()
+                        },
+                    )
+                    .map_err(|e| e.to_string())?;
+                true
+            } else {
+                false
+            }
+        };
+
+        // Add reverse link (target → source)
+        let reverse_type = reverse_link_type(&candidate.link_type);
+        let source_title = {
+            let store = state.knowledge_store.read().await;
+            store
+                .get_note(note_id)
+                .map(|n| n.title.clone())
+                .unwrap_or_default()
+        };
+
+        if let Some(new_content) = add_wikilink_to_content(&target_content, &source_title, &reverse_type) {
+            let mut store = state.knowledge_store.write().await;
+            target_updated = store.update_note(
+                &candidate.target_id,
+                NoteUpdate {
+                    content: Some(new_content),
+                    ..Default::default()
+                },
+            ).is_ok();
+        }
+
+        if source_updated {
+            links_created += 1;
+            dirty_note_ids.insert(note_id.to_string());
+        }
+        if target_updated {
+            dirty_note_ids.insert(candidate.target_id.clone());
+        }
+
+        {
+            let store = state.knowledge_store.read().await;
+            let mut search = state.search_service.write().await;
+
+            if let Ok(source) = store.get_note(note_id) {
+                let _ = search.index_note(&source);
+            }
+            if let Ok(target) = store.get_note(&candidate.target_id) {
+                let _ = search.index_note(&target);
+            }
+            let _ = search.commit();
+        }
+
+        {
+            let store = state.knowledge_store.read().await;
+            let mut graph = state.graph_index.write().await;
+
+            if let Ok(source) = store.get_note(note_id) {
+                graph.update_note(&source);
+            }
+            if let Ok(target) = store.get_note(&candidate.target_id) {
+                graph.update_note(&target);
+            }
+        }
+    }
+
+    if !dirty_note_ids.is_empty() {
+        let dirty_notes = {
+            let store = state.knowledge_store.read().await;
+            dirty_note_ids
+                .iter()
+                .filter_map(|id| store.get_note(id).ok())
+                .collect::<Vec<_>>()
+        };
+        sync_chunk_index_for_notes(state, &dirty_notes).await;
+    }
+
+    Ok(ApplyLinksResponse {
+        note_id: note_id.to_string(),
+        links_created,
+        links_attempted,
+    })
+}
+
+pub(crate) async fn auto_discover_and_apply_links(
+    state: &AppState,
+    note_id: &str,
+    mode: &str,
+    max_links: usize,
+) -> Result<ApplyLinksResponse, String> {
+    let discover_mode = DiscoverMode::parse(Some(mode));
+    let candidates = discover_links_for_note(state, note_id, discover_mode, max_links).await?;
+    apply_link_candidates(state, note_id, candidates).await
+}
+
+// ── Tauri commands ───────────────────────────────────────────────────────
+
+/// Discover potential links for a note using multiple strategies
+#[tauri::command]
+pub async fn discover_links(
+    state: State<'_, AppState>,
+    #[allow(non_snake_case)] noteId: String,
+    mode: Option<String>,
+    #[allow(non_snake_case)] maxLinks: Option<usize>,
+) -> Result<DiscoverLinksResponse, String> {
+    let discover_mode = DiscoverMode::parse(mode.as_deref());
+    let max_links = maxLinks.unwrap_or(10);
+    let links = discover_links_for_note(state.inner(), &noteId, discover_mode, max_links).await?;
 
     Ok(DiscoverLinksResponse {
         note_id: noteId,
@@ -651,122 +787,7 @@ pub async fn apply_links(
             .filter(|c| requested.contains(&c.target_id))
             .collect()
     };
-    let links_attempted = requested_candidates.len();
-
-    let mut links_created = 0;
-    let mut dirty_note_ids: HashSet<String> = HashSet::new();
-
-    for candidate in &requested_candidates {
-        let (target_title, target_content) = {
-            let store = state.knowledge_store.read().await;
-            let target = match store.get_note(&candidate.target_id) {
-                Ok(t) => t,
-                Err(_) => continue,
-            };
-            (target.title.clone(), target.content.clone())
-        };
-        let mut target_updated = false;
-
-        // Add forward link (source → target)
-        let source_updated = {
-            let store = state.knowledge_store.read().await;
-            let source = store.get_note(&noteId).map_err(|e| e.to_string())?;
-
-            if let Some(new_content) =
-                add_wikilink_to_content(&source.content, &target_title, &candidate.link_type)
-            {
-                drop(store);
-                let mut store = state.knowledge_store.write().await;
-                store
-                    .update_note(
-                        &noteId,
-                        NoteUpdate {
-                            content: Some(new_content),
-                            ..Default::default()
-                        },
-                    )
-                    .map_err(|e| e.to_string())?;
-                true
-            } else {
-                false
-            }
-        };
-
-        // Add reverse link (target → source)
-        let reverse_type = reverse_link_type(&candidate.link_type);
-        let source_title = {
-            let store = state.knowledge_store.read().await;
-            store
-                .get_note(&noteId)
-                .map(|n| n.title.clone())
-                .unwrap_or_default()
-        };
-
-        {
-            if let Some(new_content) = add_wikilink_to_content(&target_content, &source_title, &reverse_type) {
-                let mut store = state.knowledge_store.write().await;
-                target_updated = store.update_note(
-                    &candidate.target_id,
-                    NoteUpdate {
-                        content: Some(new_content),
-                        ..Default::default()
-                    },
-                ).is_ok();
-            }
-        }
-
-        if source_updated {
-            links_created += 1;
-            dirty_note_ids.insert(noteId.clone());
-        }
-        if target_updated {
-            dirty_note_ids.insert(candidate.target_id.clone());
-        }
-
-        // Update search index for both notes
-        {
-            let store = state.knowledge_store.read().await;
-            let mut search = state.search_service.write().await;
-
-            if let Ok(source) = store.get_note(&noteId) {
-                let _ = search.index_note(&source);
-            }
-            if let Ok(target) = store.get_note(&candidate.target_id) {
-                let _ = search.index_note(&target);
-            }
-            let _ = search.commit();
-        }
-
-        // Update graph
-        {
-            let store = state.knowledge_store.read().await;
-            let mut graph = state.graph_index.write().await;
-
-            if let Ok(source) = store.get_note(&noteId) {
-                graph.update_note(&source);
-            }
-            if let Ok(target) = store.get_note(&candidate.target_id) {
-                graph.update_note(&target);
-            }
-        }
-    }
-
-    if !dirty_note_ids.is_empty() {
-        let dirty_notes = {
-            let store = state.knowledge_store.read().await;
-            dirty_note_ids
-                .iter()
-                .filter_map(|id| store.get_note(id).ok())
-                .collect::<Vec<_>>()
-        };
-        sync_chunk_index_for_notes(state.inner(), &dirty_notes).await;
-    }
-
-    Ok(ApplyLinksResponse {
-        note_id: noteId,
-        links_created,
-        links_attempted,
-    })
+    apply_link_candidates(state.inner(), &noteId, requested_candidates).await
 }
 
 /// Create a single bidirectional link between two notes

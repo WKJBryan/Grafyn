@@ -64,8 +64,19 @@ pub async fn export_twin_data(
     request: TwinExportRequest,
     state: State<'_, AppState>,
 ) -> Result<crate::models::twin::ExportBundle, String> {
+    let notes = {
+        let store = state.knowledge_store.read().await;
+        let note_metas = store.list_notes().map_err(|error| error.to_string())?;
+        note_metas
+            .iter()
+            .map(|note_meta| store.get_note(&note_meta.id).map_err(|error| error.to_string()))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
     let mut store = state.twin_store.write().await;
-    store.export_bundle(request).map_err(|error| error.to_string())
+    store
+        .export_note_bundle(&notes, request)
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
