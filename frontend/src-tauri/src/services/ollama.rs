@@ -111,7 +111,10 @@ impl OllamaService {
             model: model.to_string(),
             messages: all_messages,
             stream: false,
-            options: temperature.map(|temperature| OllamaOptions { temperature }),
+            options: temperature.map(|temperature| OllamaOptions {
+                temperature: Some(temperature),
+                ..Default::default()
+            }),
         };
 
         let response = self
@@ -388,7 +391,7 @@ struct OllamaGenerateRequest {
     options: Option<OllamaOptions>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 struct OllamaOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
@@ -543,7 +546,10 @@ mod tests {
                 content: "Which option do I choose?".to_string(),
             }],
             stream: false,
-            options: Some(OllamaOptions { temperature: 0.2 }),
+            options: Some(OllamaOptions {
+                temperature: Some(0.2),
+                ..Default::default()
+            }),
         };
 
         let value = serde_json::to_value(request).unwrap();

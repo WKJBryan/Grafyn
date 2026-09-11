@@ -13,7 +13,7 @@
         <span class="stat-item">{{ stats.edges }} Edges</span>
       </div>
       <div class="toolbar-actions">
-        <div class="graph-legend">
+        <div v-if="!evidenceData" class="graph-legend">
           <span class="legend-item"><i class="legend-swatch explicit" />Explicit</span>
           <span class="legend-item"><i class="legend-swatch inferred" />Inferred</span>
           <span class="legend-item"><i class="legend-swatch topic" />Topic</span>
@@ -43,6 +43,7 @@
     <!-- Settings Panel -->
     <GraphSettings
       v-if="showSettings"
+      :evidence-mode="evidenceData !== null"
       @update:filters="handleFiltersUpdate"
       @update:display="handleDisplayUpdate"
       @update:forces="handleForcesUpdate"
@@ -79,7 +80,7 @@
     >
       <p>Your knowledge graph is empty.</p>
       <p class="empty-hint">
-        Create notes with [[wikilinks]] to build connections.
+        {{ evidenceData ? 'Save an interview and process its evidence to discover relationships.' : 'Create notes with [[wikilinks]] to build connections.' }}
       </p>
     </div>
   </div>
@@ -94,9 +95,11 @@ import { drag as d3Drag } from 'd3-drag'
 import 'd3-transition'
 import { graph as graphApi } from '../api/client'
 import GraphSettings from './GraphSettings.vue'
+import { edgeDistance, isDirectional } from '@/utils/evidenceGraph'
 import { useBootStore } from '@/stores/boot'
 
 const props = defineProps({
+  evidenceData: { type: Object, default: null },
   width: {
     type: Number,
     default: 0
@@ -115,7 +118,7 @@ const props = defineProps({
   }
 })
 
-const emit = defineEmits(['node-click'])
+const emit = defineEmits(['node-click', 'edge-click'])
 
 const container = ref(null)
 const canvas = ref(null)
@@ -123,7 +126,7 @@ const loading = ref(false)
 const stats = ref(null)
 const loadError = ref(null)
 const boot = useBootStore()
-const graphReady = computed(() => boot.ready || boot.failed)
+const graphReady = computed(() => props.evidenceData !== null || boot.ready || boot.failed)
 const waitingForBoot = computed(() => !graphReady.value)
 
 // D3 variables
@@ -200,12 +203,15 @@ watch(graphReady, (isReady, wasReady) => {
   }
 })
 
+watch(() => props.evidenceData, () => { if (props.evidenceData) loadGraph() }, { deep: true })
+
 async function loadGraph() {
   loading.value = true
   loadError.value = null
   try {
-    const data = await graphApi.full()
-    allNodes = data.nodes.map(d => ({ ...d })) // Clone to avoid mutation issues
+    const data = props.evidenceData || await graphApi.full()
+    const positions = new Map(nodes.map(n => [n.id, { x: n.x, y: n.y, vx: n.vx, vy: n.vy }]))
+    allNodes = data.nodes.map(d => ({ ...d, ...positions.get(d.id) })) // Clone to avoid mutation issues
     allLinks = data.links.map(d => ({ ...d }))
 
     stats.value = {
@@ -297,7 +303,7 @@ function initGraph() {
   
   // Simulation with configurable forces
   simulation = forceSimulation(nodes)
-    .force('link', forceLink(links).id(d => d.id).distance(currentForces.value.distance).strength(currentForces.value.link))
+    .force('link', forceLink(links).id(d => d.id).distance(d => edgeDistance(d.score, currentForces.value.distance)).strength(currentForces.value.link))
     .force('charge', forceManyBody().strength(currentForces.value.repel))
     .force('x', forceX(canvasWidth / 2).strength(currentForces.value.center))
     .force('y', forceY(canvasHeight / 2).strength(currentForces.value.center))
@@ -312,7 +318,19 @@ function initGraph() {
     .join('line')
     .attr('stroke', d => getLinkColor(d))
     .attr('stroke-width', currentDisplay.value.linkThickness)
-    .attr('marker-end', currentDisplay.value.arrows ? 'url(#arrowhead)' : null)
+    .attr('marker-end', d => currentDisplay.value.arrows && (d.directed ?? isDirectional(d.relation)) ? 'url(#arrowhead)' : null)
+    .attr('stroke-dasharray', d => ['proposed', 'tentative'].includes(d.review_status) ? '6 4' : null)
+    .attr('tabindex', d => d.id ? 0 : null)
+    .attr('role', d => d.id ? 'button' : null)
+    .attr('aria-label', d => d.explanation || d.relation || 'Relationship')
+    .on('click', (event, d) => { event.stopPropagation(); emit('edge-click', d) })
+    .on('keydown', (event, d) => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); emit('edge-click', d) } })
+
+  const edgeLabels = zoomGroup.append('g').selectAll('text')
+    .data(props.evidenceData ? links : []).join('text')
+    .text(d => d.relation.replaceAll('_', ' '))
+    .attr('font-size', '10px').attr('fill', 'var(--text-secondary)')
+    .attr('text-anchor', 'middle').style('pointer-events', 'none')
     
   // Draw nodes
   const node = zoomGroup.append('g')
@@ -356,6 +374,8 @@ function initGraph() {
       
     node
       .attr('transform', d => `translate(${d.x},${d.y})`)
+    edgeLabels.attr('x', d => (d.source.x + d.target.x) / 2)
+      .attr('y', d => (d.source.y + d.target.y) / 2 - 5)
   })
   
   // Initial text opacity
@@ -444,7 +464,7 @@ function handleDisplayUpdate(display) {
   
   // Update arrows
   zoomGroup.selectAll('.links-group line')
-    .attr('marker-end', display.arrows ? 'url(#arrowhead)' : null)
+    .attr('marker-end', d => display.arrows && (d.directed ?? isDirectional(d.relation)) ? 'url(#arrowhead)' : null)
     .attr('stroke-width', display.linkThickness)
   
   // Update node sizes
@@ -463,7 +483,7 @@ function handleForcesUpdate(forces) {
   // Update existing force parameters rather than replacing forces
   const linkForce = simulation.force('link')
   if (linkForce) {
-    linkForce.distance(forces.distance).strength(forces.link)
+    linkForce.distance(d => edgeDistance(d.score, forces.distance)).strength(forces.link)
   }
   
   const chargeForce = simulation.force('charge')

@@ -227,7 +227,7 @@
             >
           </div>
           <div class="setting-row">
-            <label>Link distance</label>
+            <label>{{ evidenceMode ? 'Neutral / unscored length' : 'Link distance' }}</label>
             <input 
               v-model.number="forces.distance" 
               type="range" 
@@ -246,6 +246,8 @@
 
 <script setup>
 import { ref, reactive } from 'vue'
+
+defineProps({ evidenceMode: { type: Boolean, default: false } })
 
 const emit = defineEmits(['update:filters', 'update:display', 'update:forces', 'animate'])
 

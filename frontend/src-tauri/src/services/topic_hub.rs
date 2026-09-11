@@ -415,7 +415,14 @@ fn build_graph_cluster_adjacency(
     let mut adjacency = HashMap::<String, HashMap<String, usize>>::new();
 
     for note in regular_notes {
+        let body = crate::services::source_content::source_body(note);
         for parsed_link in &note.parsed_links {
+            if body != note.content
+                && !body.contains(&format!("[[{}]]", parsed_link.target_title))
+                && !body.contains(&format!("[[{}|", parsed_link.target_title))
+            {
+                continue;
+            }
             let Some(target_id) = resolve_link_target(notes_by_id, &ref_to_id, parsed_link) else {
                 continue;
             };
@@ -1335,6 +1342,9 @@ fn is_structural_tag(tag: &str) -> bool {
             | "evidence"
             | "canonical"
             | "import"
+            | "document"
+            | "interview"
+            | "decision-table"
             | "chatgpt"
             | "claude"
             | "anthropic"
@@ -1382,6 +1392,45 @@ mod tests {
     fn normalizes_topic_keys() {
         assert_eq!(normalize_topic_key("Rust / WASM"), "rust-wasm");
         assert_eq!(normalize_topic_key("  AI Research "), "ai-research");
+    }
+
+    #[test]
+    fn imported_navigation_and_format_tags_do_not_cluster_but_authored_links_do() {
+        use crate::models::note::{ParsedLink, RelationType};
+        let mut first = Note::default();
+        first.id = "ceramics".into();
+        first.title = "Ceramics".into();
+        first.content = "# Ceramics\n\nNext: [[Forests]]\n\n## Content\nClay firing.".into();
+        first.tags = vec!["document".into(), "interview".into()];
+        first
+            .properties
+            .insert("created_via".into(), serde_json::json!("content_import"));
+        first
+            .properties
+            .insert("content_kind".into(), serde_json::json!("document_section"));
+        first.parsed_links = vec![ParsedLink {
+            target_title: "Forests".into(),
+            target_path: None,
+            relation: RelationType::Untyped,
+        }];
+        let mut second = Note::default();
+        second.id = "forests".into();
+        second.title = "Forests".into();
+        second.content = "Tree roots.".into();
+        second.tags = first.tags.clone();
+        let mut notes = HashMap::from([
+            (first.id.clone(), first.clone()),
+            (second.id.clone(), second.clone()),
+        ]);
+        assert!(build_graph_cluster_adjacency(&notes, &[&first, &second]).is_empty());
+        first
+            .content
+            .push_str("\nSee [[Forests]] for fuel sources.");
+        notes.insert(first.id.clone(), first.clone());
+        assert!(
+            build_graph_cluster_adjacency(&notes, &[&first, &second])["ceramics"]
+                .contains_key("forests")
+        );
     }
 
     #[test]

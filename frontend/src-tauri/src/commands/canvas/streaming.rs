@@ -486,10 +486,14 @@ pub async fn send_prompt(
                 .context_version
                 .clone()
                 .unwrap_or_else(|| TWIN_CONTEXT_VERSION.to_string());
+            let automatic_evidence_prompt = if resolved_context.twin_context_prompt.is_none() {
+                let packet=crate::commands::evidence::current_context(state.inner(),&decision).await?;
+                Some(crate::services::evidence_bridge::context_prompt(&packet,true).map_err(|e|e.to_string())?)
+            }else{None};
             tauri::async_runtime::spawn(run_sealed_twin_prediction(
                 state.twin_store.clone(),
                 state.openrouter.clone(),
-                state.ollama.clone(),
+                Some(state.ollama.clone()),
                 model_route.provider.clone(),
                 prediction_model,
                 episode_id,
@@ -498,6 +502,7 @@ pub async fn send_prompt(
                 metadata.options.clone(),
                 metadata.stakes.clone(),
                 resolved_context.twin_context_prompt.clone(),
+                automatic_evidence_prompt,
                 context_version,
                 tile.decision_metadata.clone(),
             ));

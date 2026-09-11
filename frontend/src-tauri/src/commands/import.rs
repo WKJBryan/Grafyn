@@ -1,35 +1,24 @@
 use crate::commands::commit_note_writes;
 use crate::models::import::{
-    ConversationMetadata, ImportLinkSuggestion, ImportPreview, ImportResult, ParsedConversation,
-    ParsedMessage,
+    ConversationMetadata, ImportLinkSuggestion, ImportPreview, ImportResult, ImportTableMapping,
+    ImportTargetMapping, ParsedConversation, ParsedMessage,
 };
 use crate::models::note::{NoteCreate, NoteStatus};
+use crate::services::import::file::{parse_import_file, ParsedImport};
 use crate::services::import::{self, document, semantic_links};
 use crate::AppState;
 use chrono::Utc;
-use quick_xml::events::Event;
-use quick_xml::Reader;
 use serde_json::Value;
-use std::io::{Cursor, Read};
-use std::path::Path;
 use tauri::State;
-use zip::ZipArchive;
-
-enum ParsedImport {
-    Conversations {
-        platform: String,
-        conversations: Vec<ParsedConversation>,
-    },
-    Document(document::DocumentImportBatch),
-}
 
 /// Preview content in an import file (auto-detects format).
 #[tauri::command]
 pub async fn preview_import(
     file_path: String,
+    table_mapping: Option<ImportTableMapping>,
     _state: State<'_, AppState>,
 ) -> Result<ImportPreview, String> {
-    let parsed = parse_import_file(&file_path).await?;
+    let parsed = parse_import_file(&file_path, table_mapping.as_ref()).await?;
     let (platform, conversations) = match parsed {
         ParsedImport::Conversations {
             platform,
@@ -61,14 +50,23 @@ pub async fn preview_import(
 pub async fn apply_import(
     file_path: String,
     conversation_ids: Vec<String>,
+    target_mapping: Option<ImportTargetMapping>,
+    table_mapping: Option<ImportTableMapping>,
     state: State<'_, AppState>,
 ) -> Result<ImportResult, String> {
-    match parse_import_file(&file_path).await? {
+    match parse_import_file(&file_path, table_mapping.as_ref()).await? {
         ParsedImport::Conversations { conversations, .. } => {
-            apply_conversation_import(conversations, conversation_ids, state).await
+            apply_conversation_import(
+                conversations,
+                conversation_ids,
+                target_mapping,
+                &file_path,
+                state,
+            )
+            .await
         }
         ParsedImport::Document(batch) => {
-            apply_document_import(batch, conversation_ids, state).await
+            apply_document_import(batch, conversation_ids, target_mapping, &file_path, state).await
         }
     }
 }
@@ -76,6 +74,8 @@ pub async fn apply_import(
 async fn apply_conversation_import(
     all_conversations: Vec<ParsedConversation>,
     conversation_ids: Vec<String>,
+    target_mapping: Option<ImportTargetMapping>,
+    source_path: &str,
     state: State<'_, AppState>,
 ) -> Result<ImportResult, String> {
     let to_import: Vec<_> = if conversation_ids.is_empty() {
@@ -153,6 +153,10 @@ async fn apply_conversation_import(
                         serde_json::Value::String(created_at.to_rfc3339()),
                     );
                 }
+                props.insert("import_source_path".into(), serde_json::json!(source_path));
+                if let Some(mapping) = &target_mapping {
+                    mapping.apply(&mut props);
+                }
                 props
             },
         };
@@ -160,8 +164,12 @@ async fn apply_conversation_import(
         // Create the note
         let created = {
             let mut store = state.knowledge_store.write().await;
-            match store.create_note(note_create) {
-                Ok(note) => note,
+            match import::create_import_note(&mut store, note_create) {
+                Ok((_, false)) => {
+                    skipped += 1;
+                    continue;
+                }
+                Ok((note, true)) => note,
                 Err(e) => {
                     errors.push(format!("Failed to create '{}': {}", conv.title, e));
                     skipped += 1;
@@ -196,6 +204,8 @@ async fn apply_conversation_import(
 async fn apply_document_import(
     batch: document::DocumentImportBatch,
     selected_ids: Vec<String>,
+    target_mapping: Option<ImportTargetMapping>,
+    source_path: &str,
     state: State<'_, AppState>,
 ) -> Result<ImportResult, String> {
     let to_import = if selected_ids.is_empty() {
@@ -216,7 +226,11 @@ async fn apply_document_import(
 
     for item in &to_import {
         let mut properties = item.metadata.clone();
+        properties.insert("import_source_path".into(), serde_json::json!(source_path));
         properties.insert("source_id".into(), Value::String(item.id.clone()));
+        if let Some(mapping) = &target_mapping {
+            mapping.apply(&mut properties);
+        }
 
         let note_create = NoteCreate {
             title: item.title.clone(),
@@ -233,8 +247,12 @@ async fn apply_document_import(
 
         let created = {
             let mut store = state.knowledge_store.write().await;
-            match store.create_note(note_create) {
-                Ok(note) => note,
+            match import::create_import_note(&mut store, note_create) {
+                Ok((_, false)) => {
+                    skipped += 1;
+                    continue;
+                }
+                Ok((note, true)) => note,
                 Err(e) => {
                     errors.push(format!("Failed to create '{}': {}", item.title, e));
                     skipped += 1;
@@ -245,7 +263,14 @@ async fn apply_document_import(
 
         if item.content_kind == "document_section" {
             imported_section_titles.push(item.title.clone());
-            section_inputs.push((item.title.clone(), item.content.clone()));
+            section_inputs.push((
+                item.title.clone(),
+                item.content
+                    .split_once("\n## Content\n")
+                    .map(|(_, body)| body)
+                    .unwrap_or("")
+                    .to_string(),
+            ));
         }
 
         note_ids.push(created.id.clone());
@@ -327,71 +352,9 @@ pub async fn get_supported_formats() -> Vec<String> {
         "txt".to_string(),
         "docx".to_string(),
         "pdf".to_string(),
+        "csv".to_string(),
+        "xlsx".to_string(),
     ]
-}
-
-async fn parse_import_file(file_path: &str) -> Result<ParsedImport, String> {
-    let content = read_import_content(file_path).await?;
-    if let Some(platform) = import::detect_platform(&content) {
-        let conversations = import::parse_content(&content).map_err(|e| e.to_string())?;
-        return Ok(ParsedImport::Conversations {
-            platform: platform.to_string(),
-            conversations,
-        });
-    }
-
-    let path = Path::new(file_path);
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(file_path);
-    let extension = path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or_default();
-    let batch = if extension.eq_ignore_ascii_case("pdf") {
-        let outline_titles = extract_pdf_outline_titles(file_path).await;
-        document::parse_pdf_document_text(file_name, &content, &outline_titles)
-    } else {
-        document::parse_document_text(file_name, extension, &content)
-    }
-    .map_err(|e| format!("Could not import content: {}", e))?;
-    Ok(ParsedImport::Document(batch))
-}
-
-async fn read_import_content(file_path: &str) -> Result<String, String> {
-    let extension = Path::new(file_path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-
-    if extension == "docx" {
-        let bytes = tokio::fs::read(file_path)
-            .await
-            .map_err(|e| format!("Failed to read file: {}", e))?;
-        return extract_docx_text(&bytes);
-    }
-
-    if extension == "pdf" {
-        let bytes = tokio::fs::read(file_path)
-            .await
-            .map_err(|e| format!("Failed to read file: {}", e))?;
-        return pdf_extract::extract_text_from_mem(&bytes)
-            .map(|text| text.trim().to_string())
-            .map_err(|e| format!("Failed to extract text from PDF: {}", e))
-            .and_then(|text| {
-                if text.is_empty() {
-                    Err("PDF did not contain readable text".to_string())
-                } else {
-                    Ok(text)
-                }
-            });
-    }
-
-    tokio::fs::read_to_string(file_path)
-        .await
-        .map_err(|e| format!("Failed to read file: {}", e))
 }
 
 fn document_item_to_preview(item: &document::DocumentImportItem) -> ParsedConversation {
@@ -421,86 +384,10 @@ fn document_item_to_preview(item: &document::DocumentImportItem) -> ParsedConver
     }
 }
 
-async fn extract_pdf_outline_titles(file_path: &str) -> Vec<String> {
-    let Ok(bytes) = tokio::fs::read(file_path).await else {
-        return Vec::new();
-    };
-    let Ok(pdf) = lopdf::Document::load_mem(&bytes) else {
-        return Vec::new();
-    };
-    let Ok(toc) = pdf.get_toc() else {
-        return Vec::new();
-    };
-
-    toc.toc
-        .into_iter()
-        .map(|entry| entry.title.trim().to_string())
-        .filter(|title| !title.is_empty())
-        .collect()
-}
-
-fn extract_docx_text(bytes: &[u8]) -> Result<String, String> {
-    let cursor = Cursor::new(bytes);
-    let mut archive =
-        ZipArchive::new(cursor).map_err(|e| format!("Failed to open DOCX archive: {}", e))?;
-    let mut document = archive
-        .by_name("word/document.xml")
-        .map_err(|e| format!("Failed to find DOCX document text: {}", e))?;
-    let mut xml = String::new();
-    document
-        .read_to_string(&mut xml)
-        .map_err(|e| format!("Failed to read DOCX document text: {}", e))?;
-
-    let mut reader = Reader::from_str(&xml);
-    reader.config_mut().trim_text(false);
-    let mut text = String::new();
-    let mut in_text_run = false;
-
-    loop {
-        match reader.read_event() {
-            Ok(Event::Start(event)) => match event.name().as_ref() {
-                b"w:t" => in_text_run = true,
-                b"w:tab" => text.push('\t'),
-                b"w:br" => text.push('\n'),
-                _ => {}
-            },
-            Ok(Event::Empty(event)) => match event.name().as_ref() {
-                b"w:tab" => text.push('\t'),
-                b"w:br" => text.push('\n'),
-                _ => {}
-            },
-            Ok(Event::Text(event)) if in_text_run => {
-                let decoded = event
-                    .xml_content()
-                    .map_err(|e| format!("Failed to decode DOCX text: {}", e))?;
-                text.push_str(&decoded);
-            }
-            Ok(Event::End(event)) => match event.name().as_ref() {
-                b"w:t" => in_text_run = false,
-                b"w:p" => {
-                    if !text.ends_with('\n') {
-                        text.push('\n');
-                    }
-                }
-                _ => {}
-            },
-            Ok(Event::Eof) => break,
-            Err(e) => return Err(format!("Failed to parse DOCX document text: {}", e)),
-            _ => {}
-        }
-    }
-
-    let content = text.trim().to_string();
-    if content.is_empty() {
-        Err("DOCX did not contain readable text".to_string())
-    } else {
-        Ok(content)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::import::file::read_import_content;
     use std::fs::File;
     use std::io::Write;
     use zip::write::FileOptions;

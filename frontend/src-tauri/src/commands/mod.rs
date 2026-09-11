@@ -21,6 +21,7 @@
 pub mod boot;
 pub mod canvas;
 pub mod distill;
+pub mod evidence;
 pub mod feedback;
 pub mod graph;
 pub mod import;
@@ -290,6 +291,10 @@ pub(crate) async fn commit_note_writes(
     sync_chunk_index_for_notes(state, &notes).await;
     let all_notes = sync_topic_hubs(state).await?;
 
+    if let Err(error) = evidence::reconcile_current(state).await {
+        log::warn!("Evidence processing pending after note write: {}", error);
+    }
+
     for note_id in note_ids {
         enqueue_vault_optimizer_note(state, note_id, reason).await;
     }
@@ -462,6 +467,7 @@ pub(crate) async fn commit_note_delete(
     remove_note_chunks_from_index(state, note_id).await;
     remove_link_discovery_note(state, note_id).await;
     sync_topic_hubs(state).await?;
+    evidence::reconcile_current(state).await?;
     enqueue_vault_optimizer_note(state, note_id, reason).await;
 
     Ok(())

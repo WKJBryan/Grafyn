@@ -61,6 +61,16 @@ pub struct TwinStore {
 }
 
 impl TwinStore {
+    pub(crate) fn root_path(&self) -> &Path { &self.root_path }
+
+    /// Private replay envelope, recorded before a hidden Canvas forecast is dispatched.
+    pub(crate) fn save_prediction_context(&self, episode_id:&str, envelope:&serde_json::Value)->Result<()> {
+        Self::validate_file_id(episode_id)?;
+        let path=self.root_path.join("prediction_contexts").join(format!("{}.json",episode_id));
+        if path.exists(){return Ok(());}
+        self.write_pretty_json(&path,envelope)
+    }
+
     pub fn new(root_path: PathBuf) -> Self {
         let traces_path = root_path.join("traces");
         let records_path = root_path.join("records");

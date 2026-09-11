@@ -59,6 +59,9 @@ pub async fn start_debate(
             )?
         }
     };
+    if model_route.provider == ModelProviderRoute::Ollama {
+        state.ollama.read().await.status(None).await.map_err(|e|e.to_string())?;
+    }
     request.participating_models = effective_model_ids(&model_route, &request.participating_models);
     for tile_id in &request.source_tile_ids {
         if let Some(tile) = session.prompt_tiles.iter().find(|t| &t.id == tile_id) {
@@ -135,7 +138,7 @@ pub async fn start_debate(
 
     // Spawn async task for debate streaming
     let openrouter_arc = state.openrouter.clone();
-    let ollama_arc = state.ollama.clone();
+    let ollama_arc = Some(state.ollama.clone());
     let canvas_store_arc = state.canvas_store.clone();
     let models = request.participating_models.clone();
     let max_rounds = request.max_rounds;
@@ -197,7 +200,11 @@ pub async fn start_debate(
                 join_set.spawn(async move {
                     let stream_result = match provider_route {
                         ModelProviderRoute::Ollama => {
-                            let ollama = ollama_arc.read().await;
+                            let ollama = ollama_arc
+                                .as_ref()
+                                .expect("validated Ollama route")
+                                .read()
+                                .await;
                             let result = ollama
                                 .chat_stream(&model_id, messages, None, Some(0.7))
                                 .await;
@@ -468,6 +475,9 @@ pub async fn continue_debate(
             )?
         }
     };
+    if model_route.provider == ModelProviderRoute::Ollama {
+        state.ollama.read().await.status(None).await.map_err(|e|e.to_string())?;
+    }
 
     append_canvas_trace(
         state.twin_store.clone(),
@@ -482,7 +492,7 @@ pub async fn continue_debate(
     .await;
 
     let openrouter_arc = state.openrouter.clone();
-    let ollama_arc = state.ollama.clone();
+    let ollama_arc = Some(state.ollama.clone());
     let canvas_store_arc = state.canvas_store.clone();
     let models = effective_model_ids(&model_route, &debate.participating_models);
     let reasoning_effort = request.reasoning_effort.clone();
@@ -535,7 +545,11 @@ pub async fn continue_debate(
             join_set.spawn(async move {
                 let stream_result = match provider_route {
                     ModelProviderRoute::Ollama => {
-                        let ollama = ollama_arc.read().await;
+                        let ollama = ollama_arc
+                            .as_ref()
+                            .expect("validated Ollama route")
+                            .read()
+                            .await;
                         let result = ollama
                             .chat_stream(&model_id, messages, None, Some(0.7))
                             .await;

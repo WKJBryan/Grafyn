@@ -4,7 +4,7 @@
       <div class="import-header">
         <h1>Import Content</h1>
         <p class="subtitle">
-          Import conversations, documents, and transcripts as evidence notes
+          Import conversations, documents, transcripts, and decision tables as evidence notes
         </p>
       </div>
 
@@ -22,7 +22,7 @@
           {{ loading ? 'Reading file...' : 'Choose Export File' }}
         </button>
         <p class="help-text">
-          Supported formats: ChatGPT conversations.json, Claude .dms/JSON, Grok export, Gemini export, Markdown, TXT, DOCX, PDF, and labeled interview transcripts
+          Supported formats: ChatGPT conversations.json, Claude .dms/JSON, Grok export, Gemini export, Markdown, TXT, DOCX, PDF, CSV, XLSX, and labeled interview transcripts
         </p>
         <p
           v-if="error"
@@ -30,6 +30,19 @@
         >
           {{ error }}
         </p>
+      </div>
+
+      <div v-if="filePath && /\.(csv|xlsx)$/i.test(filePath)" class="import-step mapping-fields">
+        <details>
+          <summary>Map table columns (required for headerless sheets)</summary>
+          <p class="help-text">Use column letters. User and model answers are separate. Leave unknown fields blank.</p>
+          <label>Sheet name (blank means all sheets) <input v-model="tableSheet" aria-label="Sheet name"></label>
+          <label>First data row <input v-model.number="firstDataRow" type="number" min="1" aria-label="First data row"></label>
+          <label v-for="field in tableFields" :key="field.key">{{ field.label }}
+            <input v-model="tableColumns[field.key]" :aria-label="field.label + ' column'" placeholder="e.g. C">
+          </label>
+          <button class="btn btn-secondary" :disabled="loading" @click="reloadPreview">Preview with mapping</button>
+        </details>
       </div>
 
       <!-- Step 2: Preview & Select -->
@@ -59,6 +72,14 @@
           </div>
         </div>
 
+        <div class="mapping-fields">
+          <label>Target person ID <input v-model="targetPersonId" aria-label="Target person ID" placeholder="Optional: exact configured person ID"></label>
+          <label>Target speaker <select v-model="targetSpeaker" aria-label="Target speaker">
+            <option value="">Unresolved — keep as knowledge</option>
+            <option v-for="speaker in availableSpeakers" :key="speaker" :value="speaker">{{ speaker === 'source' ? 'Source author / table target-answer column' : speaker }}</option>
+          </select></label>
+          <p class="help-text">Identity claims require both fields. Message roles never establish the target person.</p>
+        </div>
         <div class="select-controls">
           <button
             class="btn btn-ghost btn-sm"
@@ -98,6 +119,10 @@
                   &middot; {{ formatDate(item.metadata.created_at) }}
                 </span>
               </div>
+              <details v-if="item.metadata.model_info?.includes('decision_case')">
+                <summary>Inspect decision and import issues</summary>
+                <pre class="decision-preview">{{ item.messages[0]?.content }}</pre>
+              </details>
               <div class="conv-tags">
                 <span
                   v-for="tag in item.suggested_tags"
@@ -347,6 +372,40 @@ const preview = ref(null)
 const selectedIds = ref([])
 const result = ref(null)
 const filePath = ref(null)
+const targetPersonId = ref('')
+const targetSpeaker = ref('')
+const tableColumns = reactive({})
+const tableSheet = ref('')
+const firstDataRow = ref(1)
+const tableFields = [
+  { key: 'question', label: 'Question' },
+  { key: 'option_a', label: 'Option A' },
+  { key: 'option_b', label: 'Option B' },
+  { key: 'options', label: 'All options' },
+  { key: 'target_answer', label: 'User answer' },
+  { key: 'target_rationale', label: 'User rationale' },
+  { key: 'model_answer', label: 'Model answer' },
+  { key: 'model_rationale', label: 'Model rationale' },
+  { key: 'model', label: 'Model name' },
+]
+const availableSpeakers = computed(() => [...new Set(contentItems.value.flatMap(item =>
+  item.platform === 'document' ? ['source'] : (item.messages || []).map(message => item.platform === 'interview' ? (message.model || message.role) : message.role === 'user' ? 'User' : message.role === 'assistant' ? 'Assistant' : message.role)
+))])
+function currentTableMapping() {
+  const columns = Object.fromEntries(Object.entries(tableColumns).filter(([, value]) => value?.trim()).map(([key, value]) => [key, value.trim().toUpperCase()]))
+  return Object.keys(columns).length ? { columns, first_data_row: firstDataRow.value, sheet: tableSheet.value.trim() || null } : null
+}
+async function reloadPreview() {
+  if (!filePath.value) return
+  loading.value = true
+  error.value = null
+  preview.value = null
+  try {
+    preview.value = await importApi.preview(filePath.value, currentTableMapping())
+    selectedIds.value = contentItems.value.map(c => c.id)
+  } catch (e) { error.value = e.message || e.toString() }
+  finally { loading.value = false }
+}
 
 const contentItems = computed(() => preview.value?.items || preview.value?.conversations || [])
 const totalContentItems = computed(() => preview.value?.total_items || preview.value?.total_conversations || contentItems.value.length)
@@ -408,9 +467,9 @@ async function handlePickFile() {
   const selected = await open({
     multiple: false,
     filters: [
-      { name: 'Supported imports', extensions: ['json', 'dms', 'md', 'txt', 'docx', 'pdf'] },
+      { name: 'Supported imports', extensions: ['json', 'dms', 'md', 'txt', 'docx', 'pdf', 'csv', 'xlsx'] },
       { name: 'JSON', extensions: ['json', 'dms'] },
-      { name: 'Documents', extensions: ['md', 'txt', 'docx', 'pdf'] }
+      { name: 'Documents and tables', extensions: ['md', 'txt', 'docx', 'pdf', 'csv', 'xlsx'] }
     ],
   })
 
@@ -420,7 +479,7 @@ async function handlePickFile() {
   filePath.value = selected
 
   try {
-    preview.value = await importApi.preview(selected)
+    preview.value = await importApi.preview(selected, currentTableMapping())
     selectedIds.value = contentItems.value.map(c => c.id)
   } catch (e) {
     error.value = e.message || e.toString() || 'Failed to parse file'
@@ -436,7 +495,8 @@ async function handleImport() {
   error.value = null
 
   try {
-    result.value = await importApi.apply(filePath.value, selectedIds.value)
+    const targetMapping = targetPersonId.value.trim() && targetSpeaker.value ? { target_person_id: targetPersonId.value.trim(), target_speaker: targetSpeaker.value } : null
+    result.value = await importApi.apply(filePath.value, selectedIds.value, targetMapping, currentTableMapping())
     preview.value = null
   } catch (e) {
     error.value = e.message || e.toString() || 'Import failed'
@@ -569,6 +629,11 @@ function resetImport() {
   result.value = null
   error.value = null
   filePath.value = null
+  targetPersonId.value = ''
+  targetSpeaker.value = ''
+  for (const key of Object.keys(tableColumns)) delete tableColumns[key]
+  tableSheet.value = ''
+  firstDataRow.value = 1
   discoveryState.clear()
   discoveryStarted.value = false
   batchApplying.value = false
@@ -590,6 +655,11 @@ function itemCountLabel(item) {
 </script>
 
 <style scoped>
+.mapping-fields { display: grid; gap: 8px; margin-bottom: 16px; }
+.mapping-fields label { display: flex; justify-content: space-between; gap: 12px; margin: 8px 0; }
+.mapping-fields input, .mapping-fields select { min-width: 180px; padding: 6px; }
+.decision-preview { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+
 .import-view {
   height: 100%;
   overflow-y: auto;

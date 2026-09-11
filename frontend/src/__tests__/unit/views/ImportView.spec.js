@@ -99,15 +99,46 @@ describe('ImportView', () => {
         expect.objectContaining({ extensions: expect.arrayContaining(['md', 'txt', 'docx', 'pdf']) })
       ])
     }))
-    expect(api.importApi.preview).toHaveBeenCalledWith('C:/tmp/interview.md')
+    expect(api.importApi.preview).toHaveBeenCalledWith('C:/tmp/interview.md', null)
     expect(wrapper.text()).toContain('interview')
     expect(wrapper.text()).toContain('Interview Transcript')
 
     await wrapper.findAll('button').find(button => button.text().includes('Import 1 Selected')).trigger('click')
     await flushPromises()
 
-    expect(api.importApi.apply).toHaveBeenCalledWith('C:/tmp/interview.md', ['interview-1'])
+    expect(api.importApi.apply).toHaveBeenCalledWith('C:/tmp/interview.md', ['interview-1'], null, null)
     expect(wrapper.text()).toContain('Imported 1 content item as evidence notes')
+  })
+
+  it('sends only the explicitly selected target speaker and person', async () => {
+    const wrapper = mountView()
+    await wrapper.find('[data-guide="import-file-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[aria-label="Target speaker"]').element.value).toBe('')
+    await wrapper.find('[aria-label="Target person ID"]').setValue('person-one')
+    await wrapper.find('[aria-label="Target speaker"]').setValue('interviewee')
+    await wrapper.findAll('button').find(button => button.text().includes('Import 1 Selected')).trigger('click')
+    await flushPromises()
+    expect(api.importApi.apply).toHaveBeenCalledWith('C:/tmp/interview.md', ['interview-1'], {
+      target_person_id: 'person-one', target_speaker: 'interviewee'
+    }, null)
+  })
+
+  it('allows headerless workbook mapping after a parse exception', async () => {
+    dialog.open.mockResolvedValue('C:/tmp/table.xlsx')
+    api.importApi.preview.mockRejectedValueOnce(new Error('No decision rows found'))
+    const wrapper = mountView()
+    await wrapper.find('[data-guide="import-file-btn"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('No decision rows found')
+    await wrapper.find('[aria-label="Question column"]').setValue('C')
+    await wrapper.find('[aria-label="User answer column"]').setValue('G')
+    await wrapper.find('[aria-label="Sheet name"]').setValue('Sheet1')
+    await wrapper.findAll('button').find(button => button.text() === 'Preview with mapping').trigger('click')
+    await flushPromises()
+    expect(api.importApi.preview).toHaveBeenLastCalledWith('C:/tmp/table.xlsx', {
+      columns: { question: 'C', target_answer: 'G' }, first_data_row: 1, sheet: 'Sheet1'
+    })
   })
 
   it('shows review-only semantic wikilink suggestions after document import', async () => {

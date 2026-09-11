@@ -30,7 +30,7 @@ const CANVAS_RETRIEVAL_STOPWORDS: &[&str] = &[
 ];
 
 // Twin context assembly
-pub(super) const TWIN_CONTEXT_VERSION: &str = "ctx-v2-cases-lexical";
+pub(super) const TWIN_CONTEXT_VERSION: &str = "ctx-v3-attributed-evidence-goals";
 const TWIN_CONTEXT_TOKEN_BUDGET: usize = 4000;
 const MAX_TWIN_CASE_CONTEXT: usize = 5;
 const TWIN_CASE_FIELD_MAX_CHARS: usize = 800;
@@ -455,7 +455,7 @@ async fn resolve_twin_prompt_context(
         .map(|episode| episode.id.clone())
         .collect::<Vec<_>>();
 
-    let twin_prompt = build_twin_context_prompt(
+    let mut twin_prompt = build_twin_context_prompt(
         &setup,
         &selection.cases,
         &selection.notes,
@@ -467,6 +467,9 @@ async fn resolve_twin_prompt_context(
         &request.prompt_type,
         request.decision_metadata.as_ref(),
     );
+    let evidence = crate::commands::evidence::current_context(state, &constitution_query).await?;
+    twin_prompt.push_str("\n\n");
+    twin_prompt.push_str(&crate::services::evidence_bridge::context_prompt(&evidence, true).map_err(|e|e.to_string())?);
     let system_prompt = match &request.system_prompt {
         Some(user_sp) if !user_sp.is_empty() => format!("{}\n\n{}", twin_prompt, user_sp),
         _ => twin_prompt.clone(),
@@ -497,7 +500,7 @@ async fn fetch_note_contexts(
         .iter()
         .filter_map(|r| {
             store.get_note(&r.note.id).ok().map(|note| {
-                let truncated = truncate_note_context_content(&note.content, 1500);
+                let truncated = truncate_note_context_content(&crate::services::source_content::source_body(&note), 1500);
                 (note.id.clone(), note.title.clone(), truncated)
             })
         })
@@ -964,7 +967,7 @@ fn build_twin_prediction_user_message(
 pub(super) async fn run_sealed_twin_prediction(
     twin_store: Arc<RwLock<TwinStore>>,
     openrouter: Arc<RwLock<OpenRouterService>>,
-    ollama: Arc<RwLock<OllamaService>>,
+    ollama: Option<Arc<RwLock<OllamaService>>>,
     provider_route: ModelProviderRoute,
     prediction_model: String,
     episode_id: String,
@@ -973,9 +976,11 @@ pub(super) async fn run_sealed_twin_prediction(
     options: Vec<String>,
     stakes: Option<String>,
     twin_context_prompt: Option<String>,
+    automatic_evidence_prompt: Option<String>,
     context_version: String,
     decision_metadata: Option<DecisionPromptMetadata>,
 ) {
+    let requested_root = twin_store.read().await.root_path().to_path_buf();
     let built = {
         let mut store = twin_store.write().await;
         let setup = match store.get_constitution_setup() {
@@ -1048,7 +1053,17 @@ pub(super) async fn run_sealed_twin_prediction(
             build_twin_prediction_user_message(&setup, &decision, &options, stakes.as_deref());
         (system_prompt, user_message)
     };
-    let (system_prompt, user_message) = built;
+    let (mut system_prompt, user_message) = built;
+    if let Some(evidence)=automatic_evidence_prompt {system_prompt.push_str("\n\n");system_prompt.push_str(&evidence);}
+    {
+        let mut store=twin_store.write().await;
+        if store.root_path()!=requested_root{return;}
+        let envelope=serde_json::json!({"model":prediction_model,"temperature":0.2,"system_prompt":system_prompt,"user_message":user_message,"context_version":context_version,"recorded_at":chrono::Utc::now()});
+        if let Err(error)=store.save_prediction_context(&episode_id,&envelope){
+            log::warn!("Cannot preserve sealed context for {episode_id}: {error}");
+            let _=store.mark_twin_prediction_failed(&episode_id);return;
+        }
+    }
 
     let messages = vec![ChatMessage {
         role: "user".to_string(),
@@ -1056,6 +1071,13 @@ pub(super) async fn run_sealed_twin_prediction(
     }];
     let result = match provider_route {
         ModelProviderRoute::Ollama => {
+            let Some(ollama) = ollama else {
+                let mut store = twin_store.write().await;
+                if store.root_path() == requested_root {
+                    let _ = store.mark_twin_prediction_failed(&episode_id);
+                }
+                return;
+            };
             let ollama = ollama.read().await;
             ollama
                 .chat(&prediction_model, messages, Some(&system_prompt), Some(0.2))
@@ -1082,6 +1104,7 @@ pub(super) async fn run_sealed_twin_prediction(
         Ok(raw) => {
             let draft = parse_twin_prediction(&raw, &options);
             let mut store = twin_store.write().await;
+            if store.root_path() != requested_root { return; }
             if let Err(error) = store.attach_twin_prediction(
                 &episode_id,
                 draft,
@@ -1094,6 +1117,7 @@ pub(super) async fn run_sealed_twin_prediction(
         Err(error) => {
             log::warn!("Sealed twin prediction call failed for {episode_id}: {error}");
             let mut store = twin_store.write().await;
+            if store.root_path() != requested_root { return; }
             let _ = store.mark_twin_prediction_failed(&episode_id);
         }
     }
@@ -1116,9 +1140,9 @@ fn build_twin_context_prompt(
         "## Twin Operating Contract\n\n\
          You are Grafyn's native RAG twin mode. Use only the provided Constitution, action gaps, vault evidence, and user-reviewed twin records as context. \
          Keep uncertainty visible. Do not use evidence to justify a preselected answer; use evidence to constrain the answer before choosing. \
-         Use interviewee answers as evidence about the interviewee, institution, product, or research context. \
-         Use interviewer questions and follow-ups as evidence about the user's reasoning pattern. \
-         Keep these roles separate.\n\n",
+         Personal claims require explicit target-person attribution and exact source receipts. \
+         Interviewer questions provide context; they do not establish the target's reasoning or preferences. \
+         Keep target statements, other speakers, model outputs and domain knowledge separate. Automatically extracted interpretations remain tentative.\n\n",
     );
 
     prompt.push_str(&format_twin_identity_section(setup, answer_mode));
@@ -1768,7 +1792,9 @@ mod tests {
         assert!(!prompt.contains("Rejected claims must not leak."));
         assert!(!prompt.contains("Not-me claims must not leak."));
         assert!(!prompt.contains("No-train claims must not leak."));
-        assert!(prompt.contains("Use interviewee answers as evidence about the interviewee"));
+        assert!(prompt.contains("Personal claims require explicit target-person attribution"));
+        assert!(prompt.contains("Interviewer questions provide context; they do not establish"));
+        assert!(!prompt.contains("Use interviewer questions and follow-ups as evidence about the user's reasoning pattern"));
         assert!(prompt.contains("Do not use evidence to justify a preselected answer"));
         assert!(prompt.contains("Recommended option"));
         assert!(prompt.contains("decision-support assistant"));

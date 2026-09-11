@@ -4,7 +4,7 @@
       :width="300"
       :height="250"
       :show-settings="false"
-      :refresh-key="refreshKey"
+      :refresh-key="refreshKey" :evidence-data="evidenceData" @edge-click="$emit('edge-click', $event)"
       @node-click="handleNodeClick"
     />
   </div>
@@ -13,14 +13,14 @@
 <script setup>
 import GraphView from './GraphView.vue'
 
-defineProps({
+defineProps({ evidenceData: { type: Object, default: null },
   refreshKey: {
     type: Number,
     default: 0
   }
 })
 
-const emit = defineEmits(['navigate'])
+const emit = defineEmits(['navigate', 'edge-click'])
 
 function handleNodeClick(noteId) {
   emit('navigate', noteId)

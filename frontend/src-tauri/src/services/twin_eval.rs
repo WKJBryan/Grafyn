@@ -73,6 +73,8 @@ pub struct TwinEvalContextSource {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TwinEvalContextPacket {
+    #[serde(default)]
+    pub evidence: Option<crate::services::evidence::ContextPacket>,
     pub mode: TwinEvalContextMode,
     #[serde(default)]
     pub retrieval_items: Vec<TwinEvalContextSource>,
@@ -87,6 +89,7 @@ pub struct TwinEvalContextPacket {
 impl TwinEvalContextPacket {
     pub fn empty(mode: TwinEvalContextMode) -> Self {
         Self {
+            evidence: None,
             private_store_accessed: mode.uses_retrieval() || mode.uses_constitution(),
             mode,
             retrieval_items: Vec::new(),
@@ -357,6 +360,12 @@ pub fn build_lab_prompt(
             &context_packet.constitution_items,
         );
         append_context_sources(&mut prompt, "Action gaps", &context_packet.action_gaps);
+        if let Some(evidence) = &context_packet.evidence {
+            if let Ok(text) = crate::services::evidence_bridge::context_prompt(evidence, true) {
+                prompt.push_str(&text);
+                prompt.push('\n');
+            }
+        }
     }
 
     if settings.structured_output {
@@ -368,8 +377,8 @@ pub fn build_lab_prompt(
     } else {
         prompt.push_str(
             "\nWrite a Decision Mirror simulation — reason through the constraints, values, and tradeoffs that shape this decision. \
-             Even when the supplied context is limited, you MUST commit to the most likely option (A, B, or C) and explain why, with explicit caveats. \
-             Do not refuse to engage with the options; hedging without a pick is not acceptable. \
+             When evidence is sufficient, name the most likely action with explicit assumptions. \
+             When consequential context is missing, give conditional predictions and at most two focused clarification questions. Insufficient evidence is a valid result. \
              If the evidence points toward a hybrid or outside answer instead, name it explicitly and explain. \
              Cite supplied context source ids in parentheses where relevant. \
              End by identifying the single uncertainty that would most change the decision.\n",

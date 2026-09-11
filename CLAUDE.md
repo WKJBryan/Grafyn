@@ -90,7 +90,7 @@ Grafyn is a **desktop-only** app — a single Tauri binary with a Vue frontend a
 
 ### Tauri IPC Commands
 
-16 modules in `frontend/src-tauri/src/commands/`. `canvas` is a directory module (split — see below); every other module is a single file. Enumerate exact command names with `grep -rn "#\[tauri::command\]" -A1 src/commands/` — purposes only below, to avoid drift.
+Command modules live in `frontend/src-tauri/src/commands/`. `canvas` is a directory module (split — see below). Enumerate exact command names with `rg -n "#\[tauri::command\]" -A1 src/commands/` — purposes only below, to avoid drift.
 
 | Module | Purpose |
 |--------|---------|
@@ -106,7 +106,8 @@ Grafyn is a **desktop-only** app — a single Tauri binary with a Vue frontend a
 | `priority.rs` | Configurable search-result ranking |
 | `retrieval.rs` | Temporal + graph-aware retrieval pipeline + config |
 | `zettelkasten.rs` | On-demand link discovery + background suggestion queue |
-| `import.rs` | Conversation + document import (`preview_import` → `apply_import`) |
+| `import.rs` | Conversation, document and CSV/XLSX decision import (`preview_import` → `apply_import`), with explicit target/speaker and table-column mapping |
+| `evidence.rs` | Current-vault and isolated Bryan pilot evidence, interview drafts/submissions, concurrent goals, statement/relationship review, processing, local embedding setup and sealed prediction comparisons |
 | `twin.rs` | 27 commands: user records, review, inference, Decision Mirror, Constitution, action gaps, setup, export, memory digest, session trace. Naming quirks: list commands are plural (`list_constitution_items`, `list_action_gaps`) and the digest review command is `review_memory_digest_item` |
 | `migration.rs` | Markdown migration (preview/apply/rollback) + vault optimizer admin (status/settings/decisions/inbox/rollback) |
 | `boot.rs` | App startup state (index ready, migration status) |
@@ -114,7 +115,7 @@ Grafyn is a **desktop-only** app — a single Tauri binary with a Vue frontend a
 ### Frontend
 
 - `src/api/client.js` — all backend calls go through Tauri `invoke()`; exports one namespace per command module plus `optimizer` and `isDesktopApp`
-- **Pinia stores (4):** `canvas.js`, `theme.js`, `boot.js`, `twin.js` — twin state (records, review, Constitution, action gaps, decisions, Decision Mirror config, setup) lives in the store; components read/act through it rather than holding local copies
+- **Pinia stores:** `canvas.js`, `theme.js`, `boot.js`, `twin.js`, and `evidence.js` — twin and evidence state lives in the corresponding stores; components read/act through them rather than holding local copies
 - `components/twin/` — the Twin Workspace's tab components (`TwinOverviewTab.vue`, `TwinSetupTab.vue`, `TwinConfigTab.vue`, `TwinConstitutionTab.vue`, `TwinActionGapsTab.vue`, `TwinDecisionsTab.vue`, `TwinMemoryTab.vue`, `TwinGuideTab.vue`) plus shared pieces (`ReviewActions.vue`, `SetupField.vue`, `ActionGapRow.vue`, `DecisionRow.vue`, `EvidenceDrawer.vue`) and `twin-workspace.css`. `views/TwinReviewView.vue` is now a ~150-line shell that wires the store to these tabs — do not add Twin Workspace logic directly to the view.
 - **Routes:** `/` (notes), `/canvas`, `/canvas/:id`, `/import`, `/twin` (component: `TwinReviewView.vue`, thin shell over `components/twin/`), plus catch-all → `NotFoundView.vue`
 - **Tests:** `src/__tests__/{unit,integration,fixtures}/` + `setup.js` (Vitest)
@@ -212,15 +213,33 @@ Twin Workspace (`/twin`) owns review and setup: user records, memory digest, Con
 
 See `TWIN_RAG_SPEC.md` for the full twin RAG specification and `WORKING_GUIDE.md` for release workflow details.
 
+**Evidence ingestion and pilot (2026-09-05):** `services/evidence/` persists source revisions, processing jobs, exact receipts, decision cases, personal statements/procedures, concurrent goal revisions and relationships. `services/evidence_bridge.rs` supplies the shared context selector used by Canvas and Lab. Grounded, attributable tentative interpretations are automatically usable with their status visible; human confirmation is a separate endorsement, not a prerequisite for all context. Invalid receipts, unresolved attribution, conflicts, rejected items and source restrictions keep affected evidence out of usable context. Source changes invalidate stale derived evidence.
+
+`components/twin/EvidenceWorkspace.vue` and its interview, goals, relationships and prediction components provide the implemented evidence UI. The scope selector offers the current vault's explicitly mapped target or an isolated Bryan pilot (`data/pilots/bryan`, subject `bryan-pilot`); it does not switch the app's vault or seed private examples. Interview drafts can resume before submission in product/project and everyday domains. Goals coexist and retain effective/recorded revisions. The relationship view offers meaning groups, expandable scored neighbors, source/status/time filters, goal paths, and exact receipt panels. Personal statements and procedures can be confirmed or rejected. Dashed tentative links and reviewed links remain distinct; closeness is relatedness, not truth or measured causal strength.
+
+Local processing uses Ollama; the pilot comparison model is fixed to `qwen3.6:27b`. Each prediction batch freezes the model digest, evidence snapshot and settings (`temperature: 0`, `top_p: 1`, `seed: 42`, `num_predict: 2048`) across exactly three conditions: `no_evidence`, `personal_evidence`, and `goal_paths`. These settings support repeatable comparisons, not a guarantee of bitwise determinism. In validation mode, predictions and their context remain sealed until the actual choice is recorded. Before reveal, at most two neutral questions come from a fixed topic whitelist; arbitrary model question text cannot disclose the sealed answer. The ledger retains submitted payloads and later human adjudication for external analysis.
+
+Semantic discovery has a local embedding adapter/cache and an explicit **Install embeddinggemma locally** action. There is no silent download or cloud fallback. Embedding installation and real semantic relationship quality have not yet been validated on this machine. The delivered graph lives in the evidence workspace; the broader legacy graph integration and empirical causal/quantitative simulation remain outside the delivered scope. No 20-decision study or predictive lift is claimed. See the [approved design and implementation status](docs/superpowers/specs/2026-09-05-evidence-ingestion-design.md) and [maintenance guide](docs/evidence-maintenance.md) for validation boundaries and reversible repair.
+
+**Contextual relationship assessment (2026-09-05 follow-up):** `services/evidence/embedding.rs` isolates the executable Ollama backend from candidate generation. It freezes exact `embeddinggemma:latest` digest, sentence-similarity task prefix and 768-dimensional cache identity; validates vector/model compatibility; and reports observed GPU memory or unknown placement separately from model identity. Native Windows NPU execution is not implemented or validated; see [local runtime feasibility](docs/local-embedding-runtime.md). A new runtime must demonstrate compatible model outputs and real placement before automatic preference. No downloads, provider substitution or custom training occur implicitly.
+
+`services/evidence/assessment.rs` evaluates candidate pairs with local `qwen3.6:27b`, exact source passages, bounded adjacent receipts, attribution/time metadata and applicable source-grounded goal revisions. It distinguishes equivalent, related, conflicts, enables, inhibits, requires, unrelated and insufficient. Effects remain inferred hypotheses. Candidate cosine remains separate from interpretation and never measures causal strength. The existing worker reserves one pair per tick outside inference locks, captures the exact scorer envelope and model digest, and limits interrupted/failed calls to three attempts with a five-minute cooldown. Results are applied only if sources, goal context and human review remain unchanged.
+
+Raw candidates, failures and withheld machine verdicts are inspectable separately from usable graph/context relationships; a machine withholding decision is not a human rejection. Source or goal changes make assessments stale. A previously confirmed assessed link retains its review record but must be explicitly reaffirmed against changed context before reuse. Historical context uses its recorded cutoff, and prediction packets omit raw scorer envelopes while private audit storage retains them. The separate `grafyn-evidence-maintenance relationship-benchmark` command measures developer-authored synthetic labels; it provides no personal prediction accuracy claim or training authorization.
+
 **Twin accuracy evaluation is external by design (owner decision, 2026-06-10):** Do NOT build in-app accuracy scoring, benchmark dashboards, or eval-result UIs. This is a public repo and the owner does not want to impose a specific evaluation format on users. The app's responsibility is **capture + export only**: sealed twin predictions at decision time, decision outcomes, feedback/ranking traces, and the JSONL export bundles (train/eval/holdout splits). Scoring, holdout replay, calibration analysis, and accuracy dashboards live in the owner's external evaluation harness (separate lab environment), consuming the exported data. See `TWIN_ACCURACY_ROADMAP.md`.
 
 **Web search:** When `web_search: true`, OpenRouter's `plugins: [{"id": "web", "max_results": 5}]` is added to the API request (~$0.02/query per model). The `web_search` flag is threaded through the full stack and persisted on the `PromptTile` struct (`models/canvas.rs`) for regenerate/add-model replay.
 
 **Smart web search auto-detection:** Controlled by `UserSettings.smart_web_search` (default: `true`). When enabled, `useWebSearchDetection.js` analyzes prompt text with 5 heuristic rules (temporal markers, explicit search intent, news patterns, freshness queries, comparisons) and suppression rules (code blocks, wikilinks, short prompts). Detection result is shown as a hint in `PromptDialog.vue`. Disable via Settings toggle.
 
-### Conversation & Document Import
+### Conversation, Document & Decision Import
 
-Import external content as evidence notes. Six parsers in `services/import/`: `chatgpt`, `claude`, `grok`, `gemini`, `transcript` (plain transcript/Codex-style exports), and `document` (DOCX/PDF). A seventh module, `services/import/semantic_links.rs`, runs an optional LLM semantic-link-suggestion pass over imports (own default model constant `DEFAULT_IMPORT_LINK_MODEL`). Conversation formats auto-detect via platform-specific JSON keys; each parser implements `can_parse()` + `parse()`. Document imports split DOCX/PDF files into linked section notes (PDF heading detection, with optional outline titles) and add structural wikilinks. Imported content becomes evidence-status container notes with provenance metadata (`source`, `source_id`, `created_via`). Both conversation and document paths flow through the same `preview_import` → `apply_import` commands.
+Import external content as evidence notes. `services/import/` contains `chatgpt`, `claude`, `grok`, `gemini`, `transcript`, `document` and `decision_table` parsers; `file.rs` is the shared file-reading/dispatch boundary for desktop and MCP preview/import. `semantic_links.rs` retains the optional import link-suggestion pass. DOCX/PDF imports create linked section/index notes. CSV/XLSX accept named headers or explicit worksheet/column/first-row mapping, preserve embedded options, separate target responses from model outputs, and retain raw cells plus exact file/sheet/row/cell receipts. Repeated model blocks deduplicate by full normalized question/options, never row number. Conflicting or missing target responses and disputed rationales remain visible; the importer never fabricates an answer or silently moves one between questions.
+
+Imported notes carry `source`, `source_id`, `created_via` and `import_source_path`. Personal attribution requires both `target_person_id` and `target_speaker`; `source` means the explicitly mapped document author or table target-answer column. Neither the app user nor a message's user role establishes identity. Unmapped material remains knowledge. Identical imports reuse their original notes; changed source content/properties and authored edits are preserved separately. Whole original input files are not automatically archived: imports preserve extracted content/receipts and leave the external source file untouched.
+
+`services/source_content.rs` identifies body boundaries from import provenance, excluding generated navigation from personal inference, semantic clustering and chunk retrieval while preserving authored links and original byte offsets. Generic `document`/`interview` tags do not create topic seeds. Unknown speaker turns stop target passages rather than inheriting the preceding identity.
 
 ### Temporal + Graph-Aware Retrieval
 
@@ -239,6 +258,8 @@ Hub clustering rules: label-propagation over linked note groups; noise filtering
 ### Note Write & Delete Chokepoints
 
 Any note write or delete that must stay consistent with the search index, chunk index, topic hubs, and vault-optimizer queue goes through two chokepoints in `commands/mod.rs`: **`commit_note_write`/`commit_note_writes`** (single/batch write — indexes the note, syncs the chunk index, runs `sync_topic_hubs`, enqueues the note in the vault optimizer) and **`commit_note_delete`** (the delete-side equivalent). **New cross-cutting write paths must call these** rather than writing a note and re-indexing ad hoc.
+
+Desktop write/delete hooks also reconcile evidence revisions and invalidate stale context. MCP mutations use the same evidence bridge before returning and synchronize imported batches with the search/chunk/hub/graph services; a background reconciliation worker covers external note edits. Run extraction outside store locks and recheck revisions before accepting its output. Canvas saves the exact private personal-context replay envelope under the Twin root's `prediction_contexts` before model dispatch.
 
 Underlying atomic file I/O is `services/atomic_io.rs::write_atomic` (temp-file-then-rename, so a crash mid-write never leaves a half-written note on disk). `services/index_commit.rs` holds the shared search-index-write helpers (`index_note_for_search`, `commit_search`) used by both chokepoints and any other direct index writer.
 

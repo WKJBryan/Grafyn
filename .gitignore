@@ -60,3 +60,7 @@ error_output.txt
 .cloudflare/.wrangler/
 .cloudflare/latest.json
 .wrangler/
+
+# Local personal evidence and repair snapshots must never be published.
+.grafyn-private/
+.evidence-test-target/

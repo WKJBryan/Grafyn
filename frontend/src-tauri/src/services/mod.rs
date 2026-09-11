@@ -1,6 +1,10 @@
 pub mod atomic_io;
 pub mod canvas_store;
 pub mod chunk_index;
+pub mod evidence;
+pub mod evidence_bridge;
+pub mod evidence_prediction;
+pub mod evidence_repair;
 pub mod feedback;
 pub mod graph_index;
 pub mod import;
@@ -16,6 +20,7 @@ pub mod retrieval;
 pub mod search;
 pub mod settings;
 pub mod similarity;
+pub mod source_content;
 pub mod texttiling;
 pub mod topic_hub;
 pub mod twin;

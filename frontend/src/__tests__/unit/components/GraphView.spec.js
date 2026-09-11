@@ -162,6 +162,20 @@ describe('GraphView', () => {
     expect(wrapper.find('.toolbar-stats').text()).toContain('1 Edges')
   })
 
+  it('renders supplied pilot evidence without loading the current vault graph', async () => {
+    const evidenceData = { nodes: [{ id: 'a', label: 'Action' }, { id: 'b', label: 'Goal' }], links: [{ id: 'r', source: 'a', target: 'b', relation: 'contributes_to', directed: true, review_status: 'tentative', score: 0.9 }] }
+    wrapper = mount(GraphView, { props: { evidenceData } })
+    await flushPromises()
+    expect(apiClient.graph.full).not.toHaveBeenCalled()
+    const force = forceSimulation.mock.results.at(-1).value.force('link')
+    const distance = force.distance.mock.calls[0][0]
+    expect(distance({ score: 0.9 })).toBeLessThan(distance({ score: 0.1 }))
+    expect(distance({ score: null })).toBe(100)
+    const dash = mockSelection.attr.mock.calls.find(([name]) => name === 'stroke-dasharray')[1]
+    expect(dash({ review_status: 'tentative' })).toBe('6 4')
+    expect(dash({ review_status: 'confirmed' })).toBeNull()
+  })
+
   it('waits for boot readiness before loading graph data', async () => {
     const bootStore = useBootStore()
     bootStore.setStatus({

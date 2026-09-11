@@ -141,32 +141,36 @@ impl ChunkIndex {
         let term = tantivy::Term::from_field_text(self.parent_note_id_field, &note.id);
         writer.delete_term(term);
 
-        // Segment note content using TextTiling
+        // Generated document navigation is not retrievable evidence. Retain
+        // offsets into the original note, including its wrapper and line endings.
+        let range = crate::services::source_content::source_body_range(note);
+        let content = &note.content[range.clone()];
+        let content_offset = range.start + content.len() - content.trim_start().len();
         let config = TextTilingConfig::default();
-        let segments = texttiling::segment(&note.content, &config);
+        let segments = texttiling::segment(content, &config);
 
         // If TextTiling returns no segments (very short note), index the whole content as one chunk
-        if segments.is_empty() && !note.content.trim().is_empty() {
+        if segments.is_empty() && !content.trim().is_empty() {
             let chunk_id = format!("{}:0", note.id);
             writer.add_document(doc!(
                 self.chunk_id_field => chunk_id,
                 self.parent_note_id_field => note.id.clone(),
                 self.parent_title_field => note.title.clone(),
-                self.text_field => note.content.clone(),
-                self.start_char_field => 0u64,
-                self.end_char_field => note.content.len() as u64,
+                self.text_field => content.trim().to_string(),
+                self.start_char_field => content_offset as u64,
+                self.end_char_field => (content_offset + content.trim().len()) as u64,
                 self.depth_score_field => 0.0f64,
             ))?;
         } else {
             for segment in &segments {
-                let chunk_id = format!("{}:{}", note.id, segment.start_char);
+                let chunk_id = format!("{}:{}", note.id, content_offset + segment.start_char);
                 writer.add_document(doc!(
                     self.chunk_id_field => chunk_id,
                     self.parent_note_id_field => note.id.clone(),
                     self.parent_title_field => note.title.clone(),
                     self.text_field => segment.content.clone(),
-                    self.start_char_field => segment.start_char as u64,
-                    self.end_char_field => segment.end_char as u64,
+                    self.start_char_field => (content_offset + segment.start_char) as u64,
+                    self.end_char_field => (content_offset + segment.end_char) as u64,
                     self.depth_score_field => segment.depth_score,
                 ))?;
             }
@@ -354,6 +358,43 @@ mod tests {
         index.commit().unwrap();
 
         assert!(index.search_chunks("testing", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn imported_navigation_is_removed_from_chunks_and_body_offsets_match_source() {
+        let tmp = TempDir::new().unwrap();
+        let mut index = ChunkIndex::new(tmp.path().to_path_buf()).unwrap();
+        let mut note=make_note("section","Materials","# Materials\r\n\r\nNext: [[NavigationOnlyToken]]\r\n\r\n## Content\r\nI prefer careful testing.\r\nSee [[AuthoredEvidenceLink]].\r\n");
+        index.index_note_chunks(&note).unwrap();
+        index.commit().unwrap();
+        assert!(!index
+            .search_chunks("NavigationOnlyToken", 10)
+            .unwrap()
+            .is_empty());
+        note.properties
+            .insert("created_via".into(), serde_json::json!("content_import"));
+        note.properties
+            .insert("content_kind".into(), serde_json::json!("document_section"));
+        index.index_note_chunks(&note).unwrap();
+        index.commit().unwrap();
+        assert!(index
+            .search_chunks("NavigationOnlyToken", 10)
+            .unwrap()
+            .is_empty());
+        let found = index.search_chunks("AuthoredEvidenceLink", 10).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            note.content.get(found[0].start_char..found[0].end_char),
+            Some(found[0].text.as_str())
+        );
+        note.properties
+            .insert("content_kind".into(), serde_json::json!("document_index"));
+        index.index_note_chunks(&note).unwrap();
+        index.commit().unwrap();
+        assert!(index
+            .search_chunks("AuthoredEvidenceLink", 10)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

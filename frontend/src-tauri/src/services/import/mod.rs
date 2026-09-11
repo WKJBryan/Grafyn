@@ -1,6 +1,8 @@
 pub mod chatgpt;
 pub mod claude;
+pub mod decision_table;
 pub mod document;
+pub mod file;
 pub mod gemini;
 pub mod grok;
 pub mod semantic_links;
@@ -9,6 +11,79 @@ pub mod transcript;
 use crate::models::import::ParsedConversation;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
+
+/// Repeating an identical import creates no additional target evidence.
+/// Changed originals or authored edits remain separate notes, never overwritten.
+pub fn create_import_note(
+    store: &mut crate::services::knowledge_store::KnowledgeStore,
+    create: crate::models::note::NoteCreate,
+) -> Result<(crate::models::note::Note, bool)> {
+    let provenance = create
+        .properties
+        .get("created_via")
+        .and_then(|v| v.as_str());
+    if create.properties.contains_key("decision_cases")
+        || (create
+            .properties
+            .get("source_id")
+            .and_then(|v| v.as_str())
+            .is_some()
+            && matches!(
+                provenance,
+                Some(
+                    "content_import"
+                        | "document_import"
+                        | "import"
+                        | "interview_import"
+                        | "mcp-import"
+                )
+            ))
+    {
+        // KnowledgeStore's gray_matter reader joins lines and drops one final
+        // newline. Compare its exact body representation, preserving authored
+        // spaces and interior line breaks rather than broadly trimming content.
+        let stored_body = comparable_import_body(&create.content, &create.properties);
+        for note in store.list_full_notes()? {
+            if note.properties == create.properties
+                && comparable_import_body(&note.content, &note.properties) == stored_body
+            {
+                return Ok((note, false));
+            }
+        }
+    }
+    store.create_note(create).map(|note| (note, true))
+}
+
+fn comparable_import_body(
+    content: &str,
+    properties: &std::collections::HashMap<String, serde_json::Value>,
+) -> String {
+    let content = content.lines().collect::<Vec<_>>().join("\n");
+    let mut lines = content.trim_start_matches('\n').lines().collect::<Vec<_>>();
+    if matches!(
+        properties.get("created_via").and_then(|v| v.as_str()),
+        Some("import" | "interview_import" | "mcp-import")
+    ) {
+        if let Some(source) = properties.get("source").and_then(|v| v.as_str()) {
+            let prefix = format!("*Imported from {} on ", source);
+            // Only the exact generated header timestamp may differ across imports.
+            // No authored message text or arbitrary metadata line is discarded.
+            if lines.first().is_some_and(|line| line.starts_with("# "))
+                && lines.get(1) == Some(&"")
+                && lines
+                    .get(2)
+                    .and_then(|line| line.strip_prefix(&prefix))
+                    .and_then(|date| date.strip_suffix('*'))
+                    .is_some_and(|date| {
+                        chrono::NaiveDateTime::parse_from_str(date, "%Y-%m-%d %H:%M").is_ok()
+                    })
+            {
+                lines.remove(2);
+            }
+        }
+    }
+    lines.join("\n")
+}
 
 /// Auto-detect format and parse conversations from JSON content.
 pub fn parse_content(content: &str) -> Result<Vec<ParsedConversation>> {
@@ -134,6 +209,71 @@ pub fn parse_timestamp(value: Option<&serde_json::Value>) -> Option<DateTime<Utc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeating_identical_decision_import_preserves_one_original_note() {
+        use crate::models::note::{NoteCreate, NoteStatus, NoteUpdate};
+        use crate::services::knowledge_store::KnowledgeStore;
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = KnowledgeStore::new(dir.path().join("vault"), dir.path().join("data"));
+        let item = decision_table::parse(
+            "synthetic.csv",
+            b"Question,Option A,User Answer\nWhat next?,Wait,A\n",
+            false,
+        )
+        .unwrap()
+        .items
+        .remove(0);
+        let create = || NoteCreate {
+            title: item.title.clone(),
+            content: item.content.clone(),
+            relative_path: None,
+            aliases: vec![],
+            status: NoteStatus::Evidence,
+            tags: item.suggested_tags.clone(),
+            schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
+            migration_source: Some("content_import".into()),
+            optimizer_managed: false,
+            properties: item.metadata.clone(),
+        };
+        let (first, created) = create_import_note(&mut store, create()).unwrap();
+        assert!(created);
+        let (second, created) = create_import_note(&mut store, create()).unwrap();
+        assert!(!created);
+        assert_eq!(first.id, second.id);
+        assert_eq!(store.list_notes().unwrap().len(), 1);
+        store
+            .update_note(
+                &first.id,
+                NoteUpdate {
+                    content: Some("Authored correction".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (_, created) = create_import_note(&mut store, create()).unwrap();
+        assert!(created);
+        assert_eq!(
+            store.get_note(&first.id).unwrap().content,
+            "Authored correction"
+        );
+    }
+
+    #[test]
+    fn repeated_conversation_timestamp_does_not_add_evidence_but_changed_message_does() {
+        use crate::models::note::{NoteCreate,NoteStatus};
+        use crate::services::knowledge_store::KnowledgeStore;
+        let dir=tempfile::tempdir().unwrap();
+        let mut store=KnowledgeStore::new(dir.path().join("vault"),dir.path().join("data"));
+        let create=|time:&str,message:&str|NoteCreate{
+            title:"Synthetic conversation".into(),content:format!("# Synthetic conversation\n\n*Imported from chatgpt on {}*\n\n## Conversation History\n\n### Message 1: User\n\n{}\n\n",time,message),relative_path:None,aliases:vec![],status:NoteStatus::Evidence,tags:vec!["import".into()],schema_version:crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,migration_source:Some("import".into()),optimizer_managed:false,
+            properties:std::collections::HashMap::from([("created_via".into(),serde_json::json!("import")),("source".into(),serde_json::json!("chatgpt")),("source_id".into(),serde_json::json!("synthetic-conversation"))]),
+        };
+        let (first,created)=create_import_note(&mut store,create("2026-01-01 10:00","I prefer careful testing.")).unwrap();assert!(created);
+        let (again,created)=create_import_note(&mut store,create("2026-01-02 11:00","I prefer careful testing.")).unwrap();assert!(!created);assert_eq!(first.id,again.id);
+        let (_,created)=create_import_note(&mut store,create("2026-01-02 11:00","I changed my preference.")).unwrap();assert!(created);
+        assert!(store.get_note(&first.id).unwrap().content.contains("I prefer careful testing."));
+    }
 
     #[test]
     fn test_detect_chatgpt() {

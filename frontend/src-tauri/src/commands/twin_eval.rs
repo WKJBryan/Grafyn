@@ -420,6 +420,11 @@ async fn build_context_packet(
         packet.action_gaps = gaps.into_iter().map(action_gap_source).collect();
     }
 
+    if mode.uses_retrieval() || mode.uses_constitution() {
+        let mut evidence = crate::commands::evidence::current_context(state.inner(), &question.raw_input).await?;
+        if !mode.uses_constitution() { evidence=crate::services::evidence::without_goal_paths(&evidence); }
+        packet.evidence = Some(evidence);
+    }
     packet.private_store_accessed = mode.uses_retrieval() || mode.uses_constitution();
     Ok(packet)
 }

@@ -314,37 +314,43 @@ fn constitution_claim_from_note(note: &Note) -> Option<(String, String)> {
     if note.is_topic_hub() {
         return None;
     }
-    let content = note.content.trim();
-    if content.len() < 24 {
-        return None;
-    }
-    let lower = content.to_lowercase();
-    if !text_contains_any(
-        &lower,
-        &[
-            "i prefer",
-            "i need",
-            "i value",
-            "my reasoning",
-            "works for me",
-            "not me",
-            "i reject",
-            "i decide",
-        ],
-    ) {
-        return None;
-    }
-    if text_contains_any(&lower, &["prefer"]) {
-        Some((
-            "preferences".to_string(),
-            format!("Note-backed preference: {}", excerpt(content)),
-        ))
+    let passage = matching_target_passage(note)?;
+    let lower = passage.to_lowercase();
+    let dimension = if lower.contains("prefer") {
+        "preferences"
     } else {
-        Some((
-            "reasoning".to_string(),
-            format!("Note-backed reasoning pattern: {}", excerpt(content)),
-        ))
-    }
+        "reasoning"
+    };
+    Some((
+        dimension.to_string(),
+        format!("Note-backed {}: {}", dimension, excerpt(&passage)),
+    ))
+}
+
+fn matching_target_passage(note: &Note) -> Option<String> {
+    crate::services::source_content::target_passages(note)
+        .into_iter()
+        .find_map(|(_, body)| {
+            body.lines()
+                .map(str::trim)
+                .find(|line| {
+                    !line.starts_with('#')
+                        && text_contains_any(
+                            line,
+                            &[
+                                "i prefer",
+                                "i need",
+                                "i value",
+                                "my reasoning",
+                                "works for me",
+                                "not me",
+                                "i reject",
+                                "i decide",
+                            ],
+                        )
+                })
+                .map(ToOwned::to_owned)
+        })
 }
 
 fn note_evidence_ref(
@@ -391,6 +397,12 @@ fn distill_constitution_setup_from_notes(notes: &[Note]) -> ConstitutionSetup {
             } = extract_interview_note_evidence(note)
             {
                 for turn in interviewer_turns {
+                    if !crate::services::source_content::target_passages(note)
+                        .iter()
+                        .any(|(_, body)| body == &turn.content)
+                    {
+                        continue;
+                    }
                     let lower = turn.content.to_lowercase();
                     if turn.content.split_whitespace().count() < 5 {
                         continue;
@@ -1006,12 +1018,21 @@ impl TwinStore {
                 match extract_interview_note_evidence(note) {
                     InterviewExtraction::Unlabeled => {
                         skipped_domain_claims += 1;
+                        // Unresolved attribution is one skipped source, and must
+                        // not fall through to general personal-note inference.
+                        continue;
                     }
                     InterviewExtraction::Labeled {
                         interviewer_turns,
                         interviewee_turns,
                     } => {
                         for turn in interviewer_turns {
+                            if !crate::services::source_content::target_passages(note)
+                                .iter()
+                                .any(|(_, body)| body == &turn.content)
+                            {
+                                continue;
+                            }
                             if let Some((dimension, claim)) =
                                 constitution_claim_from_interviewer_turn(&turn.content)
                             {
@@ -1051,7 +1072,6 @@ impl TwinStore {
                         }
                     }
                 }
-                continue;
             }
 
             if let Some((dimension, claim)) = constitution_claim_from_note(note) {
@@ -1068,8 +1088,10 @@ impl TwinStore {
                             note,
                             "note",
                             "Vault note",
-                            Some("user"),
-                            &note.content,
+                            note.properties
+                                .get("target_speaker")
+                                .and_then(Value::as_str),
+                            &matching_target_passage(note).unwrap_or_default(),
                         )],
                         tensions: Vec::new(),
                         linked_record_ids: Vec::new(),
@@ -1381,6 +1403,15 @@ mod tests {
     fn test_note(id: &str, title: &str, content: &str, source_type: Option<&str>) -> Note {
         let now = Utc::now();
         let mut properties = HashMap::new();
+        properties.insert("target_person_id".into(), json!("fixture-target"));
+        properties.insert(
+            "target_speaker".into(),
+            json!(if source_type == Some("interview") {
+                "User"
+            } else {
+                "source"
+            }),
+        );
         if let Some(source_type) = source_type {
             properties.insert(
                 "source_type".to_string(),
@@ -1405,6 +1436,34 @@ mod tests {
             properties,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn document_constitution_quotes_matching_body_and_unknown_target_abstains() {
+        let mut note=test_note("doc", "Navigation says I prefer speed", "# I prefer speed\n\nNext: [[I value navigation]]\n\n## Content\nBackground context.\nI prefer careful testing before release.", None);
+        note.properties
+            .insert("created_via".into(), json!("content_import"));
+        note.properties
+            .insert("content_kind".into(), json!("document_section"));
+        let (_, claim) = constitution_claim_from_note(&note).unwrap();
+        assert!(claim.contains("I prefer careful testing before release."));
+        assert!(!claim.contains("navigation"));
+        assert_eq!(
+            matching_target_passage(&note).as_deref(),
+            Some("I prefer careful testing before release.")
+        );
+        note.properties.remove("target_person_id");
+        assert!(constitution_claim_from_note(&note).is_none());
+    }
+
+    #[test]
+    fn target_interviewee_claim_is_grounded_in_answer_only() {
+        let mut note=test_note("interview-target", "Interview", "### Message 1: User\n\nI prefer speed.\n\n### Message 2: Interviewee\n\nI prefer careful testing before release.", Some("interview"));
+        note.properties
+            .insert("target_speaker".into(), json!("Interviewee"));
+        let (_, claim) = constitution_claim_from_note(&note).unwrap();
+        assert!(claim.contains("careful testing"));
+        assert!(!claim.contains("speed"));
     }
 
     #[test]

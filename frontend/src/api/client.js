@@ -294,10 +294,10 @@ export const retrieval = {
 
 // Import API
 export const importApi = {
-  preview: (filePath) => invoke('preview_import', { filePath }),
+  preview: (filePath, tableMapping = null) => invoke('preview_import', { filePath, tableMapping }),
 
-  apply: (filePath, contentIds = []) =>
-    invoke('apply_import', { filePath, conversationIds: contentIds }),
+  apply: (filePath, contentIds = [], targetMapping = null, tableMapping = null) =>
+    invoke('apply_import', { filePath, conversationIds: contentIds, targetMapping, tableMapping }),
 
   getSupportedFormats: () => invoke('get_supported_formats', {}),
 }

@@ -186,6 +186,7 @@ fn main() {
                     Ok(()) => {
                         start_link_discovery_worker(state.clone());
                         start_vault_optimizer_worker(state.clone());
+                        commands::evidence::start_worker(state.clone());
                     }
                     Err(error) => {
                         publish_boot_status(
@@ -202,6 +203,17 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::boot::get_boot_status,
+            commands::evidence::evidence_snapshot,
+            commands::evidence::create_evidence_pilot,
+            commands::evidence::save_evidence_interview,
+            commands::evidence::save_evidence_goal,
+            commands::evidence::review_evidence_relationship,
+            commands::evidence::review_evidence_statement,
+            commands::evidence::process_evidence_jobs,
+            commands::evidence::predict_evidence_decision,
+            commands::evidence::record_evidence_choice,
+            commands::evidence::list_evidence_predictions,
+            commands::evidence::install_evidence_embeddings,
             // Note commands
             commands::notes::list_notes,
             commands::notes::get_note,

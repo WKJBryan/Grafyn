@@ -59,6 +59,21 @@ pub struct KnowledgeStore {
 }
 
 impl KnowledgeStore {
+    pub fn vault_path(&self) -> &Path {
+        &self.vault_path
+    }
+
+    pub fn data_path(&self) -> PathBuf {
+        self.overlay_notes_dir
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf()
+    }
+
     pub fn new(vault_path: PathBuf, data_path: PathBuf) -> Self {
         if let Err(error) = std::fs::create_dir_all(&vault_path) {
             log::error!(
@@ -101,7 +116,7 @@ impl KnowledgeStore {
     }
 
     /// Rebuild the metadata cache and lookups from disk.
-    fn refresh_cache(&mut self) {
+    pub(crate) fn refresh_cache(&mut self) {
         let mut notes = Vec::new();
         self.path_index.clear();
         self.title_index.clear();

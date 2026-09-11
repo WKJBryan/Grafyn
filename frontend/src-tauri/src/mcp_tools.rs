@@ -20,11 +20,8 @@ use rmcp::{tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::io::{Cursor, Read};
-use std::path::Path;
 use std::sync::Arc;
 use tokio::sync::RwLock;
-use zip::ZipArchive;
 
 /// Shared state for the MCP server, holding all services needed by tools.
 #[derive(Clone)]
@@ -157,6 +154,12 @@ pub struct ImportParams {
     #[schemars(description = "IDs of specific content items to import. Empty array imports all.")]
     #[serde(default)]
     pub conversation_ids: Vec<String>,
+    #[serde(default)]
+    pub target_mapping: Option<crate::models::import::ImportTargetMapping>,
+    #[serde(default)]
+    pub table_mapping: Option<crate::models::import::ImportTableMapping>,
+    #[serde(default)]
+    pub preview_only: bool,
 }
 
 // ── Tool response helpers ────────────────────────────────────────────────────
@@ -204,87 +207,73 @@ fn err_result(msg: String) -> Result<CallToolResult, McpError> {
     Ok(CallToolResult::success(vec![Content::text(msg)]))
 }
 
-fn read_mcp_import_content(file_path: &str) -> Result<String, String> {
-    let extension = Path::new(file_path)
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-
-    if extension == "docx" {
-        let bytes = std::fs::read(file_path).map_err(|e| e.to_string())?;
-        return extract_mcp_docx_text(&bytes);
-    }
-
-    if extension == "pdf" {
-        let text = pdf_extract::extract_text(file_path).map_err(|e| e.to_string())?;
-        let text = text.trim().to_string();
-        return if text.is_empty() {
-            Err("PDF did not contain readable text".to_string())
-        } else {
-            Ok(text)
-        };
-    }
-
-    std::fs::read_to_string(file_path).map_err(|e| e.to_string())
-}
-
-fn extract_mcp_docx_text(bytes: &[u8]) -> Result<String, String> {
-    let cursor = Cursor::new(bytes);
-    let mut archive =
-        ZipArchive::new(cursor).map_err(|e| format!("Failed to open DOCX archive: {}", e))?;
-    let mut document = archive
-        .by_name("word/document.xml")
-        .map_err(|e| format!("Failed to find DOCX document text: {}", e))?;
-    let mut xml = String::new();
-    document
-        .read_to_string(&mut xml)
-        .map_err(|e| format!("Failed to read DOCX document text: {}", e))?;
-
-    let mut reader = quick_xml::Reader::from_str(&xml);
-    reader.config_mut().trim_text(false);
-    let mut text = String::new();
-    let mut in_text_run = false;
-
-    loop {
-        match reader.read_event() {
-            Ok(quick_xml::events::Event::Start(event)) => match event.name().as_ref() {
-                b"w:t" => in_text_run = true,
-                b"w:tab" => text.push('\t'),
-                b"w:br" => text.push('\n'),
-                _ => {}
-            },
-            Ok(quick_xml::events::Event::Empty(event)) => match event.name().as_ref() {
-                b"w:tab" => text.push('\t'),
-                b"w:br" => text.push('\n'),
-                _ => {}
-            },
-            Ok(quick_xml::events::Event::Text(event)) if in_text_run => {
-                let decoded = event
-                    .xml_content()
-                    .map_err(|e| format!("Failed to decode DOCX text: {}", e))?;
-                text.push_str(&decoded);
+impl GrafynMcpServer {
+    async fn sync_import_indexes(&self, imported: &[String]) -> Vec<String> {
+        if imported.is_empty() {
+            return Vec::new();
+        }
+        let sync = {
+            let mut store = self.knowledge_store.write().await;
+            match crate::services::topic_hub::sync_topic_hubs(&mut store) {
+                Ok(sync) => sync,
+                Err(error) => return vec![format!("Topic hub synchronization failed: {}", error)],
             }
-            Ok(quick_xml::events::Event::End(event)) => match event.name().as_ref() {
-                b"w:t" => in_text_run = false,
-                b"w:p" => {
-                    if !text.ends_with('\n') {
-                        text.push('\n');
+        };
+        let changed: std::collections::HashSet<_> =
+            imported.iter().chain(&sync.changed_note_ids).collect();
+        let notes = sync
+            .all_notes
+            .iter()
+            .filter(|note| changed.contains(&note.id))
+            .collect::<Vec<_>>();
+        let mut errors = Vec::new();
+        {
+            let mut search = self.search_service.write().await;
+            if search.is_readonly() {
+                errors
+                    .push("Search index update deferred: another process holds the writer".into());
+            }
+            for id in &sync.removed_note_ids {
+                if let Err(error) = index_commit::remove_note_for_search(&mut search, id) {
+                    errors.push(error);
+                }
+            }
+            for note in &notes {
+                if let Err(error) = index_commit::index_note_for_search(&mut search, note) {
+                    errors.push(error);
+                }
+            }
+            if let Err(error) = index_commit::commit_search(&mut search) {
+                errors.push(error);
+            }
+        }
+        if let Some(chunks) = &self.chunk_index {
+            let mut chunks = chunks.write().await;
+            if chunks.is_readonly() {
+                errors.push("Chunk index update deferred: another process holds the writer".into());
+            } else {
+                for id in &sync.removed_note_ids {
+                    if let Err(error) = chunks.remove_note_chunks(id) {
+                        errors.push(error.to_string());
                     }
                 }
-                _ => {}
-            },
-            Ok(quick_xml::events::Event::Eof) => break,
-            Err(e) => return Err(format!("Failed to parse DOCX document text: {}", e)),
-            _ => {}
+                for note in &notes {
+                    if let Err(error) = chunks.index_note_chunks(note) {
+                        errors.push(error.to_string());
+                    }
+                }
+                if let Err(error) = chunks.commit() {
+                    errors.push(error.to_string());
+                }
+            }
+        } else {
+            errors.push("Chunk index unavailable; import originals were saved".into());
         }
-    }
-
-    let content = text.trim().to_string();
-    if content.is_empty() {
-        Err("DOCX did not contain readable text".to_string())
-    } else {
-        Ok(content)
+        self.graph_index
+            .write()
+            .await
+            .build_from_notes(&sync.all_notes);
+        errors
     }
 }
 
@@ -379,6 +368,13 @@ impl GrafynMcpServer {
         let mut ks = self.knowledge_store.write().await;
         match ks.create_note(create) {
             Ok(note) => {
+                if let Err(error) = crate::services::evidence_bridge::reconcile_knowledge_store(&ks)
+                {
+                    return err_result(format!(
+                        "Note mutation completed but evidence invalidation failed: {}",
+                        error
+                    ));
+                }
                 // Update search index (if writable)
                 {
                     let mut search = self.search_service.write().await;
@@ -427,6 +423,13 @@ impl GrafynMcpServer {
         let mut ks = self.knowledge_store.write().await;
         match ks.update_note(&id, update) {
             Ok(note) => {
+                if let Err(error) = crate::services::evidence_bridge::reconcile_knowledge_store(&ks)
+                {
+                    return err_result(format!(
+                        "Note mutation completed but evidence invalidation failed: {}",
+                        error
+                    ));
+                }
                 // Update search index (if writable)
                 {
                     let mut search = self.search_service.write().await;
@@ -461,6 +464,13 @@ impl GrafynMcpServer {
         let mut ks = self.knowledge_store.write().await;
         match ks.delete_note(&params.id) {
             Ok(()) => {
+                if let Err(error) = crate::services::evidence_bridge::reconcile_knowledge_store(&ks)
+                {
+                    return err_result(format!(
+                        "Note mutation completed but evidence invalidation failed: {}",
+                        error
+                    ));
+                }
                 // Update search index (if writable)
                 {
                     let mut search = self.search_service.write().await;
@@ -559,97 +569,96 @@ impl GrafynMcpServer {
         &self,
         Parameters(params): Parameters<ImportParams>,
     ) -> Result<CallToolResult, McpError> {
-        let content = match read_mcp_import_content(&params.file_path) {
-            Ok(c) => c,
-            Err(e) => return err_result(format!("Failed to read file: {}", e)),
+        use crate::services::import::file::{parse_import_file, ParsedImport};
+        let parsed = match parse_import_file(&params.file_path, params.table_mapping.as_ref()).await
+        {
+            Ok(parsed) => parsed,
+            Err(error) => return err_result(error),
+        };
+        let (platform, items) = match parsed {
+            ParsedImport::Conversations {
+                platform,
+                conversations: all_conversations,
+            } => {
+                let to_import = if params.conversation_ids.is_empty() {
+                    all_conversations
+                } else {
+                    all_conversations
+                        .into_iter()
+                        .filter(|c| params.conversation_ids.contains(&c.id))
+                        .collect()
+                };
+                let items = to_import
+                    .iter()
+                    .map(|conv| {
+                        let mut props = std::collections::HashMap::new();
+                        props.insert(
+                            "source".into(),
+                            serde_json::Value::String(conv.platform.clone()),
+                        );
+                        props.insert(
+                            "source_id".into(),
+                            serde_json::Value::String(conv.id.clone()),
+                        );
+                        props.insert(
+                            "created_via".into(),
+                            serde_json::Value::String("mcp-import".into()),
+                        );
+                        let mut tags = conv.suggested_tags.clone();
+                        if !tags.contains(&"import".to_string()) {
+                            tags.push("import".to_string());
+                        }
+                        tags.truncate(5);
+                        (
+                            conv.title.clone(),
+                            import::format_as_markdown(conv),
+                            tags,
+                            props,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                (platform.to_string(), items)
+            }
+            ParsedImport::Document(batch) => {
+                let to_import = if params.conversation_ids.is_empty() {
+                    batch.items
+                } else {
+                    batch
+                        .items
+                        .into_iter()
+                        .filter(|item| params.conversation_ids.contains(&item.id))
+                        .collect()
+                };
+                let items = to_import
+                    .into_iter()
+                    .map(|item| {
+                        let mut props = item.metadata;
+                        props.insert(
+                            "source_id".into(),
+                            serde_json::Value::String(item.id.clone()),
+                        );
+                        (item.title, item.content, item.suggested_tags, props)
+                    })
+                    .collect::<Vec<_>>();
+                ("document".to_string(), items)
+            }
         };
 
-        let path = Path::new(&params.file_path);
-        let file_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or(&params.file_path);
-        let extension = path
-            .extension()
-            .and_then(|ext| ext.to_str())
-            .unwrap_or_default();
-
-        let (platform, items) = if let Some(platform) = import::detect_platform(&content) {
-            let all_conversations = match import::parse_content(&content) {
-                Ok(c) => c,
-                Err(e) => return err_result(format!("Failed to parse: {}", e)),
-            };
-            let to_import = if params.conversation_ids.is_empty() {
-                all_conversations
-            } else {
-                all_conversations
-                    .into_iter()
-                    .filter(|c| params.conversation_ids.contains(&c.id))
-                    .collect()
-            };
-            let items = to_import
-                .iter()
-                .map(|conv| {
-                    let mut props = std::collections::HashMap::new();
-                    props.insert(
-                        "source".into(),
-                        serde_json::Value::String(conv.platform.clone()),
-                    );
-                    props.insert(
-                        "source_id".into(),
-                        serde_json::Value::String(conv.id.clone()),
-                    );
-                    props.insert(
-                        "created_via".into(),
-                        serde_json::Value::String("mcp-import".into()),
-                    );
-                    let mut tags = conv.suggested_tags.clone();
-                    if !tags.contains(&"import".to_string()) {
-                        tags.push("import".to_string());
-                    }
-                    tags.truncate(5);
-                    (
-                        conv.title.clone(),
-                        import::format_as_markdown(conv),
-                        tags,
-                        props,
-                    )
-                })
-                .collect::<Vec<_>>();
-            (platform.to_string(), items)
-        } else {
-            let batch = match import::document::parse_document_text(file_name, extension, &content)
-            {
-                Ok(batch) => batch,
-                Err(e) => return err_result(format!("Failed to parse content: {}", e)),
-            };
-            let to_import = if params.conversation_ids.is_empty() {
-                batch.items
-            } else {
-                batch
-                    .items
-                    .into_iter()
-                    .filter(|item| params.conversation_ids.contains(&item.id))
-                    .collect()
-            };
-            let items = to_import
-                .into_iter()
-                .map(|item| {
-                    let mut props = item.metadata;
-                    props.insert(
-                        "source_id".into(),
-                        serde_json::Value::String(item.id.clone()),
-                    );
-                    (item.title, item.content, item.suggested_tags, props)
-                })
-                .collect::<Vec<_>>();
-            ("document".to_string(), items)
-        };
-
+        if params.preview_only {
+            return json_result(&serde_json::json!({"platform": platform,"items": items}));
+        }
         let mut created_ids = Vec::new();
+        let mut skipped = 0;
         let mut errors = Vec::new();
 
-        for (title, content, tags, properties) in items {
+        for (title, content, tags, mut properties) in items {
+            properties.insert(
+                "import_source_path".into(),
+                serde_json::json!(params.file_path),
+            );
+            if let Some(mapping) = &params.target_mapping {
+                mapping.apply(&mut properties);
+            }
             let note_create = NoteCreate {
                 title: title.clone(),
                 content,
@@ -664,19 +673,11 @@ impl GrafynMcpServer {
             };
 
             let mut ks = self.knowledge_store.write().await;
-            match ks.create_note(note_create) {
-                Ok(note) => {
-                    // Index in search (if writable)
-                    {
-                        let mut search = self.search_service.write().await;
-                        let _ = index_commit::index_note_for_search(&mut search, &note);
-                        let _ = index_commit::commit_search(&mut search);
-                    }
-                    // Update graph
-                    {
-                        let mut graph = self.graph_index.write().await;
-                        graph.update_note(&note);
-                    }
+            match import::create_import_note(&mut ks, note_create) {
+                Ok((_, false)) => {
+                    skipped += 1;
+                }
+                Ok((note, true)) => {
                     created_ids.push(note.id);
                 }
                 Err(e) => {
@@ -685,9 +686,18 @@ impl GrafynMcpServer {
             }
         }
 
+        errors.extend(self.sync_import_indexes(&created_ids).await);
+        let evidence_processing = {
+            let store = self.knowledge_store.read().await;
+            crate::services::evidence_bridge::reconcile_knowledge_store(&store)
+                .map(|_| "queued".to_string())
+                .unwrap_or_else(|e| format!("pending: {}", e))
+        };
         let result = serde_json::json!({
             "platform": platform,
+            "evidence_processing": evidence_processing,
             "imported": created_ids.len(),
+            "skipped": skipped,
             "note_ids": created_ids,
             "errors": errors,
         });

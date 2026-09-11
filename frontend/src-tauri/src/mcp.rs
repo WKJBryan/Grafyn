@@ -114,7 +114,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let retrieval_service = RetrievalService::new(data_path.clone());
 
     // Try to open chunk index (read-only — Tauri app may hold the writer lock)
-    let chunk_index = match ChunkIndex::new_readonly(data_path.clone()) {
+    let chunk_index = match ChunkIndex::new(data_path.clone()).or_else(|_|ChunkIndex::new_readonly(data_path.clone())) {
         Ok(ci) => {
             log::info!("Chunk index opened in read-only mode");
             Some(Arc::new(RwLock::new(ci)))
@@ -140,6 +140,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
 
     log::info!("Starting Grafyn MCP server on stdio...");
+
+    let evidence_store=server.knowledge_store.clone();
+    let ollama_url=SettingsService::load().unwrap_or_else(|_|SettingsService::load_defaults()).get().ollama_base_url.clone();
+    tokio::spawn(async move {
+        let mut interval=tokio::time::interval(std::time::Duration::from_secs(30));
+        loop {
+            interval.tick().await;
+            let location={
+                let mut store=evidence_store.write().await;
+                store.refresh_cache();
+                services::evidence_bridge::reconcile_knowledge_store(&store)
+            };
+            match location {
+                Ok(location)=>{if let Err(error)=services::evidence_bridge::process_one(&location,&ollama_url).await{log::warn!("Evidence worker: {}",error);}},
+                Err(error)=>log::warn!("Evidence reconciliation: {}",error),
+            }
+        }
+    });
 
     // Serve over stdio (Claude Desktop communicates via stdin/stdout)
     let service = server
