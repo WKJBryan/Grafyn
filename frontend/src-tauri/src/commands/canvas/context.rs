@@ -1,4 +1,4 @@
-use super::shared::ModelProviderRoute;
+use super::shared::{CanvasTwinTarget, ModelProviderRoute};
 use super::working_memory::{
     build_canvas_messages, compose_system_prompt, format_working_memory_for_prompt,
     memory_for_follow_up, rewrite_retrieval_query,
@@ -8,6 +8,7 @@ use crate::models::canvas::{
     CanvasSession, ContextMode, DecisionPromptMetadata, PromptRequest, PromptType, TileContextNote,
     TwinAnswerMode,
 };
+use crate::models::canvas_context::CanvasNoteExcerpt;
 use crate::models::note::ChunkResult;
 use crate::models::twin::{
     ActionGap, ConstitutionItem, ConstitutionSetup, DecisionEpisode, TwinContextRecord,
@@ -15,13 +16,16 @@ use crate::models::twin::{
 use crate::services::ollama::OllamaService;
 use crate::services::openrouter::{ChatMessage, OpenRouterService};
 use crate::services::retrieval::RetrievalResult;
-use crate::services::twin::{parse_twin_prediction, TwinStore};
+use crate::services::twin::parse_twin_prediction;
 use crate::AppState;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
 const MIN_RETRIEVAL_SCORE_FOR_NOTES: f32 = 5.0;
+#[cfg(test)]
+#[path = "context_regression_tests.rs"]
+mod context_regression_tests;
 const MIN_CANVAS_QUERY_TOKEN_LEN: usize = 3;
 const CANVAS_RETRIEVAL_STOPWORDS: &[&str] = &[
     "a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "do", "for", "from", "how", "i",
@@ -38,7 +42,7 @@ const MAX_TWIN_CASE_CONTEXT: usize = 5;
 const TWIN_CASE_FIELD_MAX_CHARS: usize = 800;
 const TWIN_CASE_CORRECTION_MAX_CHARS: usize = 500;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct ResolvedPromptContext {
     pub(super) messages: Vec<ChatMessage>,
     pub(super) context_notes: Vec<TileContextNote>,
@@ -52,6 +56,11 @@ pub(super) struct ResolvedPromptContext {
     pub(super) twin_context_prompt: Option<String>,
     pub(super) context_version: Option<String>,
     pub(super) decision_case_ids: Vec<String>,
+    pub(super) retrieval_status: String,
+    pub(super) retrieval_error: Option<String>,
+    pub(super) included_memory: Option<String>,
+    pub(super) note_excerpts: Vec<CanvasNoteExcerpt>,
+    pub(super) destination: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,10 +135,6 @@ fn should_use_retrieved_notes(
         return RetrievalDecisionReason::NoResults;
     };
 
-    if top_result.score < MIN_RETRIEVAL_SCORE_FOR_NOTES {
-        return RetrievalDecisionReason::WeakTopScore;
-    }
-
     if !top_result
         .relevance_reasons
         .iter()
@@ -139,6 +144,30 @@ fn should_use_retrieved_notes(
     }
 
     let query_tokens = normalize_canvas_query_tokens(prompt);
+    // BM25 varies with corpus size: an exact hit in a one-note vault can score
+    // below 1. Preserve the ordinary gate, but admit an explicit lexical hit.
+    let exact_hit = retrieval_results.iter().any(|result| {
+        let title_tokens = normalize_canvas_query_tokens(&result.note.title);
+        let snippet_tokens = normalize_canvas_query_tokens(&result.snippet);
+        result
+            .relevance_reasons
+            .iter()
+            .any(|reason| reason == "keyword match")
+            && !query_tokens.is_empty()
+            && (query_tokens == title_tokens
+                || (query_tokens.len() >= 2
+                    && query_tokens
+                        .iter()
+                        .map(|token| token.chars().count())
+                        .sum::<usize>()
+                        >= 12
+                    && snippet_tokens
+                        .windows(query_tokens.len())
+                        .any(|part| part == query_tokens)))
+    });
+    if top_result.score < MIN_RETRIEVAL_SCORE_FOR_NOTES && !exact_hit {
+        return RetrievalDecisionReason::WeakTopScore;
+    }
 
     let mut saw_snippet = false;
     for result in retrieval_results {
@@ -168,6 +197,66 @@ pub(super) async fn resolve_prompt_context(
     session: &CanvasSession,
     request: &PromptRequest,
 ) -> Result<ResolvedPromptContext, String> {
+    let mut resolved = assemble_prompt_context(state, session, request).await?;
+    resolved.included_memory = included_working_memory(session, request).filter(|memory| {
+        resolved
+            .system_prompt
+            .as_ref()
+            .is_some_and(|prompt| prompt.contains(memory))
+    });
+    resolved.destination = Some(if request.runtime_provider.as_deref() == Some("ollama") {
+        state.ollama.read().await.base_url().to_string()
+    } else {
+        "https://openrouter.ai/api/v1".into()
+    });
+    let store = state.knowledge_store.read().await;
+    resolved.note_excerpts = resolved
+        .context_notes
+        .iter()
+        .map(|note| {
+            let original = store.get_note(&note.id).ok();
+            note_excerpt(note, original.as_ref().map(|note| note.content.as_str()))
+        })
+        .collect();
+    Ok(resolved)
+}
+
+fn included_working_memory(session: &CanvasSession, request: &PromptRequest) -> Option<String> {
+    if request.context_mode == ContextMode::None {
+        return None;
+    }
+    if request.context_mode == ContextMode::Twin {
+        return format_working_memory_for_prompt(&session.working_memory);
+    }
+    if request.parent_debate_id.is_some() {
+        return None;
+    }
+    format_working_memory_for_prompt(&memory_for_follow_up(session, request))
+}
+
+fn note_excerpt(note: &TileContextNote, original: Option<&str>) -> CanvasNoteExcerpt {
+    let included_chars = note.snippet.chars().count();
+    let original_chars = original.map(|text| text.chars().count());
+    let selection = match original {
+        Some(text) if text == note.snippet => "whole_note",
+        Some(text) if truncate_note_context_content(text, 1500) == note.snippet => "truncated_note",
+        _ => "selected_passages",
+    };
+    CanvasNoteExcerpt {
+        note_id: note.id.clone(),
+        text: note.snippet.clone(),
+        selection: selection.into(),
+        original_chars,
+        included_chars,
+        truncated: selection == "truncated_note",
+    }
+}
+
+async fn assemble_prompt_context(
+    state: &AppState,
+    session: &CanvasSession,
+    request: &PromptRequest,
+) -> Result<ResolvedPromptContext, String> {
     let messages = build_canvas_messages(session, request)?;
 
     if request.context_mode == ContextMode::Twin {
@@ -179,15 +268,20 @@ pub(super) async fn resolve_prompt_context(
         ContextMode::KnowledgeSearch | ContextMode::Semantic
     ) {
         let pinned_ids = session.pinned_note_ids.clone();
-        let retrieval_query = rewrite_retrieval_query(
-            &request.prompt,
-            &memory_for_follow_up(session, request),
-        );
+        let retrieval_query =
+            rewrite_retrieval_query(&request.prompt, &memory_for_follow_up(session, request));
 
         // Quality gate: note-level retrieval to check if vault has relevant content
-        let retrieval_results = run_retrieval(state, &retrieval_query, 5, &pinned_ids)
-            .await
-            .unwrap_or_default();
+        let retrieval_results = match run_retrieval(state, &retrieval_query, 5, &pinned_ids).await {
+            Ok(results) => results,
+            Err(error) => {
+                let mut resolved =
+                    resolve_pinned_only_context(state, session, request, messages).await?;
+                resolved.retrieval_status = "error".into();
+                resolved.retrieval_error = Some(error.to_string());
+                return Ok(resolved);
+            }
+        };
 
         let retrieval_decision = should_use_retrieved_notes(&retrieval_query, &retrieval_results);
         if retrieval_decision != RetrievalDecisionReason::UseRetrievedNotes {
@@ -196,7 +290,16 @@ pub(super) async fn resolve_prompt_context(
                 request.prompt,
                 retrieval_decision
             );
-            return resolve_pinned_only_context(state, session, request, messages).await;
+            let mut resolved =
+                resolve_pinned_only_context(state, session, request, messages).await?;
+            resolved.retrieval_status = if retrieval_decision == RetrievalDecisionReason::NoResults
+            {
+                "no_matches"
+            } else {
+                "filtered"
+            }
+            .into();
+            return Ok(resolved);
         }
 
         // Check if chunk-level retrieval is enabled
@@ -207,7 +310,7 @@ pub(super) async fn resolve_prompt_context(
 
         if chunk_enabled {
             // Chunk-level context: retrieve relevant paragraphs within token budget
-            let chunks = {
+            let chunks_result = {
                 let retrieval = state.retrieval_service.read().await;
                 let chunk_index = state.chunk_index.read().await;
                 let graph = state.graph_index.read().await;
@@ -222,7 +325,17 @@ pub(super) async fn resolve_prompt_context(
                         token_budget,
                         &pinned_ids,
                     )
-                    .unwrap_or_default()
+                    .map_err(|error| format!("Chunk retrieval failed: {error}"))
+            };
+            let chunks = match chunks_result {
+                Ok(chunks) => chunks,
+                Err(error) => {
+                    let mut resolved =
+                        resolve_pinned_only_context(state, session, request, messages).await?;
+                    resolved.retrieval_status = "error".into();
+                    resolved.retrieval_error = Some(error);
+                    return Ok(resolved);
+                }
             };
 
             if chunks.is_empty() {
@@ -260,7 +373,12 @@ pub(super) async fn resolve_prompt_context(
                         Some(TileContextNote {
                             id: c.parent_note_id.clone(),
                             title: c.parent_title.clone(),
-                            snippet: truncate_note_context_content(&c.text, 200),
+                            snippet: chunks
+                                .iter()
+                                .filter(|chunk| chunk.parent_note_id == c.parent_note_id)
+                                .map(|chunk| chunk.text.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n\n"),
                             score: c.search_score,
                             pinned: pinned_ids.contains(&c.parent_note_id),
                         })
@@ -270,9 +388,16 @@ pub(super) async fn resolve_prompt_context(
                 })
                 .collect();
 
-            let note_prompt = build_chunk_context_prompt(&chunks);
-            let context_notes =
-                merge_pinned_context_notes(state, context_notes, &pinned_ids).await;
+            let mut note_prompt = build_chunk_context_prompt(&chunks);
+            let context_notes = merge_pinned_context_notes(state, context_notes, &pinned_ids).await;
+            let additional_pins: Vec<_> = context_notes
+                .iter()
+                .filter(|note| note.pinned && !seen_notes.contains(&note.id))
+                .map(|note| (note.id.clone(), note.title.clone(), note.snippet.clone()))
+                .collect();
+            if !additional_pins.is_empty() {
+                note_prompt.push_str(&build_note_context_prompt(&additional_pins));
+            }
 
             Ok(ResolvedPromptContext {
                 messages,
@@ -285,6 +410,9 @@ pub(super) async fn resolve_prompt_context(
                 twin_context_prompt: None,
                 context_version: None,
                 decision_case_ids: Vec::new(),
+                retrieval_status: "included".into(),
+                retrieval_error: None,
+                ..Default::default()
             })
         } else {
             log::info!("Canvas using note-level context (chunk retrieval disabled)");
@@ -310,6 +438,9 @@ pub(super) async fn resolve_prompt_context(
             twin_context_prompt: None,
             context_version: None,
             decision_case_ids: Vec::new(),
+            retrieval_status: "included".into(),
+            retrieval_error: None,
+            ..Default::default()
         })
     }
 }
@@ -321,16 +452,21 @@ async fn resolve_twin_prompt_context(
     request: &PromptRequest,
 ) -> Result<ResolvedPromptContext, String> {
     let pinned_ids = session.pinned_note_ids.clone();
-    let retrieval_query = rewrite_retrieval_query(
-        &request.prompt,
-        &memory_for_follow_up(session, request),
-    );
-    let retrieval_results = run_retrieval(state, &retrieval_query, 5, &pinned_ids)
-        .await
-        .unwrap_or_default();
+    let retrieval_query =
+        rewrite_retrieval_query(&request.prompt, &memory_for_follow_up(session, request));
+    let retrieval_results = match run_retrieval(state, &retrieval_query, 5, &pinned_ids).await {
+        Ok(results) => results,
+        Err(error) => {
+            let mut resolved =
+                resolve_pinned_only_context(state, session, request, messages).await?;
+            resolved.retrieval_status = "error".into();
+            resolved.retrieval_error = Some(format!("Twin note retrieval failed: {error}"));
+            return Ok(resolved);
+        }
+    };
 
-    let should_use_notes = should_use_retrieved_notes(&retrieval_query, &retrieval_results)
-        == RetrievalDecisionReason::UseRetrievedNotes;
+    let retrieval_decision = should_use_retrieved_notes(&retrieval_query, &retrieval_results);
+    let should_use_notes = retrieval_decision == RetrievalDecisionReason::UseRetrievedNotes;
     let mut context_notes = Vec::new();
     let mut note_contexts = Vec::new();
 
@@ -341,7 +477,7 @@ async fn resolve_twin_prompt_context(
         };
 
         if chunk_enabled {
-            let chunks = {
+            let chunks_result = {
                 let retrieval = state.retrieval_service.read().await;
                 let chunk_index = state.chunk_index.read().await;
                 let graph = state.graph_index.read().await;
@@ -356,7 +492,17 @@ async fn resolve_twin_prompt_context(
                         token_budget,
                         &pinned_ids,
                     )
-                    .unwrap_or_default()
+                    .map_err(|error| format!("Twin chunk retrieval failed: {error}"))
+            };
+            let chunks = match chunks_result {
+                Ok(chunks) => chunks,
+                Err(error) => {
+                    let mut resolved =
+                        resolve_pinned_only_context(state, session, request, messages).await?;
+                    resolved.retrieval_status = "error".into();
+                    resolved.retrieval_error = Some(error);
+                    return Ok(resolved);
+                }
             };
 
             if !chunks.is_empty() {
@@ -461,6 +607,9 @@ async fn resolve_twin_prompt_context(
         .map(|episode| episode.id.clone())
         .collect::<Vec<_>>();
 
+    // Only the budget-selected evidence reaches the model. Derive receipts after
+    // selection, including every selected passage from each parent note.
+    context_notes = selected_context_notes(&selection.notes, &context_notes);
     let twin_prompt = build_twin_context_prompt(
         &setup,
         &selection.cases,
@@ -493,7 +642,38 @@ async fn resolve_twin_prompt_context(
         twin_context_prompt: Some(twin_prompt),
         context_version: Some(TWIN_CONTEXT_VERSION.to_string()),
         decision_case_ids,
+        retrieval_status: match retrieval_decision {
+            RetrievalDecisionReason::UseRetrievedNotes => "included",
+            RetrievalDecisionReason::NoResults => "no_matches",
+            _ => "filtered",
+        }
+        .into(),
+        retrieval_error: None,
+        ..Default::default()
     })
+}
+
+fn selected_context_notes(
+    selected: &[(String, String, String)],
+    candidates: &[TileContextNote],
+) -> Vec<TileContextNote> {
+    let mut notes: Vec<TileContextNote> = Vec::new();
+    for (id, title, text) in selected {
+        if let Some(note) = notes.iter_mut().find(|note| &note.id == id) {
+            note.snippet.push_str("\n\n");
+            note.snippet.push_str(text);
+        } else {
+            let candidate = candidates.iter().find(|note| &note.id == id);
+            notes.push(TileContextNote {
+                id: id.clone(),
+                title: title.clone(),
+                snippet: text.clone(),
+                score: candidate.map(|note| note.score).unwrap_or_default(),
+                pinned: candidate.is_some_and(|note| note.pinned),
+            });
+        }
+    }
+    notes
 }
 
 /// Fetch full note content for retrieval results, returning (id, title, truncated_content) tuples.
@@ -525,14 +705,18 @@ async fn resolve_note_level_context(
 ) -> Result<ResolvedPromptContext, String> {
     let note_contexts = fetch_note_contexts(state, retrieval_results).await;
 
-    let mut context_notes: Vec<TileContextNote> = retrieval_results
+    let mut context_notes: Vec<TileContextNote> = note_contexts
         .iter()
-        .map(|r| TileContextNote {
-            id: r.note.id.clone(),
-            title: r.note.title.clone(),
-            snippet: r.snippet.clone(),
-            score: r.score,
-            pinned: pinned_ids.contains(&r.note.id),
+        .map(|(id, title, content)| TileContextNote {
+            id: id.clone(),
+            title: title.clone(),
+            snippet: content.clone(),
+            score: retrieval_results
+                .iter()
+                .find(|r| &r.note.id == id)
+                .map(|r| r.score)
+                .unwrap_or_default(),
+            pinned: pinned_ids.contains(id),
         })
         .collect();
     context_notes = merge_pinned_context_notes(state, context_notes, pinned_ids).await;
@@ -557,6 +741,9 @@ async fn resolve_note_level_context(
         twin_context_prompt: None,
         context_version: None,
         decision_case_ids: Vec::new(),
+        retrieval_status: "included".into(),
+        retrieval_error: None,
+        ..Default::default()
     })
 }
 
@@ -572,7 +759,7 @@ async fn resolve_pinned_only_context(
         .map(|(id, title, content)| TileContextNote {
             id: id.clone(),
             title: title.clone(),
-            snippet: truncate_note_context_content(content, 200),
+            snippet: content.clone(),
             score: 0.0,
             pinned: true,
         })
@@ -594,13 +781,13 @@ async fn resolve_pinned_only_context(
         twin_context_prompt: None,
         context_version: None,
         decision_case_ids: Vec::new(),
+        retrieval_status: "included".into(),
+        retrieval_error: None,
+        ..Default::default()
     })
 }
 
-async fn fetch_notes_by_ids(
-    state: &AppState,
-    ids: &[String],
-) -> Vec<(String, String, String)> {
+async fn fetch_notes_by_ids(state: &AppState, ids: &[String]) -> Vec<(String, String, String)> {
     if ids.is_empty() {
         return Vec::new();
     }
@@ -629,7 +816,7 @@ async fn merge_pinned_context_notes(
         context_notes.push(TileContextNote {
             id,
             title,
-            snippet: truncate_note_context_content(&content, 200),
+            snippet: content,
             score: 0.0,
             pinned: true,
         });
@@ -886,7 +1073,7 @@ fn build_twin_prediction_user_message(
 /// provider, then re-lock to attach.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_sealed_twin_prediction(
-    twin_store: Arc<RwLock<TwinStore>>,
+    twin_store: CanvasTwinTarget,
     openrouter: Arc<RwLock<OpenRouterService>>,
     ollama: Arc<RwLock<OllamaService>>,
     provider_route: ModelProviderRoute,
@@ -901,7 +1088,7 @@ pub(super) async fn run_sealed_twin_prediction(
     decision_metadata: Option<DecisionPromptMetadata>,
 ) {
     let built = {
-        let mut store = twin_store.write().await;
+        let Some(mut store) = twin_store.write_if_current().await else { return; };
         let setup = match store.get_constitution_setup() {
             Ok(setup) => setup,
             Err(error) => {
@@ -1005,7 +1192,7 @@ pub(super) async fn run_sealed_twin_prediction(
     match result {
         Ok(raw) => {
             let draft = parse_twin_prediction(&raw, &options);
-            let mut store = twin_store.write().await;
+            let Some(mut store) = twin_store.write_if_current().await else { return; };
             if let Err(error) = store.attach_twin_prediction(
                 &episode_id,
                 draft,
@@ -1017,7 +1204,7 @@ pub(super) async fn run_sealed_twin_prediction(
         }
         Err(error) => {
             log::warn!("Sealed twin prediction call failed for {episode_id}: {error}");
-            let mut store = twin_store.write().await;
+            let Some(mut store) = twin_store.write_if_current().await else { return; };
             let _ = store.mark_twin_prediction_failed(&episode_id);
         }
     }
@@ -1388,6 +1575,8 @@ mod tests {
             pinned_note_ids: Vec::new(),
             working_memory: crate::models::canvas::CanvasWorkingMemory::default(),
             branch_memories: std::collections::HashMap::new(),
+            working_note_links: Default::default(),
+            reader_state: serde_json::Value::Null,
         }
     }
 
@@ -1408,6 +1597,9 @@ mod tests {
             twin_answer_mode: TwinAnswerMode::default(),
             twin_context_policy: None,
             twin_llm_provider: None,
+            runtime_provider: None,
+            prepared_context_id: None,
+            synthesis_sources: Vec::new(),
             decision_metadata: None,
             parent_tile_id: Some(parent_tile_id.to_string()),
             parent_model_id: Some(parent_model_id.to_string()),
@@ -1431,6 +1623,9 @@ mod tests {
             twin_answer_mode: TwinAnswerMode::default(),
             twin_context_policy: None,
             twin_llm_provider: None,
+            runtime_provider: None,
+            prepared_context_id: None,
+            synthesis_sources: Vec::new(),
             decision_metadata: None,
             parent_tile_id: None,
             parent_model_id: None,

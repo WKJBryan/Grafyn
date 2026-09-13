@@ -193,6 +193,11 @@ impl UserSettings {
 
     /// Get the effective vault path (with default fallback)
     pub fn effective_vault_path(&self) -> std::path::PathBuf {
+        if let Some(default) = crate::services::app_paths::test_path("vault") {
+            let path = self.vault_path.as_ref().map(std::path::PathBuf::from).unwrap_or(default);
+            crate::services::app_paths::validate_test_vault(&path).expect("Configured vault escapes isolated candidate storage");
+            return path;
+        }
         if let Some(ref path) = self.vault_path {
             std::path::PathBuf::from(path)
         } else {
@@ -206,6 +211,7 @@ impl UserSettings {
 
     /// Get the effective data path (always in app data directory)
     pub fn effective_data_path(&self) -> std::path::PathBuf {
+        if let Some(path) = crate::services::app_paths::test_path("data") { return path; }
         dirs::data_local_dir()
             .unwrap_or_else(|| {
                 dirs::document_dir().unwrap_or_else(|| std::path::PathBuf::from("."))

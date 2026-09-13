@@ -29,6 +29,10 @@ pub struct CanvasSession {
     pub working_memory: CanvasWorkingMemory,
     #[serde(default)]
     pub branch_memories: HashMap<String, CanvasWorkingMemory>,
+    #[serde(default)]
+    pub working_note_links: HashMap<String, crate::models::canvas_working_note::WorkingNoteLink>,
+    #[serde(default)]
+    pub reader_state: serde_json::Value,
 }
 
 fn default_status() -> String {
@@ -52,6 +56,8 @@ impl Default for CanvasSession {
             pinned_note_ids: Vec::new(),
             working_memory: CanvasWorkingMemory::default(),
             branch_memories: HashMap::new(),
+            working_note_links: HashMap::new(),
+            reader_state: serde_json::Value::Null,
         }
     }
 }
@@ -190,6 +196,12 @@ pub struct PromptTile {
     #[serde(default)]
     pub twin_llm_provider: Option<String>,
     #[serde(default)]
+    pub runtime_provider: Option<String>,
+    #[serde(default)]
+    pub context_receipt: Option<crate::models::canvas_context::CanvasContextReceipt>,
+    #[serde(default)]
+    pub synthesis_sources: Vec<crate::models::canvas_context::SynthesisSource>,
+    #[serde(default)]
     pub decision_metadata: Option<DecisionPromptMetadata>,
     #[serde(default)]
     pub decision_episode_id: Option<String>,
@@ -222,6 +234,9 @@ impl Default for PromptTile {
             twin_answer_mode: TwinAnswerMode::default(),
             twin_context_policy: None,
             twin_llm_provider: None,
+            runtime_provider: None,
+            context_receipt: None,
+            synthesis_sources: Vec::new(),
             decision_metadata: None,
             decision_episode_id: None,
             web_search: false,
@@ -289,6 +304,8 @@ pub struct ModelResponse {
     pub tokens_used: Option<u32>,
     #[serde(default)]
     pub cost_usd: Option<f64>,
+    #[serde(default)]
+    pub context_receipt: Option<crate::models::canvas_context::CanvasContextReceipt>,
     pub created_at: DateTime<Utc>,
     #[serde(default)]
     pub position: TilePosition,
@@ -305,6 +322,7 @@ impl Default for ModelResponse {
             error: None,
             tokens_used: None,
             cost_usd: None,
+            context_receipt: None,
             created_at: Utc::now(),
             position: TilePosition {
                 x: 0.0,
@@ -330,6 +348,8 @@ pub enum ResponseStatus {
 /// A debate between models (restructured from DebateRound)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Debate {
+    #[serde(default)]
+    pub runtime_provider: Option<String>,
     pub id: String,
     #[serde(default)]
     pub participating_models: Vec<String>,
@@ -360,6 +380,7 @@ impl Default for Debate {
     fn default() -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
+            runtime_provider: None,
             participating_models: Vec::new(),
             source_tile_ids: Vec::new(),
             rounds: Vec::new(),
@@ -413,6 +434,7 @@ pub struct SessionUpdate {
     pub status: Option<String>,
     pub viewport: Option<CanvasViewport>,
     pub pinned_note_ids: Option<Vec<String>>,
+    pub reader_state: Option<serde_json::Value>,
 }
 
 /// Minimal session metadata for list views
@@ -462,6 +484,12 @@ pub struct PromptRequest {
     pub twin_context_policy: Option<String>,
     #[serde(default)]
     pub twin_llm_provider: Option<String>,
+    #[serde(default)]
+    pub runtime_provider: Option<String>,
+    #[serde(default)]
+    pub prepared_context_id: Option<String>,
+    #[serde(default)]
+    pub synthesis_sources: Vec<crate::models::canvas_context::SynthesisSource>,
     #[serde(default)]
     pub decision_metadata: Option<DecisionPromptMetadata>,
     #[serde(default)]
@@ -713,6 +741,8 @@ pub enum CanvasStreamEvent {
 /// Request to start a debate
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DebateStartRequest {
+    #[serde(default)]
+    pub runtime_provider: Option<String>,
     pub source_tile_ids: Vec<String>,
     pub participating_models: Vec<String>,
     #[serde(default = "default_debate_mode")]

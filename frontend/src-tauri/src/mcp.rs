@@ -156,6 +156,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Resolve vault and data paths from CLI args, settings file, or defaults.
 fn resolve_paths(cli_vault: Option<PathBuf>, cli_data: Option<PathBuf>) -> (PathBuf, PathBuf) {
+    for path in cli_vault.iter().chain(cli_data.iter()) {
+        services::app_paths::validate_test_vault(path).expect("MCP path escapes isolated candidate storage");
+    }
     // Try loading from settings if CLI args aren't provided
     let settings = if cli_vault.is_none() || cli_data.is_none() {
         SettingsService::load().ok()
@@ -165,21 +168,11 @@ fn resolve_paths(cli_vault: Option<PathBuf>, cli_data: Option<PathBuf>) -> (Path
 
     let vault_path = cli_vault
         .or_else(|| settings.as_ref().map(|s| s.vault_path()))
-        .unwrap_or_else(|| {
-            dirs::document_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("Grafyn")
-                .join("vault")
-        });
+        .unwrap_or_else(|| models::settings::UserSettings::default().effective_vault_path());
 
     let data_path = cli_data
         .or_else(|| settings.as_ref().map(|s| s.data_path()))
-        .unwrap_or_else(|| {
-            dirs::data_local_dir()
-                .unwrap_or_else(|| dirs::document_dir().unwrap_or_else(|| PathBuf::from(".")))
-                .join("Grafyn")
-                .join("data")
-        });
+        .unwrap_or_else(|| models::settings::UserSettings::default().effective_data_path());
 
     (vault_path, data_path)
 }

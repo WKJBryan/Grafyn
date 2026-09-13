@@ -1,5 +1,7 @@
 pub mod atomic_io;
+pub mod app_paths;
 pub mod canvas_store;
+pub mod canvas_working_note;
 pub mod chunk_index;
 pub mod feedback;
 pub mod graph_index;

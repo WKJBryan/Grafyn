@@ -1,5 +1,7 @@
 pub mod boot;
 pub mod canvas;
+pub mod canvas_working_note;
+pub mod canvas_context;
 pub mod feedback;
 pub mod import;
 pub mod link_discovery;

@@ -19,10 +19,7 @@ pub struct SettingsService {
 impl SettingsService {
     /// Create a SettingsService with default settings (used as fallback)
     pub fn load_defaults() -> Self {
-        let config_dir = dirs::config_dir()
-            .or_else(|| dirs::data_local_dir())
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("Grafyn");
+        let config_dir = config_directory();
 
         if let Err(e) = std::fs::create_dir_all(&config_dir) {
             log::error!(
@@ -40,10 +37,7 @@ impl SettingsService {
 
     /// Load settings from disk or create defaults
     pub fn load() -> Result<Self> {
-        let config_dir = dirs::config_dir()
-            .or_else(|| dirs::data_local_dir())
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join("Grafyn");
+        let config_dir = config_directory();
 
         if let Err(e) = std::fs::create_dir_all(&config_dir) {
             log::error!(
@@ -104,6 +98,7 @@ impl SettingsService {
         if let Some(vault_path) = update.vault_path {
             // Validate the path exists (or can be created)
             let path = PathBuf::from(&vault_path);
+            super::app_paths::validate_test_vault(&path).map_err(anyhow::Error::msg)?;
             if !path.exists() {
                 std::fs::create_dir_all(&path).context("Failed to create vault directory")?;
             }
@@ -368,7 +363,13 @@ fn quarantine_corrupt_file(path: &Path) {
     }
 }
 
+fn config_directory() -> PathBuf {
+    super::app_paths::test_path("config").unwrap_or_else(|| dirs::config_dir()
+        .or_else(dirs::data_local_dir).unwrap_or_else(|| PathBuf::from(".")).join("Grafyn"))
+}
+
 fn keyring_entry() -> Result<keyring::Entry> {
+    anyhow::ensure!(!super::app_paths::is_isolated(), "OS keychain is disabled for isolated candidate runs");
     keyring::Entry::new(KEYRING_SERVICE, OPENROUTER_KEY_ACCOUNT)
         .context("Failed to initialize OS keychain entry")
 }

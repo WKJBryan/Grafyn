@@ -1,7 +1,8 @@
-use super::context::{resolve_prompt_context, run_sealed_twin_prediction, TWIN_CONTEXT_VERSION};
+use super::context::{run_sealed_twin_prediction, TWIN_CONTEXT_VERSION};
+use super::preparation::{context_receipt, resolve_prepared_context};
 use super::working_memory::spawn_working_memory_compile;
 use super::shared::{
-    append_canvas_trace, effective_model_ids, resolve_model_route, ModelProviderRoute,
+    append_scoped_canvas_trace as append_canvas_trace, CanvasTwinTarget, effective_model_ids, inherit_prompt_runtime, resolve_runtime_route, snapshot_ollama_service, validate_runtime_models, ModelProviderRoute,
 };
 use crate::models::canvas::{
     AddModelsRequest, CanvasStreamEvent, ModelResponse, PromptRequest, PromptTile, PromptType,
@@ -10,7 +11,6 @@ use crate::models::canvas::{
 use crate::models::twin::{
     DecisionEpisodeCreate, PrimitiveDecisionAssessment, ReflectionCardCreate, TraceEventType,
 };
-use crate::services::twin::TwinStore;
 use crate::services::openrouter::StreamUpdate;
 use crate::AppState;
 use chrono::Utc;
@@ -48,23 +48,33 @@ pub async fn send_prompt(
     mut request: PromptRequest,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
+    let twin_target = CanvasTwinTarget::capture(&state.twin_store).await;
     let tile_id = uuid::Uuid::new_v4().to_string();
     let now = Utc::now();
+    let session = {
+        let mut store = state.canvas_store.write().await;
+        store.get_session(&session_id).map_err(|e| e.to_string())?
+    };
     let model_route = {
         let settings = state.settings_service.read().await;
-        resolve_model_route(
+        inherit_prompt_runtime(&mut request, &session, settings.get())?;
+        resolve_runtime_route(
             &request.prompt_type,
             &request.context_mode,
+            request.runtime_provider.as_deref(),
             request.twin_llm_provider.as_deref(),
             settings.get(),
         )?
     };
     request.models = effective_model_ids(&model_route, &request.models);
-    let session = {
-        let mut store = state.canvas_store.write().await;
-        store.get_session(&session_id).map_err(|e| e.to_string())?
-    };
-    let resolved_context = resolve_prompt_context(state.inner(), &session, &request).await?;
+    validate_runtime_models(state.inner(), &model_route, &request.models).await?;
+    request.runtime_provider = Some(model_route.provider.as_str().to_string());
+    if model_route.provider == ModelProviderRoute::Ollama { request.web_search = false; }
+
+    let resolved_context = resolve_prepared_context(state.inner(), &session, &request).await?;
+    let ollama_arc = Arc::new(RwLock::new(snapshot_ollama_service(
+        &*state.ollama.read().await, &model_route.provider, resolved_context.destination.as_deref(),
+    )?));
     let decision_episode_id = if request.prompt_type == PromptType::Decision {
         Some(uuid::Uuid::new_v4().to_string())
     } else {
@@ -74,6 +84,8 @@ pub async fn send_prompt(
     // Compute LLM node positions (offset from prompt tile)
     let prompt_pos = request.position.clone().unwrap_or_default();
     let llm_start_x = prompt_pos.x + prompt_pos.width + LLM_NODE_X_GAP;
+
+    let recorded_context = context_receipt(&request, &resolved_context);
 
     // Create initial responses map with positions
     let mut responses: HashMap<String, ModelResponse> = HashMap::new();
@@ -85,6 +97,7 @@ pub async fn send_prompt(
             ModelResponse {
                 id: uuid::Uuid::new_v4().to_string(),
                 model_id: model_id.clone(),
+                context_receipt: Some(recorded_context.clone()),
                 model_name,
                 content: String::new(),
                 status: ResponseStatus::Pending,
@@ -117,11 +130,14 @@ pub async fn send_prompt(
         parent_model_id: request.parent_model_id,
         parent_debate_id: request.parent_debate_id.clone(),
         context_notes: resolved_context.context_notes.clone(),
+        context_receipt: Some(recorded_context),
+        synthesis_sources: request.synthesis_sources.clone(),
         approved_twin_records: resolved_context.approved_twin_records.clone(),
         candidate_twin_records: resolved_context.candidate_twin_records.clone(),
         twin_answer_mode: request.twin_answer_mode.clone(),
         twin_context_policy: request.twin_context_policy.clone(),
         twin_llm_provider: request.twin_llm_provider.clone(),
+        runtime_provider: request.runtime_provider.clone(),
         decision_metadata: request.decision_metadata.clone(),
         decision_episode_id: decision_episode_id.clone(),
         web_search: request.web_search,
@@ -137,14 +153,16 @@ pub async fn send_prompt(
             .map_err(|e| e.to_string())?;
     }
 
-    if let Some(decision_episode_id) = decision_episode_id.clone() {
+    if let (Some(decision_episode_id), Some(mut twin_store)) = (
+        decision_episode_id.clone(),
+        twin_target.write_if_current().await,
+    ) {
         let decision_metadata = request.decision_metadata.clone().unwrap_or_default();
         let decision = if decision_metadata.decision.trim().is_empty() {
             request.prompt.clone()
         } else {
             decision_metadata.decision
         };
-        let mut twin_store = state.twin_store.write().await;
         twin_store
             .record_decision_episode(DecisionEpisodeCreate {
                 id: decision_episode_id,
@@ -170,7 +188,7 @@ pub async fn send_prompt(
     }
 
     append_canvas_trace(
-        state.twin_store.clone(),
+        twin_target.clone(),
         &session_id,
         TraceEventType::PromptSubmitted,
         json!({
@@ -220,9 +238,8 @@ pub async fn send_prompt(
 
     // Clone what we need for the spawned task
     let openrouter_arc = state.openrouter.clone();
-    let ollama_arc = state.ollama.clone();
     let canvas_store_arc = state.canvas_store.clone();
-    let twin_store_arc = state.twin_store.clone();
+    let twin_store_arc = twin_target.clone();
     let settings_arc = state.settings_service.clone();
     let models = request.models.clone();
     let messages = resolved_context.messages.clone();
@@ -256,6 +273,8 @@ pub async fn send_prompt(
         .iter()
         .map(|gap| gap.id.clone())
         .collect::<Vec<_>>();
+
+    let prediction_ollama = ollama_arc.clone();
 
     // Spawn async task for streaming (doesn't block the IPC response)
     tauri::async_runtime::spawn(async move {
@@ -430,8 +449,10 @@ pub async fn send_prompt(
         )
         .await;
 
-        if let Some(decision_episode_id) = decision_episode_id_for_reflection {
-            let mut twin_store = twin_store_arc.write().await;
+        if let (Some(decision_episode_id), Some(mut twin_store)) = (
+            decision_episode_id_for_reflection,
+            twin_store_arc.write_if_current().await,
+        ) {
             for (model_id, content, status, _, _) in &results {
                 if *status != ResponseStatus::Completed || content.trim().is_empty() {
                     continue;
@@ -505,9 +526,9 @@ pub async fn send_prompt(
                 .clone()
                 .unwrap_or_else(|| TWIN_CONTEXT_VERSION.to_string());
             tauri::async_runtime::spawn(run_sealed_twin_prediction(
-                state.twin_store.clone(),
+                twin_target.clone(),
                 state.openrouter.clone(),
-                state.ollama.clone(),
+                prediction_ollama,
                 model_route.provider.clone(),
                 prediction_model,
                 episode_id,
@@ -534,6 +555,7 @@ pub async fn add_models_to_tile(
     request: AddModelsRequest,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let twin_target = CanvasTwinTarget::capture(&state.twin_store).await;
     // Get the tile's prompt
     let mut store = state.canvas_store.write().await;
     let session = store.get_session(&session_id).map_err(|e| e.to_string())?;
@@ -547,16 +569,23 @@ pub async fn add_models_to_tile(
         .clone();
     let model_route = {
         let settings = state.settings_service.read().await;
-        resolve_model_route(
+        resolve_runtime_route(
             &tile.prompt_type,
             &tile.context_mode,
+            tile.runtime_provider.as_deref(),
             tile.twin_llm_provider.as_deref(),
             settings.get(),
         )?
     };
     let model_ids = effective_model_ids(&model_route, &request.model_ids);
-    let prompt_request = prompt_request_from_tile(&tile, model_ids.clone(), 0.7);
-    let resolved_context = resolve_prompt_context(state.inner(), &session, &prompt_request).await?;
+    validate_runtime_models(state.inner(), &model_route, &model_ids).await?;
+    let mut prompt_request = prompt_request_from_tile(&tile, model_ids.clone(), 0.7);
+    prompt_request.runtime_provider = Some(model_route.provider.as_str().to_string());
+    if model_route.provider == ModelProviderRoute::Ollama { prompt_request.web_search = false; }
+    let resolved_context = resolve_prepared_context(state.inner(), &session, &prompt_request).await?;
+    let ollama_arc = Arc::new(RwLock::new(snapshot_ollama_service(
+        &*state.ollama.read().await, &model_route.provider, resolved_context.destination.as_deref(),
+    )?));
 
     let now = Utc::now();
 
@@ -570,13 +599,21 @@ pub async fn add_models_to_tile(
     {
         let mut store = state.canvas_store.write().await;
         let mut session = store.get_session(&session_id).map_err(|e| e.to_string())?;
+        let mut occupied = super::geometry::occupied_positions(&session);
         if let Some(t) = session.prompt_tiles.iter_mut().find(|t| t.id == tile_id) {
+            t.runtime_provider = Some(model_route.provider.as_str().to_string());
+            t.context_receipt = Some(context_receipt(&prompt_request, &resolved_context));
             for (i, model_id) in model_ids.iter().enumerate() {
                 let model_name = model_id.split('/').last().unwrap_or(model_id).to_string();
                 let llm_y = prompt_pos.y + ((existing_count + i) as f64) * LLM_NODE_Y_STEP;
+                let position = super::geometry::find_free_position(TilePosition {
+                    x: llm_start_x, y: llm_y, width: LLM_NODE_WIDTH, height: LLM_NODE_HEIGHT,
+                }, &occupied);
+                occupied.push(position.clone());
                 let response = ModelResponse {
                     id: uuid::Uuid::new_v4().to_string(),
                     model_id: model_id.clone(),
+                    context_receipt: Some(context_receipt(&prompt_request, &resolved_context)),
                     model_name,
                     content: String::new(),
                     status: ResponseStatus::Pending,
@@ -584,12 +621,7 @@ pub async fn add_models_to_tile(
                     tokens_used: None,
                     cost_usd: None,
                     created_at: now,
-                    position: TilePosition {
-                        x: llm_start_x,
-                        y: llm_y,
-                        width: LLM_NODE_WIDTH,
-                        height: LLM_NODE_HEIGHT,
-                    },
+                    position,
                 };
                 new_responses.insert(model_id.clone(), response.clone());
                 t.models.push(model_id.clone());
@@ -612,9 +644,8 @@ pub async fn add_models_to_tile(
 
     // Spawn streaming task
     let openrouter_arc = state.openrouter.clone();
-    let ollama_arc = state.ollama.clone();
     let canvas_store_arc = state.canvas_store.clone();
-    let twin_store_arc = state.twin_store.clone();
+    let twin_store_arc = twin_target.clone();
     let settings_arc = state.settings_service.clone();
     let messages = resolved_context.messages.clone();
     let system_prompt = resolved_context.system_prompt.clone();
@@ -831,6 +862,7 @@ pub async fn regenerate_response(
     model_id: String,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let twin_target = CanvasTwinTarget::capture(&state.twin_store).await;
     // Get the tile's prompt
     let mut store = state.canvas_store.write().await;
     let session = store.get_session(&session_id).map_err(|e| e.to_string())?;
@@ -844,9 +876,10 @@ pub async fn regenerate_response(
 
     let model_route = {
         let settings = state.settings_service.read().await;
-        resolve_model_route(
+        resolve_runtime_route(
             &tile.prompt_type,
             &tile.context_mode,
+            tile.runtime_provider.as_deref(),
             tile.twin_llm_provider.as_deref(),
             settings.get(),
         )?
@@ -856,16 +889,33 @@ pub async fn regenerate_response(
         .next()
         .unwrap_or_else(|| model_id.clone());
 
+    validate_runtime_models(state.inner(), &model_route, std::slice::from_ref(&effective_model_id)).await?;
+
     if !tile.responses.contains_key(&effective_model_id) {
         return Err("Response not found".to_string());
     }
 
-    let request = prompt_request_from_tile(tile, vec![effective_model_id.clone()], 0.7);
-    let resolved_context = resolve_prompt_context(state.inner(), &session, &request).await?;
+    let mut request = prompt_request_from_tile(tile, vec![effective_model_id.clone()], 0.7);
+    request.runtime_provider = Some(model_route.provider.as_str().to_string());
+    if model_route.provider == ModelProviderRoute::Ollama { request.web_search = false; }
+    let resolved_context = resolve_prepared_context(state.inner(), &session, &request).await?;
+    let ollama_arc = Arc::new(RwLock::new(snapshot_ollama_service(
+        &*state.ollama.read().await, &model_route.provider, resolved_context.destination.as_deref(),
+    )?));
 
-    // Reset response to streaming
+    // Persist the resolved route before regeneration, including legacy tiles.
     {
         let mut store = state.canvas_store.write().await;
+        let mut current = store.get_session(&session_id).map_err(|e| e.to_string())?;
+        if let Some(tile) = current.prompt_tiles.iter_mut().find(|tile| tile.id == tile_id) {
+            tile.runtime_provider = Some(model_route.provider.as_str().to_string());
+            let receipt = context_receipt(&request, &resolved_context);
+            tile.context_receipt = Some(receipt.clone());
+            if let Some(response) = tile.responses.get_mut(&effective_model_id) {
+                response.context_receipt = Some(receipt);
+            }
+        }
+        store.save_session(&current).map_err(|e| e.to_string())?;
         let _ = store.update_tile_response(
             &session_id,
             &tile_id,
@@ -878,9 +928,8 @@ pub async fn regenerate_response(
     }
 
     let openrouter_arc = state.openrouter.clone();
-    let ollama_arc = state.ollama.clone();
     let canvas_store_arc = state.canvas_store.clone();
-    let twin_store_arc = state.twin_store.clone();
+    let twin_store_arc = twin_target.clone();
     let settings_arc = state.settings_service.clone();
     let messages = resolved_context.messages.clone();
     let system_prompt = resolved_context.system_prompt.clone();
@@ -1085,6 +1134,8 @@ fn prompt_request_from_tile(
     temperature: f64,
 ) -> PromptRequest {
     PromptRequest {
+        prepared_context_id: None,
+        synthesis_sources: tile.synthesis_sources.clone(),
         prompt: tile.prompt.clone(),
         prompt_type: tile.prompt_type.clone(),
         system_prompt: tile.system_prompt.clone(),
@@ -1094,20 +1145,21 @@ fn prompt_request_from_tile(
         twin_answer_mode: tile.twin_answer_mode.clone(),
         twin_context_policy: tile.twin_context_policy.clone(),
         twin_llm_provider: tile.twin_llm_provider.clone(),
+        runtime_provider: tile.runtime_provider.clone(),
         decision_metadata: tile.decision_metadata.clone(),
         parent_tile_id: tile.parent_tile_id.clone(),
         parent_model_id: tile.parent_model_id.clone(),
         parent_debate_id: tile.parent_debate_id.clone(),
         temperature,
         max_tokens: None,
-        web_search: tile.web_search,
+        web_search: tile.web_search && tile.runtime_provider.as_deref() != Some("ollama"),
         web_search_max_results: tile.web_search_max_results,
         reasoning_effort: tile.reasoning_effort.clone(),
     }
 }
 
 async fn append_model_result_traces(
-    twin_store_arc: Arc<RwLock<TwinStore>>,
+    twin_store_arc: CanvasTwinTarget,
     session_id: &str,
     tile_id: &str,
     trigger: &str,
@@ -1273,6 +1325,20 @@ mod tests {
             Some("approved_plus_relevant_candidates")
         );
         assert_eq!(request.twin_llm_provider.as_deref(), Some("ollama"));
+    }
+
+    #[test]
+    fn regenerated_local_request_keeps_runtime_and_disables_legacy_web_search() {
+        let tile = PromptTile {
+            runtime_provider: Some("ollama".to_string()),
+            twin_llm_provider: Some("openrouter".to_string()),
+            web_search: true,
+            ..build_tile("tile-1", "Prompt", "qwen3:8b", "Response", None, None)
+        };
+        let request = prompt_request_from_tile(&tile, vec!["qwen3:8b".to_string()], 0.7);
+        assert_eq!(request.runtime_provider.as_deref(), Some("ollama"));
+        assert!(!request.web_search);
+        assert_eq!(request.models, vec!["qwen3:8b"]);
     }
 
     #[test]

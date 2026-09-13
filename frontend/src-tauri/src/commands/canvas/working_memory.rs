@@ -11,7 +11,7 @@ use crate::services::canvas_store::CanvasStore;
 use crate::services::ollama::OllamaService;
 use crate::services::openrouter::{ChatMessage, OpenRouterService};
 use crate::services::settings::SettingsService;
-use crate::services::twin::TwinStore;
+use super::shared::CanvasTwinTarget;
 use chrono::Utc;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -425,7 +425,7 @@ pub(super) fn spawn_working_memory_compile(
     tile_id: String,
     model_id: String,
     canvas_store: Arc<RwLock<CanvasStore>>,
-    twin_store: Arc<RwLock<TwinStore>>,
+    twin_store: CanvasTwinTarget,
     openrouter: Arc<RwLock<OpenRouterService>>,
     ollama: Arc<RwLock<OllamaService>>,
     settings: Arc<RwLock<SettingsService>>,
@@ -455,7 +455,7 @@ async fn compile_session_working_memory(
     tile_id: String,
     model_id: String,
     canvas_store: Arc<RwLock<CanvasStore>>,
-    twin_store: Arc<RwLock<TwinStore>>,
+    twin_store: CanvasTwinTarget,
     openrouter: Arc<RwLock<OpenRouterService>>,
     ollama: Arc<RwLock<OllamaService>>,
     settings: Arc<RwLock<SettingsService>>,
@@ -475,12 +475,19 @@ async fn compile_session_working_memory(
         return Ok(());
     }
 
+    let tile = session.prompt_tiles.iter().find(|tile| tile.id == tile_id)
+        .ok_or_else(|| "Source tile missing for session memory".to_string())?;
+    if !should_compile_response_memory(tile, &model_id) {
+        return Ok(());
+    }
     let compile_user = build_compile_user_prompt(&session, &tile_id, &model_id);
     let settings_snapshot = settings.read().await.get().clone();
-    let use_ollama = settings_snapshot.twin_llm_provider.eq_ignore_ascii_case("ollama");
+    let route = super::shared::resolve_runtime_route(&tile.prompt_type, &tile.context_mode,
+        tile.runtime_provider.as_deref(), tile.twin_llm_provider.as_deref(), &settings_snapshot)?;
+    let use_ollama = route.provider == super::shared::ModelProviderRoute::Ollama;
 
     let raw = if use_ollama {
-        let model = settings_snapshot.ollama_model.trim();
+        let model = model_id.trim();
         if model.is_empty() {
             return Err("Select an Ollama model before compiling session memory".to_string());
         }
@@ -498,7 +505,7 @@ async fn compile_session_working_memory(
             .await
             .map_err(|e| e.to_string())?
     } else {
-        let model = settings_snapshot.llm_model.trim();
+        let model = model_id.trim();
         if model.is_empty() {
             return Err("No compile model configured".to_string());
         }
@@ -541,7 +548,7 @@ async fn compile_session_working_memory(
         },
     );
 
-    let mut twin = twin_store.write().await;
+    let Some(mut twin) = twin_store.write_if_current().await else { return Ok(()); };
     let _ = twin.append_trace_event(
         &session_id,
         TraceEventType::WorkingMemoryCompiled,
@@ -554,6 +561,16 @@ async fn compile_session_working_memory(
     );
 
     Ok(())
+}
+
+// Explicit synthesis is budgeted as one generation. Its response must not start
+// a second hidden compilation call; failed responses cannot supply memory either.
+fn should_compile_response_memory(tile: &crate::models::canvas::PromptTile, model_id: &str) -> bool {
+    tile.synthesis_sources.is_empty()
+        && tile.responses.get(model_id).is_some_and(|response| {
+            response.status == crate::models::canvas::ResponseStatus::Completed
+                && !response.content.trim().is_empty()
+        })
 }
 
 const COMPILE_SYSTEM_PROMPT: &str = "\
@@ -587,6 +604,22 @@ fn build_compile_user_prompt(session: &CanvasSession, tile_id: &str, model_id: &
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn synthesis_and_failed_responses_never_start_auxiliary_memory_generation() {
+        let mut tile = crate::commands::canvas::test_support::build_tile(
+            "tile", "Prompt", "local:8b", "Completed answer", None, None,
+        );
+        assert!(should_compile_response_memory(&tile, "local:8b"));
+        tile.synthesis_sources.push(crate::models::canvas_context::SynthesisSource {
+            tile_id: "source".into(), model_id: "local:8b".into(), response_id: "source-response".into(),
+        });
+        assert!(!should_compile_response_memory(&tile, "local:8b"));
+        tile.synthesis_sources.clear();
+        tile.responses.get_mut("local:8b").unwrap().status = crate::models::canvas::ResponseStatus::Error;
+        assert!(!should_compile_response_memory(&tile, "local:8b"));
+        assert!(!should_compile_response_memory(&tile, "missing-model"));
+    }
     use super::super::test_support::build_tile;
     use crate::models::canvas::{CanvasViewport, PromptType, TwinAnswerMode};
     use crate::models::canvas::PromptTile;
@@ -606,6 +639,8 @@ mod tests {
             pinned_note_ids: Vec::new(),
             working_memory: CanvasWorkingMemory::default(),
             branch_memories: std::collections::HashMap::new(),
+            working_note_links: std::collections::HashMap::new(),
+            reader_state: serde_json::Value::Null,
         }
     }
 
@@ -625,6 +660,9 @@ mod tests {
             twin_answer_mode: TwinAnswerMode::default(),
             twin_context_policy: None,
             twin_llm_provider: None,
+            runtime_provider: None,
+            prepared_context_id: None,
+            synthesis_sources: Vec::new(),
             decision_metadata: None,
             parent_tile_id: Some(parent_tile_id.to_string()),
             parent_model_id: Some(parent_model_id.to_string()),
@@ -750,6 +788,9 @@ mod tests {
             twin_answer_mode: TwinAnswerMode::default(),
             twin_context_policy: None,
             twin_llm_provider: None,
+            runtime_provider: None,
+            prepared_context_id: None,
+            synthesis_sources: Vec::new(),
             decision_metadata: None,
             parent_tile_id: None,
             parent_model_id: None,
@@ -828,6 +869,9 @@ mod tests {
             twin_answer_mode: TwinAnswerMode::default(),
             twin_context_policy: None,
             twin_llm_provider: None,
+            runtime_provider: None,
+            prepared_context_id: None,
+            synthesis_sources: Vec::new(),
             decision_metadata: None,
             parent_tile_id: None,
             parent_model_id: None,

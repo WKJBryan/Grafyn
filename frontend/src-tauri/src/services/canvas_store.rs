@@ -166,6 +166,8 @@ impl CanvasStore {
             pinned_note_ids: Vec::new(),
             working_memory: CanvasWorkingMemory::default(),
             branch_memories: HashMap::new(),
+            working_note_links: HashMap::new(),
+            reader_state: serde_json::Value::Null,
         };
 
         self.write_session_file(&session)?;
@@ -194,6 +196,9 @@ impl CanvasStore {
         }
         if let Some(pinned_note_ids) = update.pinned_note_ids {
             session.pinned_note_ids = pinned_note_ids;
+        }
+        if let Some(reader_state) = update.reader_state {
+            session.reader_state = reader_state;
         }
 
         session.updated_at = Utc::now();

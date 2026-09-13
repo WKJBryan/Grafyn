@@ -17,10 +17,13 @@
 //! via the glob re-exports below.
 
 mod shared;
+mod geometry;
 
 mod working_memory;
 
 mod context;
+mod preparation;
+pub use preparation::*;
 
 mod streaming;
 pub use streaming::*;

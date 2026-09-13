@@ -87,6 +87,10 @@ impl KnowledgeStore {
         store
     }
 
+    pub fn vault_path(&self) -> &Path {
+        &self.vault_path
+    }
+
     /// Update the vault path at runtime (e.g., after settings change).
     pub fn set_vault_path(&mut self, vault_path: PathBuf) {
         if let Err(error) = std::fs::create_dir_all(&vault_path) {

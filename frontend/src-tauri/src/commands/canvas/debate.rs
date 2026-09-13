@@ -1,12 +1,11 @@
 use super::shared::{
-    append_canvas_trace, effective_model_ids, resolve_model_route, source_tile_context_provider,
+    append_scoped_canvas_trace as append_canvas_trace, CanvasTwinTarget, effective_model_ids, resolve_runtime_route, resolve_debate_route, validate_runtime_models,
     ModelProviderRoute,
 };
 use crate::services::canvas_store::CanvasStore;
 use crate::services::ollama::OllamaService;
 use crate::services::openrouter::OpenRouterService;
 use crate::services::settings::SettingsService;
-use crate::services::twin::TwinStore;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use crate::models::canvas::{
@@ -102,6 +101,7 @@ pub async fn start_debate(
     mut request: DebateStartRequest,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
+    let twin_target = CanvasTwinTarget::capture(&state.twin_store).await;
     let debate_id = uuid::Uuid::new_v4().to_string();
     let now = Utc::now();
 
@@ -111,27 +111,12 @@ pub async fn start_debate(
     drop(store);
 
     let mut source_content = String::new();
-    let (source_has_vault_context, source_twin_provider) =
-        source_tile_context_provider(&session, &request.source_tile_ids);
     let model_route = {
         let settings = state.settings_service.read().await;
-        if source_has_vault_context {
-            resolve_model_route(
-                &PromptType::Decision,
-                &ContextMode::Twin,
-                source_twin_provider.as_deref(),
-                settings.get(),
-            )?
-        } else {
-            resolve_model_route(
-                &PromptType::Standard,
-                &ContextMode::KnowledgeSearch,
-                None,
-                settings.get(),
-            )?
-        }
+        resolve_debate_route(&session, &request.source_tile_ids, request.runtime_provider.as_deref(), settings.get())?
     };
     request.participating_models = effective_model_ids(&model_route, &request.participating_models);
+    validate_runtime_models(state.inner(), &model_route, &request.participating_models).await?;
     for tile_id in &request.source_tile_ids {
         if let Some(tile) = session.prompt_tiles.iter().find(|t| &t.id == tile_id) {
             source_content.push_str(&format!("Prompt: {}\n", tile.prompt));
@@ -158,6 +143,7 @@ pub async fn start_debate(
         .fold(0.0_f64, f64::max);
 
     let debate = Debate {
+        runtime_provider: Some(model_route.provider.as_str().to_string()),
         id: debate_id.clone(),
         participating_models: request.participating_models.clone(),
         source_tile_ids: request.source_tile_ids.clone(),
@@ -185,7 +171,7 @@ pub async fn start_debate(
     }
 
     append_canvas_trace(
-        state.twin_store.clone(),
+        twin_target.clone(),
         &session_id,
         TraceEventType::DebateStarted,
         json!({
@@ -209,9 +195,9 @@ pub async fn start_debate(
 
     // Spawn async task for debate streaming
     let openrouter_arc = state.openrouter.clone();
-    let ollama_arc = state.ollama.clone();
+    let ollama_arc = Arc::new(RwLock::new(state.ollama.read().await.clone()));
     let canvas_store_arc = state.canvas_store.clone();
-    let twin_store_arc = state.twin_store.clone();
+    let twin_store_arc = twin_target.clone();
     let settings_arc = state.settings_service.clone();
     let models = request.participating_models.clone();
     let max_rounds = request.max_rounds;
@@ -512,11 +498,12 @@ pub async fn continue_debate(
     request: DebateContinueRequest,
     state: State<'_, AppState>,
 ) -> Result<(), String> {
+    let twin_target = CanvasTwinTarget::capture(&state.twin_store).await;
     let mut store = state.canvas_store.write().await;
     let session = store.get_session(&session_id).map_err(|e| e.to_string())?;
     drop(store);
 
-    let debate = session
+    let mut debate = session
         .debates
         .iter()
         .find(|d| d.id == debate_id)
@@ -536,28 +523,18 @@ pub async fn continue_debate(
             }
         }
     }
-    let (source_has_vault_context, source_twin_provider) =
-        source_tile_context_provider(&session, &debate.source_tile_ids);
     let model_route = {
         let settings = state.settings_service.read().await;
-        if source_has_vault_context {
-            resolve_model_route(
-                &PromptType::Decision,
-                &ContextMode::Twin,
-                source_twin_provider.as_deref(),
-                settings.get(),
-            )?
-        } else {
-            resolve_model_route(
-                &PromptType::Standard,
-                &ContextMode::KnowledgeSearch,
-                None,
-                settings.get(),
-            )?
-        }
+        resolve_debate_route(&session, &debate.source_tile_ids, debate.runtime_provider.as_deref(), settings.get())?
     };
+    validate_runtime_models(state.inner(), &model_route, &debate.participating_models).await?;
+    debate.runtime_provider = Some(model_route.provider.as_str().to_string());
+    {
+        let mut store = state.canvas_store.write().await;
+        store.update_debate(&session_id, &debate).map_err(|e| e.to_string())?;
+    }
     append_canvas_trace(
-        state.twin_store.clone(),
+        twin_target.clone(),
         &session_id,
         TraceEventType::DebateContinued,
         json!({
@@ -569,9 +546,9 @@ pub async fn continue_debate(
     .await;
 
     let openrouter_arc = state.openrouter.clone();
-    let ollama_arc = state.ollama.clone();
+    let ollama_arc = Arc::new(RwLock::new(state.ollama.read().await.clone()));
     let canvas_store_arc = state.canvas_store.clone();
-    let twin_store_arc = state.twin_store.clone();
+    let twin_store_arc = twin_target.clone();
     let settings_arc = state.settings_service.clone();
     let models = effective_model_ids(&model_route, &debate.participating_models);
     let reasoning_effort = request.reasoning_effort.clone();
@@ -947,7 +924,7 @@ fn spawn_debate_chair_synthesis(
     debate_id: String,
     source_content: String,
     canvas_store: Arc<RwLock<CanvasStore>>,
-    twin_store: Arc<RwLock<TwinStore>>,
+    twin_store: CanvasTwinTarget,
     openrouter: Arc<RwLock<OpenRouterService>>,
     ollama: Arc<RwLock<OllamaService>>,
     settings: Arc<RwLock<SettingsService>>,
@@ -977,7 +954,7 @@ async fn run_debate_chair_synthesis(
     debate_id: String,
     source_content: String,
     canvas_store: Arc<RwLock<CanvasStore>>,
-    twin_store: Arc<RwLock<TwinStore>>,
+    twin_store: CanvasTwinTarget,
     openrouter: Arc<RwLock<OpenRouterService>>,
     ollama: Arc<RwLock<OllamaService>>,
     settings: Arc<RwLock<SettingsService>>,
@@ -995,14 +972,18 @@ async fn run_debate_chair_synthesis(
 
     let prompt = build_chair_synthesis_prompt(&source_content, &debate.rounds);
     let settings_snapshot = settings.read().await.get().clone();
-    let use_ollama = settings_snapshot.twin_llm_provider.eq_ignore_ascii_case("ollama");
+    let route = resolve_runtime_route(&PromptType::Standard, &ContextMode::KnowledgeSearch,
+        debate.runtime_provider.as_deref(), None, &settings_snapshot)?;
+    let use_ollama = route.provider == ModelProviderRoute::Ollama;
+    let synthesis_model = debate.participating_models.first()
+        .ok_or_else(|| "No debate model available for synthesis".to_string())?;
     let messages = vec![ChatMessage {
         role: "user".to_string(),
         content: prompt,
     }];
 
     let raw = if use_ollama {
-        let model = settings_snapshot.ollama_model.trim();
+        let model = synthesis_model.trim();
         if model.is_empty() {
             return Err("Select an Ollama model before synthesizing a debate".to_string());
         }
@@ -1012,7 +993,7 @@ async fn run_debate_chair_synthesis(
             .await
             .map_err(|e| e.to_string())?
     } else {
-        let model = settings_snapshot.llm_model.trim();
+        let model = synthesis_model.trim();
         if model.is_empty() {
             return Err("No synthesis model configured".to_string());
         }
@@ -1064,7 +1045,7 @@ async fn run_debate_chair_synthesis(
         },
     );
 
-    let mut twin = twin_store.write().await;
+    let Some(mut twin) = twin_store.write_if_current().await else { return Ok(()); };
     let _ = twin.append_trace_event(
         &session_id,
         TraceEventType::WorkingMemoryCompiled,

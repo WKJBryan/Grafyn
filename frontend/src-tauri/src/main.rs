@@ -55,8 +55,17 @@ pub struct AppState {
 fn main() {
     env_logger::init();
 
+    let mut context = tauri::generate_context!();
+    let isolated_windows = if let Some(root) = services::app_paths::test_root() {
+        std::fs::create_dir_all(&root).expect("Unable to create isolated candidate storage");
+        context.config_mut().tauri.updater.active = false;
+        std::mem::take(&mut context.config_mut().tauri.windows)
+    } else {
+        Vec::new()
+    };
+
     tauri::Builder::default()
-        .setup(|app| {
+        .setup(move |app| {
             // Load user settings first (fall back to defaults on error)
             let settings_service = match SettingsService::load() {
                 Ok(s) => s,
@@ -137,7 +146,10 @@ fn main() {
             let api_key = settings_service
                 .openrouter_api_key()
                 .map(|s| s.to_string())
-                .or_else(|| std::env::var("OPENROUTER_API_KEY").ok())
+                .or_else(|| {
+                    if services::app_paths::is_isolated() { None }
+                    else { std::env::var("OPENROUTER_API_KEY").ok() }
+                })
                 .unwrap_or_default();
             let openrouter = OpenRouterService::new(api_key);
             let ollama = OllamaService::new(settings_service.get().ollama_base_url.clone());
@@ -178,6 +190,12 @@ fn main() {
             };
 
             app.manage(state);
+
+            for config in isolated_windows {
+                tauri::WindowBuilder::from_config(app, config)
+                    .data_directory(services::app_paths::test_path("webview").expect("Isolated WebView storage"))
+                    .build()?;
+            }
 
             let app_handle = app.handle();
             let state = app.state::<AppState>().inner().clone();
@@ -227,6 +245,7 @@ fn main() {
             commands::canvas::delete_session,
             commands::canvas::get_available_models,
             commands::canvas::send_prompt,
+            commands::canvas::prepare_canvas_prompt,
             commands::canvas::update_tile_position,
             commands::canvas::delete_tile,
             commands::canvas::delete_response,
@@ -234,6 +253,8 @@ fn main() {
             commands::canvas::update_llm_node_position,
             commands::canvas::auto_arrange,
             commands::canvas::export_to_note,
+            commands::canvas::get_working_note,
+            commands::canvas::save_working_note,
             commands::canvas::start_debate,
             commands::canvas::continue_debate,
             commands::canvas::add_models_to_tile,
@@ -324,7 +345,7 @@ fn main() {
             commands::retrieval::get_retrieval_config,
             commands::retrieval::update_retrieval_config,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .unwrap_or_else(|e| {
             log::error!("Error while running tauri application: {}", e);
             std::process::exit(1);

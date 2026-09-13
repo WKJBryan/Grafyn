@@ -61,6 +61,10 @@ pub struct TwinStore {
 }
 
 impl TwinStore {
+    pub fn root_path(&self) -> &Path {
+        &self.root_path
+    }
+
     pub fn new(root_path: PathBuf) -> Self {
         let traces_path = root_path.join("traces");
         let records_path = root_path.join("records");

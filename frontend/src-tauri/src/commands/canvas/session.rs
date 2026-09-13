@@ -1,11 +1,15 @@
 use super::shared::append_canvas_trace;
 use crate::commands::commit_note_write;
 use crate::models::canvas::{
-    AvailableModel, CanvasSession, CanvasViewport, LLMNodePositionUpdate, ResponseStatus,
-    SessionCreate, SessionMeta, SessionUpdate, TilePosition, TilePositionUpdate,
+    AvailableModel, CanvasSession, CanvasViewport, LLMNodePositionUpdate, SessionCreate,
+    SessionMeta, SessionUpdate, TilePosition, TilePositionUpdate,
 };
-use crate::models::note::{NoteCreate, NoteStatus};
+use crate::models::canvas_working_note::WorkingNoteOptions;
 use crate::models::twin::TraceEventType;
+use crate::services::canvas_working_note::{
+    note_revision, save_working_note_content, vault_key, working_note_metadata, write_working_note,
+    WorkingNoteWrite,
+};
 use crate::AppState;
 use serde_json::json;
 use std::collections::HashMap;
@@ -224,81 +228,105 @@ pub async fn auto_arrange(
         .map_err(|e| e.to_string())
 }
 
-/// Export canvas session to a note (returns note info)
+/// Read the active vault's working note and the revision required for a safe update.
 #[tauri::command]
-pub async fn export_to_note(
+pub async fn get_working_note(
     session_id: String,
     state: State<'_, AppState>,
 ) -> Result<serde_json::Value, String> {
     let mut store = state.canvas_store.write().await;
     let session = store.get_session(&session_id).map_err(|e| e.to_string())?;
-    drop(store);
+    let ks = state.knowledge_store.read().await;
+    working_note_metadata(&ks, &session)
+}
 
-    // Build markdown content from session
-    let mut content = format!("# {}\n\n", session.title);
-
-    if let Some(desc) = &session.description {
-        content.push_str(&format!("{}\n\n", desc));
-    }
-
-    for tile in &session.prompt_tiles {
-        content.push_str(&format!("## Prompt\n\n{}\n\n", tile.prompt));
-
-        for (model_id, response) in &tile.responses {
-            if response.status == ResponseStatus::Completed {
-                content.push_str(&format!(
-                    "### {} ({})\n\n{}\n\n",
-                    response.model_name, model_id, response.content
-                ));
-            }
-        }
-    }
-
-    for debate in &session.debates {
-        content.push_str("## Debate\n\n");
-        for round in &debate.rounds {
-            content.push_str(&format!(
-                "### Round {} - {}\n\n",
-                round.round_number, round.topic
-            ));
-            for resp in &round.responses {
-                content.push_str(&format!(
-                    "**{} ({}):**\n\n{}\n\n",
-                    resp.model_name, resp.model_id, resp.content
-                ));
-            }
-        }
-    }
-
-    // Create note via knowledge store
+/// Create/update the vault-scoped working note, or explicitly save an independent copy.
+#[tauri::command]
+pub async fn export_to_note(
+    session_id: String,
+    options: Option<WorkingNoteOptions>,
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    // A settings change cannot begin while note + session + indexes are committed.
+    // If one is already propagating, reject the temporarily mismatched stores.
+    let settings = state.settings_service.read().await;
+    let configured_vault = vault_key(&settings.get().effective_vault_path())?;
+    let mut store = state.canvas_store.write().await;
+    let mut session = store.get_session(&session_id).map_err(|e| e.to_string())?;
     let mut ks = state.knowledge_store.write().await;
-
-    let note = ks
-        .create_note(NoteCreate {
-            title: session.title.clone(),
-            content,
-            relative_path: None,
-            aliases: Vec::new(),
-            status: NoteStatus::Evidence,
-            tags: session.tags.clone(),
-            schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
-            migration_source: None,
-            optimizer_managed: false,
-            properties: HashMap::new(),
-        })
-        .map_err(|e| e.to_string())?;
-
+    if vault_key(ks.vault_path())? != configured_vault {
+        return Err(
+            "working_note_vault_changed: Wait for the vault change to finish and retry.".into(),
+        );
+    }
+    let result = write_working_note(&mut ks, &mut session, &options.unwrap_or_default())?;
+    // Provenance on the atomically written note permits recovery if this save fails.
+    let session_save = store.save_session(&session).map_err(|e| e.to_string());
     drop(ks);
+    drop(store);
+    finish_working_note_write(state.inner(), &session_id, result, session_save).await
+}
 
-    commit_note_write(state.inner(), &note.id, "note_exported").await?;
+/// Save the editor's draft with optimistic concurrency protection.
+#[tauri::command]
+pub async fn save_working_note(
+    session_id: String,
+    content: String,
+    expected_revision: String,
+    expected_vault: String,
+    state: State<'_, AppState>,
+) -> Result<serde_json::Value, String> {
+    let settings = state.settings_service.read().await;
+    let configured_vault = vault_key(&settings.get().effective_vault_path())?;
+    let mut store = state.canvas_store.write().await;
+    let mut session = store
+        .get_session(&session_id)
+        .map_err(|error| error.to_string())?;
+    let mut ks = state.knowledge_store.write().await;
+    if vault_key(ks.vault_path())? != configured_vault {
+        return Err(
+            "working_note_vault_changed: Wait for the vault change to finish and retry.".into(),
+        );
+    }
+    let result = save_working_note_content(
+        &mut ks,
+        &mut session,
+        content,
+        &expected_revision,
+        &expected_vault,
+    )?;
+    let session_save = store
+        .save_session(&session)
+        .map_err(|error| error.to_string());
+    drop(ks);
+    drop(store);
+    finish_working_note_write(state.inner(), &session_id, result, session_save).await
+}
 
+async fn finish_working_note_write(
+    state: &AppState,
+    session_id: &str,
+    result: WorkingNoteWrite,
+    session_save: Result<(), String>,
+) -> Result<serde_json::Value, String> {
+    let index_commit = commit_note_write(state, &result.note.id, "note_exported").await;
+    session_save?;
+    index_commit?;
+    // Hub synchronization may update note metadata, so return its final revision.
+    let note = state
+        .knowledge_store
+        .read()
+        .await
+        .get_note(&result.note.id)
+        .map_err(|e| e.to_string())?;
     append_canvas_trace(
         state.twin_store.clone(),
-        &session_id,
+        session_id,
         TraceEventType::NoteExported,
         json!({
             "note_id": note.id.clone(),
             "title": note.title.clone(),
+            "updated": result.updated,
         }),
     )
     .await;
@@ -306,6 +334,8 @@ pub async fn export_to_note(
     Ok(serde_json::json!({
         "note_id": note.id,
         "title": note.title,
-        "updated": false,
+        "updated": result.updated,
+        "vault_key": result.vault_key,
+        "revision": note_revision(&note),
     }))
 }
