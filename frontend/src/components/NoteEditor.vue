@@ -1,7 +1,10 @@
 <template>
   <div class="note-editor">
     <div class="editor-header">
-      <div class="header-top">
+      <div
+        v-if="!contentOnly"
+        class="header-top"
+      >
         <input
           v-model="localNote.title"
           type="text"
@@ -12,7 +15,7 @@
       </div>
       <div class="editor-actions">
         <button
-          v-if="note.id"
+          v-if="note.id && !contentOnly"
           class="btn btn-secondary"
           data-guide="discover-links-btn"
           :disabled="isDiscovering"
@@ -22,7 +25,7 @@
           {{ isDiscovering ? '⏳ Discovering...' : 'Discover Links' }}
         </button>
         <select
-          v-if="canDistill"
+          v-if="canDistill && !contentOnly"
           v-model="distillMode"
           class="distill-mode-select"
           title="Method for distill and link discovery"
@@ -35,7 +38,7 @@
           </option>
         </select>
         <button
-          v-if="canDistill"
+          v-if="canDistill && !contentOnly"
           class="btn btn-accent"
           data-guide="distill-btn"
           :disabled="isDistilling"
@@ -46,13 +49,13 @@
         </button>
         <button
           class="btn btn-secondary"
-          :disabled="!isDirty"
+          :disabled="!isDirty || saving"
           @click="handleSave"
         >
-          Save
+          {{ saving ? 'Saving…' : 'Save' }}
         </button>
         <button
-          v-if="note.id"
+          v-if="note.id && !contentOnly"
           class="btn btn-ghost"
           @click="handleDelete"
         >
@@ -91,7 +94,10 @@
       />
     </div>
 
-    <div class="editor-footer">
+    <div
+      v-if="!contentOnly"
+      class="editor-footer"
+    >
       <select
         v-model="localNote.status"
         class="status-select"
@@ -154,18 +160,21 @@ import { useToast } from '@/composables/useToast'
 import LinkCandidateModal from './LinkCandidateModal.vue'
 
 const props = defineProps({
+  contentOnly: { type: Boolean, default: false },
+  saveHandler: { type: Function, default: null },
   note: {
     type: Object,
     required: true
   }
 })
 
-const emit = defineEmits(['save', 'delete', 'distill-success', 'close'])
+const emit = defineEmits(['save', 'delete', 'distill-success', 'close', 'dirty-change', 'draft-change'])
 const toast = useToast()
 
 const localNote = ref({ ...props.note })
 const mode = ref('edit')
 const isDirty = ref(false)
+const saving = ref(false)
 const tagsInput = ref(props.note.tags ? props.note.tags.join(', ') : '')
 const isDistilling = ref(false)
 const distillMessage = ref('')
@@ -190,10 +199,12 @@ const canDistill = computed(() => {
 
 // Watch for prop changes
 watch(() => props.note, (newNote) => {
+  if (isDirty.value && (newNote.id === localNote.value.id || saving.value)) return
   localNote.value = { ...newNote }
   tagsInput.value = newNote.tags ? newNote.tags.join(', ') : ''
   isDirty.value = false
 }, { deep: true })
+watch(isDirty, value => emit('dirty-change', value))
 
 // HTML-escape helper for safe attribute interpolation
 function escapeHtml(str) {
@@ -249,6 +260,7 @@ const renderedContent = computed(() => {
 
 function handleDirty() {
   isDirty.value = true
+  emit('draft-change', { ...localNote.value })
 }
 
 function handleTagsInput() {
@@ -257,24 +269,51 @@ function handleTagsInput() {
     .map(tag => tag.trim())
     .filter(tag => tag.length > 0)
   localNote.value.tags = tags
-  isDirty.value = true
+  handleDirty()
 }
 
-function handleSave() {
+async function handleSave() {
+  if (saving.value) return false
   if (!localNote.value.title.trim()) {
     toast.warning('Please enter a title')
-    return
+    return false
   }
   
-  emit('save', props.note.id, {
+  const data = {
     title: localNote.value.title,
     content: localNote.value.content,
     status: localNote.value.status,
     tags: localNote.value.tags,
     note_type: localNote.value.note_type
-  })
+  }
+  if (props.saveHandler) {
+    saving.value = true
+    try {
+      if (await props.saveHandler(props.note.id, data) === false) return false
+    } catch {
+      toast.error('Failed to save note. Your draft is still here.')
+      return false
+    } finally {
+      saving.value = false
+    }
+  } else {
+    emit('save', props.note.id, data)
+  }
+  localNote.value.id = props.note.id
+  isDirty.value = Object.entries(data).some(([key, value]) => JSON.stringify(localNote.value[key]) !== JSON.stringify(value))
+  return !isDirty.value
+}
+
+function discardDraft() {
+  localNote.value = { ...props.note }
+  tagsInput.value = props.note.tags?.join(', ') || ''
   isDirty.value = false
 }
+function setContent(content) {
+  localNote.value.content = content
+  handleDirty()
+}
+defineExpose({ save: handleSave, isDirty, getDraft: () => ({ ...localNote.value }), discardDraft, setContent })
 
 function handleDelete() {
   emit('delete', props.note.id)

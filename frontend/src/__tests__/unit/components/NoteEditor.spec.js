@@ -285,7 +285,7 @@ describe('NoteEditor', () => {
       expect(saveButton.attributes('disabled')).toBeUndefined()
     })
 
-    it('resets dirty state when props update', async () => {
+    it('preserves dirty state when the same note is refreshed externally', async () => {
       wrapper = mount(NoteEditor, {
         props: { note: mockNote },
       })
@@ -301,7 +301,8 @@ describe('NoteEditor', () => {
       const saveButton = wrapper.findAll('button').find((btn) =>
         btn.text().includes('Save')
       )
-      expect(saveButton.attributes('disabled')).toBeDefined()
+      expect(saveButton.attributes('disabled')).toBeUndefined()
+      expect(wrapper.find('.title-input').element.value).toBe('Changed')
     })
   })
 

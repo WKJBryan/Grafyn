@@ -43,7 +43,7 @@
               class="btn btn-ghost"
               title="Settings"
               data-guide="settings-btn"
-              @click="showSettingsModal = true"
+              @click="openSettings"
             >
               ⚙️
             </button>
@@ -116,31 +116,21 @@
             />
           </div>
           
-          <!-- Editor Panel (Overlay) -->
-          <div
+          <NoteEditorFrame
             v-if="selectedNote"
-            class="editor-panel-overlay"
+            :title="selectedNote.title"
+            @close="handleCloseNote"
           >
-            <div class="editor-panel">
-              <div class="editor-panel-header">
-                <div class="editor-panel-title">
-                  {{ selectedNote.title || 'Untitled note' }}
-                </div>
-                <button
-                  class="close-btn"
-                  @click="handleCloseNote"
-                >
-                  ×
-                </button>
-              </div>
-              <NoteEditor
-                :note="selectedNote"
-                @save="handleSaveNote"
-                @delete="handleDeleteNote"
-                @close="handleCloseNote"
-              />
-            </div>
-          </div>
+            <NoteEditor
+              ref="noteEditor"
+              :note="selectedNote"
+              :save-handler="handleSaveNote"
+              @save="handleSaveNote"
+              @delete="handleDeleteNote"
+              @close="handleCloseNote"
+            />
+          </NoteEditorFrame>
+          <UnsavedChangesDialog ref="unsavedDialog" />
         </main>
 
         <!-- Right Sidebar: Info, Graph, Backlinks & Mentions -->
@@ -267,6 +257,9 @@ import { notes as notesApi, memory, settings as settingsApi, isDesktopApp } from
 import { useCanvasStore } from '../stores/canvas'
 import SearchBar from '../components/SearchBar.vue'
 import NoteEditor from '../components/NoteEditor.vue'
+import NoteEditorFrame from '../components/NoteEditorFrame.vue'
+import UnsavedChangesDialog from '../components/UnsavedChangesDialog.vue'
+import { onBeforeRouteLeave } from 'vue-router'
 import BacklinksPanel from '../components/BacklinksPanel.vue'
 import TreeNav from '../components/TreeNav.vue'
 import TagTree from '../components/TagTree.vue'
@@ -289,6 +282,8 @@ const canvasStore = useCanvasStore()
 const notes = ref([])
 const selectedNoteId = ref(null)
 const selectedNote = ref(null)
+const noteEditor = ref(null)
+const unsavedDialog = ref(null)
 const toast = useToast()
 const selectedTags = ref([])
 const showDeleteConfirm = ref(false)
@@ -447,21 +442,25 @@ async function loadNotes() {
   }
 }
 
-function handleSearchSelect(noteId) {
-  selectedNoteId.value = noteId
-  loadSelectedNote(noteId)
+async function guardNoteLeave() {
+  if (!noteEditor.value?.isDirty) return true
+  const choice = await unsavedDialog.value.ask()
+  if (choice === 'stay') return false
+  if (choice === 'save') return noteEditor.value.save()
+  noteEditor.value.discardDraft()
+  return true
 }
-
-function handleNoteSelect(noteId) {
-  selectedNoteId.value = noteId
-  loadSelectedNote(noteId)
+onBeforeRouteLeave(guardNoteLeave)
+async function openSettings() {
+  if (await guardNoteLeave()) showSettingsModal.value = true
 }
-
-function handleGraphNodeClick(noteId) {
+async function handleNoteSelect(noteId) {
+  if (noteId !== selectedNoteId.value && !await guardNoteLeave()) return
   selectedNoteId.value = noteId
-  loadSelectedNote(noteId)
+  await loadSelectedNote(noteId)
 }
-
+function handleSearchSelect(noteId) { return handleNoteSelect(noteId) }
+function handleGraphNodeClick(noteId) { return handleNoteSelect(noteId) }
 async function loadSelectedNote(noteId = selectedNoteId.value) {
   if (!noteId) {
     selectedNote.value = null
@@ -484,7 +483,8 @@ async function loadSelectedNote(noteId = selectedNoteId.value) {
   }
 }
 
-function handleNewNote() {
+async function handleNewNote() {
+  if (!await guardNoteLeave()) return
   // Show topic selector for manual note creation
   showTopicSelector.value = true
 }
@@ -520,9 +520,11 @@ async function handleSaveNote(id, data) {
     await loadNotes()
     await loadSelectedNote()
     toast.success('Note saved')
+    return true
   } catch (error) {
     console.error('Failed to save note:', error)
     toast.error('Failed to save note')
+    return false
   }
 }
 
@@ -547,7 +549,8 @@ async function confirmDeleteNote() {
   }
 }
 
-function handleCloseNote() {
+async function handleCloseNote() {
+  if (!await guardNoteLeave()) return
   selectedNoteId.value = null
   selectedNote.value = null
 }
@@ -752,75 +755,6 @@ function handleSetupComplete() {
   color: var(--text-primary);
 }
 
-/* Editor Panel Overlay */
-.editor-panel-overlay {
-  position: absolute;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: 50%;
-  max-width: 800px;
-  background: var(--bg-primary);
-  border-left: 1px solid var(--bg-tertiary);
-  box-shadow: -4px 0 16px rgba(0, 0, 0, 0.3);
-  display: flex;
-  flex-direction: column;
-  z-index: 100;
-  animation: slideIn 0.3s ease-out;
-}
-
-@keyframes slideIn {
-  from {
-    transform: translateX(100%);
-  }
-  to {
-    transform: translateX(0);
-  }
-}
-
-.editor-panel {
-  flex: 1;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.editor-panel-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  padding: var(--spacing-md);
-  border-bottom: 1px solid var(--bg-tertiary);
-  background: var(--bg-secondary);
-  gap: var(--spacing-md);
-}
-
-.editor-panel-header .editor-panel-title {
-  flex: 1;
-  font-size: 1.25rem;
-  font-weight: 600;
-  color: var(--text-primary);
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.close-btn {
-  background: none;
-  border: none;
-  font-size: 1.5rem;
-  color: var(--text-muted);
-  cursor: pointer;
-  padding: 0 8px;
-  line-height: 1;
-  transition: color var(--transition-fast);
-}
-
-.close-btn:hover {
-  color: var(--text-primary);
-}
-
 /* Contradictions Section */
 .warning-title {
   display: flex;
@@ -869,17 +803,4 @@ function handleSetupComplete() {
   line-height: 1.4;
 }
 
-/* Responsive Design */
-@media (max-width: 1024px) {
-  .editor-panel-overlay {
-    width: 70%;
-  }
-}
-
-@media (max-width: 768px) {
-  .editor-panel-overlay {
-    width: 100%;
-    max-width: none;
-  }
-}
 </style>
