@@ -2,8 +2,10 @@
   <div
     ref="container"
     class="canvas-container"
+    :style="{ '--canvas-toolbar-height': `${toolbarHeight}px` }"
   >
     <div
+      ref="toolbar"
       class="canvas-toolbar"
       data-guide="canvas-toolbar"
     >
@@ -11,6 +13,7 @@
         <span
           v-if="session"
           class="session-title"
+          :title="session.title"
         >{{ session.title }}</span>
         <span
           v-if="session"
@@ -20,9 +23,9 @@
           {{ compactToolbarStats }}
         </span>
         <span
-          v-if="session?.linked_note_id"
+          v-if="workingNoteMetadata?.note?.id"
           class="linked-note-badge"
-          title="Saved as note"
+          title="Working note in the current vault"
         >
           Linked
         </span>
@@ -45,7 +48,7 @@
             /> Arrange
           </button>
         </div>
-        <PinnedNotesPanel data-guide="pinned-notes-btn" />
+        <PinnedNotesPanel data-guide="pinned-notes-btn" :context-revision="settingsRevision" />
         <div
           ref="twinActionsDropdown"
           class="toolbar-dropdown"
@@ -122,23 +125,36 @@
         <button
           class="btn btn-secondary btn-sm"
           data-guide="canvas-save-btn"
-          :disabled="!session || saving"
-          title="Save as Note"
+          :disabled="!session"
+          title="Open working note"
           @click="handleSaveAsNote"
         >
-          {{ saving ? 'Saving...' : 'Save as Note' }}
+          Working note
         </button>
         <span class="toolbar-divider" />
         <button
           class="btn btn-secondary btn-sm"
-          title="Reset View"
+          title="Actual size"
           @click="resetZoom"
         >
           <GIcon
             name="maximize-2"
             :size="14"
             class="icon"
-          />
+          /> Actual size
+        </button>
+        <button
+          class="btn btn-secondary btn-sm"
+          @click="fitAll"
+        >
+          Fit all
+        </button>
+        <button
+          class="btn btn-secondary btn-sm"
+          :disabled="!selectedNodes.length"
+          @click="focusSelected"
+        >
+          Focus selected
         </button>
         <button
           class="btn btn-secondary btn-sm"
@@ -169,6 +185,7 @@
     <div
       ref="surface"
       class="canvas-surface"
+      :style="readerState.mode === 'dock' ? { width: `calc(100% - ${readerState.width}px)` } : {}"
     >
       <div
         class="canvas-content"
@@ -205,6 +222,7 @@
           v-for="tile in promptTiles"
           :key="`prompt-${tile.id}`"
           :tile="tile"
+          :zoom="viewport.zoom"
           :selected="selectedNodes.includes(`prompt:${tile.id}`)"
           @drag="handlePromptDrag"
           @delete="handleDeletePrompt"
@@ -216,6 +234,7 @@
           v-for="node in llmNodes"
           :key="`llm-${node.tileId}-${node.modelId}`"
           :tile-id="node.tileId"
+          :zoom="viewport.zoom"
           :model-id="node.modelId"
           :response="node.response"
           :prompt-type="node.promptType"
@@ -226,6 +245,7 @@
           :available-models="availableModels"
           @drag="handleLLMDrag"
           @branch="handleLLMBranch"
+          @read="openReader"
           @select="handleNodeSelect"
           @delete="handleDeleteLLMNode"
           @regenerate="handleRegenerate"
@@ -239,6 +259,7 @@
           v-for="debate in debates"
           :key="`debate-${debate.id}`"
           :debate="debate"
+          :zoom="viewport.zoom"
           :is-expanded="expandedDebates.includes(debate.id)"
           :streaming-content="debateStreamingContent[debate.id] || null"
           @drag="handleDebateDrag"
@@ -251,10 +272,70 @@
       </div>
     </div>
 
+    <CanvasReader
+      v-model:state="readerState"
+      v-model:draft="branchDraft"
+      :active-response="activeResponse"
+      :responses="readerResponses"
+      :available-width="availableReaderWidth"
+      @branch="handleLLMBranch"
+      @draft-synthesis="startSynthesis"
+      @insert-response="reviewInsertion"
+    >
+      <template #working-note="slotProps">
+        <slot
+          name="working-note"
+          v-bind="slotProps"
+          :session="session"
+        >
+          <WorkingNoteWorkspace
+            v-if="session"
+            ref="workingNoteWorkspace"
+            :session-id="session.id"
+            @loaded="workingNoteMetadata = $event"
+          />
+        </slot>
+      </template>
+      <template #context="slotProps">
+        <slot
+          name="reader-context"
+          v-bind="slotProps"
+        >
+          <details class="reader-context-details">
+            <summary>Inspect request context</summary>
+            <ContextReceiptView :receipt="slotProps.activeResponse?.response.context_receipt" />
+          </details>
+        </slot>
+      </template>
+      <template #branch-options="slotProps">
+        <slot
+          name="branch-options"
+          v-bind="slotProps"
+        >
+          <BranchOptions
+            v-if="session && readerState.tab === 'branch' && readerState.mode !== 'closed'"
+            :active-response="slotProps.activeResponse"
+            :draft="slotProps.draft"
+            :session-id="session.id"
+            :context-revision="contextRevision"
+            :models="availableModels"
+            :endpoint="ollamaEndpoint"
+            :api-available="hasApiKey"
+            @update-draft="branchDraft = { ...branchDraft, ...$event }"
+            @submit="submitReaderBranch"
+          />
+        </slot>
+      </template>
+    </CanvasReader>
+    <UnsavedChangesDialog
+      ref="branchUnsavedDialog"
+      message="Save your unsent branch drafts in the working note before leaving, discard them, or stay here."
+    />
     <!-- Minimap -->
     <div
       v-if="session && (promptTiles.length > 0 || llmNodes.length > 0)"
       class="minimap"
+      :style="readerState.mode === 'dock' ? { right: `${readerState.width + 16}px` } : {}"
     >
       <div class="minimap-content">
         <!-- Prompt nodes in minimap -->
@@ -283,6 +364,20 @@
     <!-- Floating Actions -->
     <div class="canvas-floating-actions">
       <button
+        class="btn btn-secondary"
+        :disabled="selectedLLMNodes.length !== 2"
+        @click="openReader(selectedLLMNodes[0]?.tileId, selectedLLMNodes[0]?.modelId, 'compare')"
+      >
+        Compare selected
+      </button>
+      <button
+        class="btn btn-secondary"
+        :disabled="!session"
+        @click="openReader(null, null, 'note')"
+      >
+        Working note
+      </button>
+      <button
         class="btn btn-primary"
         :disabled="!session"
         data-guide="canvas-prompt-btn"
@@ -306,12 +401,24 @@
       </button>
     </div>
 
+    <SynthesisInsertDialog v-if="insertionDraft"
+      :content="insertionDraft.content" :sources="insertionDraft.sources"
+      @cancel="insertionDraft = null" @insert="insertReviewedDraft"
+      @inspect-source="inspectSynthesisSource" />
+
     <!-- Prompt Dialog -->
     <PromptDialog
       v-if="showPromptDialog"
+      :hidden="submittingPrompt"
       :models="availableModels"
       :presets="canvasModelPresets"
       :branch-context="branchContext"
+      :session-id="session?.id || ''"
+      :context-revision="contextRevision"
+      :initial-prompt="initialPrompt"
+      :runtime-choice="runtimeChoice"
+      :ollama-endpoint="ollamaEndpoint"
+      :synthesis-sources="synthesisSources"
       :smart-web-search="smartWebSearch"
       :open-router-configured="hasApiKey"
       :twin-llm-provider="twinLlmProvider"
@@ -329,6 +436,8 @@
       v-if="showAddModelDialog"
       :models="addModelContext?.models || availableModels"
       :presets="addModelContext?.isLocal ? [] : canvasModelPresets"
+      :runtime-provider="addModelContext?.runtimeProvider || 'openrouter'"
+      :endpoint="ollamaEndpoint"
       :existing-model-ids="addModelContext?.existingModelIds || []"
       @submit="handleAddModelDialogSubmit"
       @cancel="handleAddModelDialogCancel"
@@ -419,10 +528,20 @@ import { useToast } from '@/composables/useToast'
 import PromptNode from './PromptNode.vue'
 import LLMNode from './LLMNode.vue'
 import DebateNode from './DebateNode.vue'
+import SynthesisInsertDialog from './SynthesisInsertDialog.vue'
+import ContextReceiptView from './ContextReceiptView.vue'
+import BranchOptions from './BranchOptions.vue'
+import { rememberedRuntime } from './promptRequest'
 import PromptDialog from './PromptDialog.vue'
 import AddModelDialog from './AddModelDialog.vue'
 import PinnedNotesPanel from './PinnedNotesPanel.vue'
 import GIcon from '@/components/ui/GIcon.vue'
+import CanvasReader from './CanvasReader.vue'
+import { useCanvasReader } from './useCanvasReader'
+import WorkingNoteWorkspace from './WorkingNoteWorkspace.vue'
+import UnsavedChangesDialog from '@/components/UnsavedChangesDialog.vue'
+import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
+import { arrangeCanvas, canvasBounds, cardBounds, fitViewport } from './canvasGeometry'
 
 const props = defineProps({
   sessionId: {
@@ -431,7 +550,7 @@ const props = defineProps({
   }
 })
 
-const emit = defineEmits(['session-loaded'])
+const emit = defineEmits(['session-loaded', 'reader-state-change', 'draft-synthesis', 'insert-response'])
 
 const canvasStore = useCanvasStore()
 const toast = useToast()
@@ -444,7 +563,7 @@ const surface = ref(null)
 const viewport = ref({ x: 0, y: 0, zoom: 1 })
 const selectedNodes = ref([])  // Format: "prompt:{id}", "llm:{tileId}:{modelId}", "debate:{id}"
 const showPromptDialog = ref(false)
-const saving = ref(false)
+const submittingPrompt = ref(false)
 const exportingTwin = ref(false)
 const saveMessage = ref(null)
 const branchContext = ref(null)  // { parentTileId, parentModelId, parentContent }
@@ -461,6 +580,15 @@ const hasApiKey = ref(true)  // Assume true initially, check on mount
 const smartWebSearch = ref(true)  // Smart web search auto-detection (loaded from settings)
 const twinLlmProvider = ref('openrouter')
 const ollamaModel = ref('')
+const configuredApiModel = ref('')
+const ollamaEndpoint = ref('http://localhost:11434')
+const runtimeChoice = ref(rememberedRuntime({}))
+const synthesisSources = ref([])
+const insertionDraft = ref(null)
+const settingsRevision = ref(0)
+let preferencesVersion = 0
+let apiStatusVersion = 0
+const initialPrompt = ref('')
 const twinIdentity = ref({ name: '', role: '' })
 const canvasModelPresets = ref([])
 
@@ -508,6 +636,10 @@ const llmNodes = computed(() => {
         tileId: tile.id,
         modelId,
         response,
+        prompt: tile.prompt,
+        runtime: tileRuntimeProvider(tile),
+        contextReceipt: tile.context_receipt,
+        synthesisSources: tile.synthesis_sources || [],
         promptType: tile.prompt_type || 'standard',
         decisionEpisodeId: tile.decision_episode_id || null,
         webSearch: Boolean(tile.web_search)
@@ -517,6 +649,16 @@ const llmNodes = computed(() => {
   return nodes
 })
 
+const workingNoteWorkspace = ref(null)
+const workingNoteMetadata = ref(null)
+const branchUnsavedDialog = ref(null)
+const availableReaderWidth = ref(window.innerWidth)
+const toolbar = ref(null)
+const toolbarHeight = ref(52)
+const { readerState, activeResponse, readerResponses, branchDraft, readerDirty, openReader, clearBranchDraft, persistReader, getBranchDrafts, clearSessionDrafts } = useCanvasReader({
+  session, nodes: llmNodes, selectedNodes, store: canvasStore, emit, availableWidth: availableReaderWidth
+})
+let readerResizeObserver = null
 // Get selected LLM nodes for debate functionality
 const selectedLLMNodes = computed(() => {
   return selectedNodes.value
@@ -575,9 +717,9 @@ function recomputeEdges() {
   // Prompt → LLM edges
   const p2l = []
   for (const tile of promptTiles.value) {
-    const promptPos = tile.position
+    const promptPos = cardBounds(tile.position, 'prompt')
     for (const [modelId, response] of Object.entries(tile.responses)) {
-      const llmPos = response.position
+      const llmPos = cardBounds(response.position)
       const sourceX = promptPos.x + (promptPos.width || 200)
       const sourceY = promptPos.y + (promptPos.height || 120) / 2
       const targetX = llmPos.x
@@ -600,8 +742,8 @@ function recomputeEdges() {
     if (!tile.parent_tile_id || !tile.parent_model_id) continue
     const parentTile = promptTiles.value.find(t => t.id === tile.parent_tile_id)
     if (!parentTile || !parentTile.responses[tile.parent_model_id]) continue
-    const parentPos = parentTile.responses[tile.parent_model_id].position
-    const childPos = tile.position
+    const parentPos = cardBounds(parentTile.responses[tile.parent_model_id].position)
+    const childPos = cardBounds(tile.position, 'prompt')
     const sourceX = parentPos.x + (parentPos.width || 280)
     const sourceY = parentPos.y + (parentPos.height || 200) / 2
     const targetX = childPos.x
@@ -619,13 +761,13 @@ function recomputeEdges() {
   // Debate edges (LLM → Debate)
   const de = []
   for (const debate of debates.value) {
-    const debatePos = debate.position
+    const debatePos = cardBounds(debate.position, 'debate')
     for (const sourceTileId of debate.source_tile_ids || []) {
       const sourceTile = promptTiles.value.find(t => t.id === sourceTileId)
       if (!sourceTile) continue
       for (const modelId of debate.participating_models || []) {
         if (!sourceTile.responses[modelId]) continue
-        const llmPos = sourceTile.responses[modelId].position
+        const llmPos = cardBounds(sourceTile.responses[modelId].position)
         const sourceX = llmPos.x + (llmPos.width || 280)
         const sourceY = llmPos.y + (llmPos.height || 200) / 2
         const targetX = debatePos.x
@@ -732,15 +874,19 @@ watch(() => props.sessionId, async (newId, oldId) => {
   // a session switch — only on a true unmount (e.g. leaving Canvas entirely). Without
   // this, zoom/pan state for the session being left is silently lost. `oldId` guards
   // against firing on the initial (immediate: true) mount, when there's nothing to save.
-  if (oldId && session.value) {
+  if (oldId && session.value?.id === oldId) {
     canvasStore.updateViewport(viewport.value)
+    persistReader()
+    await canvasStore.flushPendingState?.()
   }
 
   if (newId) {
     await canvasStore.loadSession(newId)
+    if (props.sessionId !== newId || session.value?.id !== newId) return
     // Restore viewport from session
     if (session.value?.viewport) {
-      viewport.value = { ...session.value.viewport }
+      const saved = session.value.viewport
+      viewport.value = { x: Number.isFinite(saved.x) ? saved.x : 0, y: Number.isFinite(saved.y) ? saved.y : 0, zoom: Math.max(0.005, Math.min(3, Number(saved.zoom) || 1)) }
       if (zoom && surface.value) {
         const transform = zoomIdentity
           .translate(viewport.value.x, viewport.value.y)
@@ -754,7 +900,18 @@ watch(() => props.sessionId, async (newId, oldId) => {
 
 // Lifecycle
 onMounted(async () => {
+  window.addEventListener('focus', refreshFocusedPreferences)
   initZoom()
+  if (typeof ResizeObserver !== 'undefined' && container.value) {
+    readerResizeObserver = new ResizeObserver(entries => {
+      for (const entry of entries) {
+        if (entry.target === container.value) availableReaderWidth.value = entry.contentRect.width
+        if (entry.target === toolbar.value) toolbarHeight.value = toolbar.value.offsetHeight
+      }
+    })
+    readerResizeObserver.observe(container.value)
+    if (toolbar.value) readerResizeObserver.observe(toolbar.value)
+  }
   // Fire-and-forget: PromptDialog just renders whatever's in availableModels, so
   // don't block the rest of mount on this. Surface a failure via toast — silently
   // leaving availableModels empty makes PromptDialog look broken with no explanation.
@@ -785,6 +942,9 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
+  preferencesVersion++; apiStatusVersion++
+  window.removeEventListener('focus', refreshFocusedPreferences)
+  readerResizeObserver?.disconnect()
   // Save viewport state before unmounting
   if (session.value) {
     canvasStore.updateViewport(viewport.value)
@@ -797,7 +957,7 @@ onBeforeUnmount(() => {
 // Methods
 function initZoom() {
   zoom = d3Zoom()
-    .scaleExtent([0.1, 3])
+    .scaleExtent([0.005, 3])
     .filter((event) => {
       // Allow all non-wheel events
       if (event.type !== 'wheel') return true
@@ -824,12 +984,26 @@ function initZoom() {
   }
 }
 
+function setViewport(value) {
+  viewport.value = value
+  if (surface.value && zoom) select(surface.value).call(zoom.transform, zoomIdentity.translate(value.x, value.y).scale(value.zoom))
+}
+function fitAll() {
+  const { width, height } = getSurfaceSize()
+  setViewport(fitViewport(canvasBounds(promptTiles.value, debates.value), width, height))
+}
+function focusSelected() {
+  const { width, height } = getSurfaceSize()
+  setViewport(fitViewport(canvasBounds(promptTiles.value, debates.value).filter(node => selectedNodes.value.includes(node.id)), width, height))
+}
+defineExpose({ openReader, readerState, branchDraft, readerDirty, clearBranchDraft, persistReader, fitAll, focusSelected, guardLeave, workingNoteWorkspace, refreshSettings })
 function resetZoom() {
   if (surface.value && zoom) {
-    select(surface.value)
-      .transition()
-      .duration(500)
-      .call(zoom.transform, zoomIdentity)
+    const { width, height } = getSurfaceSize()
+    const worldX = (width / 2 - viewport.value.x) / viewport.value.zoom
+    const worldY = (height / 2 - viewport.value.y) / viewport.value.zoom
+    select(surface.value).transition().duration(500)
+      .call(zoom.transform, zoomIdentity.translate(width / 2 - worldX, height / 2 - worldY))
   }
 }
 
@@ -902,10 +1076,12 @@ async function handleRegenerate({ tileId, modelId }) {
   }
 }
 
-function isLocalContextTile(tile) {
-  return tile?.prompt_type === 'decision' ||
-    tile?.twin_llm_provider === 'ollama' ||
+function tileRuntimeProvider(tile) {
+  if (tile?.runtime_provider) return tile.runtime_provider
+  const usesVaultContext = tile?.prompt_type === 'decision' ||
     ['knowledge_search', 'semantic', 'twin', 'full_history', 'compact'].includes(tile?.context_mode)
+  return usesVaultContext && (tile?.twin_llm_provider || twinLlmProvider.value) === 'ollama'
+    ? 'ollama' : 'openrouter'
 }
 
 // Handle showing the add model dialog
@@ -915,23 +1091,13 @@ async function handleShowAddModelDialog({ tileId }) {
   if (!tile) return
 
   const existingModelIds = Object.keys(tile.responses || {})
-  const isLocal = isLocalContextTile(tile)
-  let models = availableModels.value
-
-  if (isLocal) {
-    try {
-      models = isDesktopApp() ? await settingsApi.listOllamaModels() : []
-    } catch (err) {
-      console.error('Failed to load Ollama models:', err)
-      models = []
-    }
-  }
-
+  const runtimeProvider = tileRuntimeProvider(tile)
   addModelContext.value = {
     tileId,
     existingModelIds,
-    models,
-    isLocal
+    models: runtimeProvider === 'ollama' ? [] : availableModels.value,
+    isLocal: runtimeProvider === 'ollama',
+    runtimeProvider
   }
   showAddModelDialog.value = true
 }
@@ -1229,15 +1395,10 @@ async function handleExportTwinData() {
 }
 
 async function refreshOpenRouterStatus() {
-  const [status, settingsData] = await Promise.all([
-    settingsApi.getOpenRouterStatus(),
-    settingsApi.getStatus()
-  ])
-  hasApiKey.value = status?.is_configured || false
-  smartWebSearch.value = settingsData?.smart_web_search ?? true
-  twinLlmProvider.value = settingsData?.twin_llm_provider || 'openrouter'
-  ollamaModel.value = settingsData?.ollama_model || ''
-  return hasApiKey.value
+  const version = ++apiStatusVersion
+  const status = await settingsApi.getOpenRouterStatus()
+  if (version === apiStatusVersion) hasApiKey.value = status?.is_configured || false
+  return status?.is_configured || false
 }
 
 async function refreshTwinIdentity() {
@@ -1268,16 +1429,25 @@ async function saveInlineTwinIdentity(identitySetup) {
   }
 }
 
+async function refreshFocusedPreferences() {
+  await Promise.allSettled([loadCanvasPreferences(), refreshOpenRouterStatus()])
+}
 async function loadCanvasPreferences() {
+  const version = ++preferencesVersion
   try {
     const settingsData = await settingsApi.get()
+    if (version !== preferencesVersion) return
     smartWebSearch.value = settingsData?.smart_web_search ?? true
     twinLlmProvider.value = settingsData?.twin_llm_provider || 'openrouter'
     ollamaModel.value = settingsData?.ollama_model || ''
+    configuredApiModel.value = settingsData?.llm_model || ''
+    ollamaEndpoint.value = settingsData?.ollama_base_url || 'http://localhost:11434'
+    runtimeChoice.value = rememberedRuntime(settingsData)
     canvasModelPresets.value = Array.isArray(settingsData?.canvas_model_presets)
       ? settingsData.canvas_model_presets
       : []
   } catch (err) {
+    if (version !== preferencesVersion) return
     console.error('Failed to load canvas preferences:', err)
     canvasModelPresets.value = []
   }
@@ -1378,6 +1548,9 @@ function collapseDebate(debateId) {
 // Handle "+ New Prompt" click - check API key first
 async function handleNewPromptClick() {
   branchContext.value = null
+  synthesisSources.value = []
+  initialPrompt.value = !session.value?.prompt_tiles?.length ? session.value?.description || '' : ''
+  runtimeChoice.value = rememberedRuntime({ ollama_model: ollamaModel.value, llm_model: configuredApiModel.value })
   if (isDesktopApp()) {
     try {
       await refreshOpenRouterStatus()
@@ -1406,10 +1579,14 @@ async function handlePromptSubmit({
   webSearch,
   reasoningEffort = 'none',
   twinLlmProvider: selectedTwinLlmProvider = null,
-  twinIdentitySetup = null
+  twinIdentitySetup = null,
+  runtimeProvider = null,
+  preparedContextId = null,
+  synthesisSources: selectedSources = []
 }) {
-  const usesLocalTwinRuntime = (promptType === 'decision' || contextMode === 'twin') &&
-    selectedTwinLlmProvider === 'ollama'
+  const usesLocalTwinRuntime = runtimeProvider === 'ollama' ||
+    (!runtimeProvider && selectedTwinLlmProvider === 'ollama')
+  const runtimeOptions = { runtimeProvider, preparedContextId, synthesisSources: selectedSources }
 
   if (isDesktopApp() && !usesLocalTwinRuntime) {
     try {
@@ -1438,7 +1615,7 @@ async function handlePromptSubmit({
     }
   }
 
-  showPromptDialog.value = false
+  submittingPrompt.value = true
   const activeBranchContext = branchContext.value
 
   try {
@@ -1459,7 +1636,8 @@ async function handlePromptSubmit({
         decisionMetadata,
         reasoningEffort,
         selectedTwinLlmProvider,
-        activeBranchContext.parentDebateId
+        activeBranchContext.parentDebateId,
+        runtimeOptions
       )
     } else if (activeBranchContext) {
       // Branching from a tile
@@ -1478,7 +1656,8 @@ async function handlePromptSubmit({
         promptType,
         decisionMetadata,
         reasoningEffort,
-        selectedTwinLlmProvider
+        selectedTwinLlmProvider,
+        runtimeOptions
       )
     } else {
       // Regular prompt
@@ -1497,9 +1676,14 @@ async function handlePromptSubmit({
         promptType,
         decisionMetadata,
         reasoningEffort,
-        selectedTwinLlmProvider
+        selectedTwinLlmProvider,
+        null,
+        runtimeOptions
       )
     }
+    showPromptDialog.value = false
+    if (activeBranchContext) branchContext.value = null
+    clearBranchDraft()
   } catch (err) {
     console.error('Failed to send prompt:', err)
     saveMessage.value = {
@@ -1508,10 +1692,35 @@ async function handlePromptSubmit({
     }
     setTimeout(() => { saveMessage.value = null }, 5000)
   } finally {
-    if (activeBranchContext) {
-      branchContext.value = null
-    }
+    submittingPrompt.value = false
+
   }
+}
+
+const contextRevision = computed(() => JSON.stringify([session.value?.pinned_note_ids, session.value?.working_memory, session.value?.prompt_tiles, ollamaEndpoint.value, settingsRevision.value]))
+function submitReaderBranch(input) {
+  branchContext.value = { parentTileId: input.parentTileId, parentModelId: input.parentModelId }
+  return handlePromptSubmit(input)
+}
+function reviewInsertion(node) {
+  const tile = session.value?.prompt_tiles.find(item => item.id === node.tileId)
+  insertionDraft.value = { content: node.response.content, sources: tile?.synthesis_sources || [] }
+}
+async function insertReviewedDraft(text) {
+  openReader(null, null, 'note')
+  if (await workingNoteWorkspace.value?.insertText(text)) insertionDraft.value = null
+}
+function inspectSynthesisSource(source) {
+  openReader(source.tile_id, source.model_id, 'read')
+  insertionDraft.value = null
+}
+function startSynthesis(nodes) {
+  synthesisSources.value = nodes.map(node => ({ tile_id: node.tileId, model_id: node.modelId, response_id: node.response.id }))
+  branchContext.value = null
+  initialPrompt.value = 'Draft a synthesis of the selected responses: supplied evidence, agreements and disagreements, assumptions, working conclusion, unresolved questions, and next actions. Keep source references and preserve uncertainty.'
+  const first = nodes[0]
+  runtimeChoice.value = { provider: first?.runtime || 'openrouter', models: first ? [first.modelId] : [] }
+  showPromptDialog.value = true
 }
 
 // Handle branch from LLM node
@@ -1537,10 +1746,11 @@ function handleLLMBranch(tileId, modelId, prompt, contextMode = 'none', selected
       maxTokens: null,
       contextMode,
       webSearch: false,
-      reasoningEffort: parentTile?.reasoning_effort || 'none'
+      reasoningEffort: parentTile?.reasoning_effort || 'none',
+      runtimeProvider: tileRuntimeProvider(parentTile)
     })
   } else {
-    showPromptDialog.value = true
+    openReader(tileId, modelId, 'branch')
   }
 }
 
@@ -1562,7 +1772,11 @@ async function handleStartDebate() {
   }
 
   try {
-    await canvasStore.startDebate(Array.from(tileIds), Array.from(models), 'auto', 2)
+    const providers = new Set(Array.from(tileIds).map(id => tileRuntimeProvider(promptTiles.value.find(tile => tile.id === id))))
+    if (providers.size !== 1) {
+      throw new Error('These responses use different runtimes. Choose responses from one runtime before starting a debate.')
+    }
+    await canvasStore.startDebate(Array.from(tileIds), Array.from(models), 'auto', 2, [...providers][0])
     clearSelection()
   } catch (err) {
     console.error('Failed to start debate:', err)
@@ -1592,35 +1806,35 @@ async function handleDebateContinue(debateId, prompt) {
   }
 }
 
-async function handleSaveAsNote() {
-  if (!session.value || saving.value) return
-
-  saving.value = true
-  saveMessage.value = null
-
-  try {
-    const result = await canvasStore.saveAsNote()
-    const action = result.updated ? 'Updated' : 'Saved as'
-    saveMessage.value = {
-      type: 'success',
-      text: `${action} "${result.title}"`
-    }
-
-    // Clear success message after 3 seconds
-    setTimeout(() => {
-      saveMessage.value = null
-    }, 3000)
-  } catch (err) {
-    console.error('Failed to save as note:', err)
-    saveMessage.value = {
-      type: 'error',
-      text: 'Failed to save as note'
-    }
-  } finally {
-    saving.value = false
-  }
+function handleSaveAsNote() {
+  openReader(null, null, 'note')
 }
-
+async function refreshSettings() {
+  settingsRevision.value++
+  await loadCanvasPreferences()
+  await refreshOpenRouterStatus()
+  await workingNoteWorkspace.value?.reload()
+}
+async function guardLeave() {
+  if (workingNoteWorkspace.value && !await workingNoteWorkspace.value.guardLeave()) return false
+  if (readerDirty.value) {
+    const choice = await branchUnsavedDialog.value.ask()
+    if (choice === 'stay') return false
+    if (choice === 'save') {
+      const text = getBranchDrafts().map(draft => `### Unsent branch draft (${draft.response})\n\n${draft.prompt}`).join('\n\n')
+      if (!workingNoteWorkspace.value) return false
+      if (!workingNoteWorkspace.value.containsText?.(text) && !await workingNoteWorkspace.value.insertText(text)) return false
+      if (!await workingNoteWorkspace.value.save()) return false
+    }
+    clearSessionDrafts()
+  }
+  persistReader()
+  if (session.value) canvasStore.updateViewport(viewport.value)
+  await canvasStore.flushPendingState?.()
+  return true
+}
+onBeforeRouteLeave(guardLeave)
+onBeforeRouteUpdate(async (to, from) => to.params.id === from.params.id || await guardLeave())
 // Close arrange menu when clicking outside
 function handleClickOutside(event) {
   if (arrangeDropdown.value && !arrangeDropdown.value.contains(event.target)) {
@@ -1636,163 +1850,14 @@ function handleTwinMenuAction(action) {
   showTwinActionsMenu.value = false
 }
 
-// Auto-arrange nodes in hierarchical tree layout
+// Explicit Arrange is the only operation that relocates existing cards.
 async function handleAutoArrange() {
-  if (!session.value || promptTiles.value.length === 0) return
-
+  if (!session.value || !promptTiles.value.length) return
   arranging.value = true
-  showArrangeMenu.value = false
-
-  const positions = {}
-  const NODE_GAP = 100
-  const DEFAULT_PROMPT_WIDTH = 400
-  const DEFAULT_PROMPT_HEIGHT = 300
-  const DEFAULT_LLM_WIDTH = 280
-  const DEFAULT_LLM_HEIGHT = 200
-  const DEFAULT_DEBATE_WIDTH = 400
-  const DEFAULT_DEBATE_HEIGHT = 300
-
   try {
-    let globalY = 50
-
-    const rootTiles = promptTiles.value.filter(t => !t.parent_tile_id)
-
-    // Build map of which prompt tiles have debates (for reserving space in the tree)
-    const tileDebateMap = {}
-    for (const debate of debates.value) {
-      for (const sourceTileId of debate.source_tile_ids || []) {
-        if (!tileDebateMap[sourceTileId]) {
-          tileDebateMap[sourceTileId] = []
-        }
-        tileDebateMap[sourceTileId].push(debate)
-      }
-    }
-
-    const layoutPromptTree = (tile, startX, startY) => {
-      let treeHeight = 0
-      let currentY = startY
-
-      const promptWidth = tile.position?.width || DEFAULT_PROMPT_WIDTH
-      const promptHeight = tile.position?.height || DEFAULT_PROMPT_HEIGHT
-
-      positions[`prompt:${tile.id}`] = {
-        x: startX,
-        y: currentY,
-        width: promptWidth,
-        height: promptHeight
-      }
-
-      const responses = Object.entries(tile.responses || {})
-      const llmX = startX + promptWidth + NODE_GAP
-
-      // Check if this tile has a debate — if so, reserve space for it after LLM nodes
-      const tileDebates = tileDebateMap[tile.id] || []
-      const debateSpace = tileDebates.length > 0
-        ? Math.max(...tileDebates.map(d => (d.position?.width || DEFAULT_DEBATE_WIDTH))) + NODE_GAP
-        : 0
-
-      if (responses.length === 0) {
-        treeHeight = promptHeight
-      } else {
-        for (const [modelId, response] of responses) {
-          const llmWidth = response.position?.width || DEFAULT_LLM_WIDTH
-          const llmHeight = response.position?.height || DEFAULT_LLM_HEIGHT
-
-          positions[`llm:${tile.id}:${modelId}`] = {
-            x: llmX,
-            y: currentY,
-            width: llmWidth,
-            height: llmHeight
-          }
-
-          const branches = promptTiles.value.filter(
-            t => t.parent_tile_id === tile.id && t.parent_model_id === modelId
-          )
-
-          let llmSubtreeHeight = llmHeight
-
-          if (branches.length > 0) {
-            // Push branches right by debate width if this tile has a debate
-            const branchX = llmX + llmWidth + NODE_GAP + debateSpace
-            let branchY = currentY
-
-            for (const branch of branches) {
-              const branchHeight = layoutPromptTree(branch, branchX, branchY)
-              branchY += branchHeight + NODE_GAP
-              llmSubtreeHeight = Math.max(llmSubtreeHeight, branchY - currentY - NODE_GAP)
-            }
-          }
-
-          currentY += llmSubtreeHeight + NODE_GAP
-        }
-
-        treeHeight = currentY - startY - NODE_GAP
-      }
-
-      if (responses.length > 0) {
-        const promptCenterY = startY + (treeHeight - promptHeight) / 2
-        positions[`prompt:${tile.id}`].y = promptCenterY
-      }
-
-      return Math.max(treeHeight, promptHeight)
-    }
-
-    for (const rootTile of rootTiles) {
-      const treeHeight = layoutPromptTree(rootTile, 50, globalY)
-      globalY += treeHeight + NODE_GAP * 2
-    }
-
-    // Position debates — next to connected LLM nodes, centered vertically
-    for (const debate of debates.value) {
-      const debateWidth = debate.position?.width || DEFAULT_DEBATE_WIDTH
-      const debateHeight = debate.position?.height || DEFAULT_DEBATE_HEIGHT
-
-      // Find positions of connected LLM nodes
-      const connectedPositions = []
-      for (const sourceTileId of debate.source_tile_ids || []) {
-        for (const modelId of debate.participating_models || []) {
-          const key = `llm:${sourceTileId}:${modelId}`
-          if (positions[key]) {
-            connectedPositions.push(positions[key])
-          }
-        }
-      }
-
-      if (connectedPositions.length > 0) {
-        // X: to the right of the connected LLM nodes (in the gap we reserved)
-        const maxLlmRight = Math.max(...connectedPositions.map(p => p.x + p.width))
-        const debateX = maxLlmRight + NODE_GAP
-
-        // Y: vertically centered between the connected model tiles
-        const minY = Math.min(...connectedPositions.map(p => p.y))
-        const maxY = Math.max(...connectedPositions.map(p => p.y + p.height))
-        const debateY = minY + (maxY - minY - debateHeight) / 2
-
-        positions[`debate:${debate.id}`] = {
-          x: debateX,
-          y: debateY,
-          width: debateWidth,
-          height: debateHeight
-        }
-      } else {
-        // Fallback: place to the right of everything
-        let maxX = 0
-        for (const pos of Object.values(positions)) {
-          maxX = Math.max(maxX, pos.x + (pos.width || DEFAULT_LLM_WIDTH))
-        }
-        positions[`debate:${debate.id}`] = {
-          x: maxX + NODE_GAP,
-          y: 50,
-          width: debateWidth,
-          height: debateHeight
-        }
-      }
-    }
-    
-    // Send batch update to backend
-    await canvasStore.autoArrange(positions)
+    await canvasStore.autoArrange(arrangeCanvas(promptTiles.value, debates.value))
   } catch (err) {
-    console.error('Failed to auto-arrange:', err)
+    toast.error(`Failed to arrange: ${err.message || err}`)
   } finally {
     arranging.value = false
   }
@@ -1812,6 +1877,8 @@ async function handleAutoArrange() {
 
 .canvas-toolbar {
   display: flex;
+  flex-wrap: wrap;
+  gap: var(--spacing-xs);
   align-items: center;
   justify-content: space-between;
   padding: var(--spacing-xs) var(--spacing-md);
@@ -1823,6 +1890,8 @@ async function handleAutoArrange() {
 
 .toolbar-left {
   display: flex;
+  min-width: 0;
+  max-width: 100%;
   align-items: center;
   gap: var(--spacing-md);
 }
@@ -1830,6 +1899,11 @@ async function handleAutoArrange() {
 .session-title {
   font-weight: 600;
   color: var(--text-primary);
+  min-width: 0;
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .toolbar-stats {
@@ -1861,6 +1935,7 @@ async function handleAutoArrange() {
 
 .toolbar-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--spacing-xs);
   min-width: 0;

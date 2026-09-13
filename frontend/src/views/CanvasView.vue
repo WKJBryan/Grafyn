@@ -9,7 +9,7 @@
             class="btn btn-ghost btn-sm"
             title="Settings"
             data-guide="canvas-settings-btn"
-            @click="showSettingsModal = true"
+            @click="openSettings"
           >
             <GIcon name="settings" />
           </button>
@@ -113,6 +113,7 @@
 
       <CanvasContainer
         v-else
+        ref="canvasContainer"
         :session-id="currentSessionId"
         @session-loaded="onSessionLoaded"
       />
@@ -215,6 +216,8 @@ const canvasStore = useCanvasStore()
 const themeStore = useThemeStore()
 const toast = useToast()
 
+const canvasContainer = ref(null)
+
 // Local state
 const showCreateDialog = ref(false)
 const newSessionTitle = ref('')
@@ -266,6 +269,7 @@ function createNewSession() {
 
 async function confirmCreateSession() {
   if (!newSessionTitle.value.trim()) return
+  if (canvasContainer.value?.guardLeave && !await canvasContainer.value.guardLeave()) return
 
   try {
     const session = await canvasStore.createSession({
@@ -286,6 +290,7 @@ function deleteSession(sessionId) {
 
 async function confirmDeleteSession() {
   const sessionId = pendingDeleteSessionId.value
+  if (sessionId === currentSessionId.value && canvasContainer.value?.guardLeave && !await canvasContainer.value.guardLeave()) return
   showDeleteConfirm.value = false
   pendingDeleteSessionId.value = null
   try {
@@ -302,8 +307,13 @@ function onSessionLoaded(_session) {
   // Could update page title, etc.
 }
 
-function handleSettingsSaved(changes = {}) {
+async function openSettings() {
+  if (canvasContainer.value && !await canvasContainer.value.guardLeave()) return
+  showSettingsModal.value = true
+}
+async function handleSettingsSaved(changes = {}) {
   showSettingsModal.value = false
+  await canvasContainer.value?.refreshSettings?.()
   if (changes.modelSourceChanged) {
     canvasStore.loadModels().then(() => {
       if (canvasStore.error) {

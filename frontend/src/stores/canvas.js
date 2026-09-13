@@ -1,3 +1,5 @@
+import { canvasBounds, findFreePosition } from '@/components/canvas/canvasGeometry'
+import { promptRequest } from '@/components/canvas/promptRequest'
 import { defineStore } from 'pinia'
 import { ref, shallowRef, computed, triggerRef, toRaw } from 'vue'
 import { canvas as canvasApi, twin as twinApi } from '@/api/client'
@@ -209,6 +211,7 @@ export const useCanvasStore = defineStore('canvas', () => {
     currentSession.value = {
       ...fetched,
       viewport: currentSession.value.viewport ?? fetched.viewport,
+      reader_state: currentSession.value.reader_state ?? fetched.reader_state,
       prompt_tiles: mergedTiles,
       debates: mergedDebates,
       working_memory: fetched.working_memory || currentSession.value.working_memory
@@ -304,16 +307,20 @@ export const useCanvasStore = defineStore('canvas', () => {
     }
   }
 
+  let loadVersion = 0
   async function loadSession(sessionId) {
+    const version = ++loadVersion
+    await flushPendingState()
     loading.value = true
     error.value = null
     try {
-      currentSession.value = normalizeSession(await canvasApi.get(sessionId))
+      const loaded = normalizeSession(await canvasApi.get(sessionId))
+      if (version === loadVersion) currentSession.value = loaded
     } catch (err) {
-      error.value = err.message || 'Failed to load session'
+      if (version === loadVersion) error.value = err.message || 'Failed to load session'
       console.error('Failed to load canvas session:', err)
     } finally {
-      loading.value = false
+      if (version === loadVersion) loading.value = false
     }
   }
 
@@ -412,7 +419,8 @@ export const useCanvasStore = defineStore('canvas', () => {
     decisionMetadata = null,
     reasoningEffort = 'none',
     twinLlmProvider = null,
-    parentDebateId = null
+    parentDebateId = null,
+    runtimeOptions = {}
   ) {
     if (!currentSession.value) {
       throw new Error('No active session')
@@ -436,6 +444,11 @@ export const useCanvasStore = defineStore('canvas', () => {
       }
     }
 
+    const occupied = canvasBounds(currentSession.value.prompt_tiles, currentSession.value.debates)
+    const group = findFreePosition({ x: position?.x ?? 50, y: position?.y ?? 50,
+      width: 1080, height: Math.max(300, models.length * 360) }, occupied)
+    position = { x: group.x, y: group.y, width: 400, height: 300 }
+
     // This operation's own tile id — the ONLY reliable source is the invoke() return
     // value below (a direct 1:1 RPC response), because tile_created is a broadcast
     // event: every concurrent sendPrompt/addModelToTile/regenerateResponse call shares
@@ -457,25 +470,12 @@ export const useCanvasStore = defineStore('canvas', () => {
       const modelContent = {}
       models.forEach(m => { modelContent[m] = '' })
 
-      const request = {
-        prompt,
-        prompt_type: promptType,
-        models,
-        system_prompt: systemPrompt,
-        temperature,
-        parent_tile_id: parentTileId,
-        parent_model_id: parentModelId,
-        parent_debate_id: parentDebateId,
-        context_mode: contextMode,
-        twin_answer_mode: twinAnswerMode,
-        twin_context_policy: contextMode === 'twin' ? 'approved_plus_relevant_candidates' : null,
-        twin_llm_provider: twinLlmProvider,
-        decision_metadata: decisionMetadata,
-        reasoning_effort: normalizeReasoningEffort(reasoningEffort),
-        position,
-        web_search: webSearch,
-        web_search_max_results: webSearchMaxResults
-      }
+      const request = promptRequest({
+        prompt, promptType, models, systemPrompt, temperature, parentTileId,
+        parentModelId, parentDebateId, contextMode, twinAnswerMode, twinLlmProvider,
+        decisionMetadata, reasoningEffort: normalizeReasoningEffort(reasoningEffort),
+        position, webSearch, webSearchMaxResults, ...runtimeOptions
+      })
 
       const applyContextNotes = (data) => {
         if (currentSession.value) {
@@ -503,7 +503,7 @@ export const useCanvasStore = defineStore('canvas', () => {
           // Safe for every concurrent listener: push-if-absent dedupes the tile so N
           // concurrent operations broadcasting to each other's listeners still result
           // in exactly one push per tile, regardless of which operation it belongs to.
-          if (currentSession.value && data.tile) {
+          if (currentSession.value?.id === sessionId && data.tile) {
             const exists = currentSession.value.prompt_tiles.some(t => t.id === data.tile.id)
             if (!exists) currentSession.value.prompt_tiles.push(data.tile)
           }
@@ -648,9 +648,36 @@ export const useCanvasStore = defineStore('canvas', () => {
   // hammering the backend at 60fps during drag operations.
   const _positionTimers = {}
 
+  const pendingState = new Map()
+  const activeSaves = new Set()
+  function runPending(key) {
+    const fn = pendingState.get(key)
+    pendingState.delete(key)
+    clearTimeout(_positionTimers[key])
+    delete _positionTimers[key]
+    if (!fn) return Promise.resolve()
+    const saving = Promise.resolve().then(fn)
+    activeSaves.add(saving)
+    saving.finally(() => activeSaves.delete(saving))
+    return saving
+  }
   function _debouncedPersist(key, fn, delay = 150) {
     clearTimeout(_positionTimers[key])
-    _positionTimers[key] = setTimeout(fn, delay)
+    pendingState.set(key, fn)
+    _positionTimers[key] = setTimeout(() => runPending(key), delay)
+  }
+  async function flushPendingState() {
+    await Promise.all([...pendingState.keys()].map(runPending))
+    await Promise.all([...activeSaves])
+  }
+  function updateReaderState(state, sessionId = currentSession.value?.id) {
+    if (!sessionId) return
+    const snapshot = JSON.parse(JSON.stringify(state))
+    if (currentSession.value?.id === sessionId) currentSession.value.reader_state = snapshot
+    _debouncedPersist(sessionId + ':reader', async () => {
+      try { await canvasApi.update(sessionId, { reader_state: snapshot }) }
+      catch (err) { error.value = String(err?.message || err) }
+    })
   }
 
   async function updateTilePosition(tileId, position) {
@@ -670,7 +697,7 @@ export const useCanvasStore = defineStore('canvas', () => {
 
     // Persist to backend (debounced — only writes after drag pauses)
     const sessionId = currentSession.value.id
-    _debouncedPersist(`tile:${tileId}`, async () => {
+    _debouncedPersist(`${sessionId}:tile:${tileId}`, async () => {
       try {
         await canvasApi.updateTilePosition(sessionId, tileId, position)
       } catch (err) {
@@ -690,7 +717,7 @@ export const useCanvasStore = defineStore('canvas', () => {
 
     // Persist to backend (debounced)
     const sessionId = currentSession.value.id
-    _debouncedPersist(`llm:${tileId}:${modelId}`, async () => {
+    _debouncedPersist(`${sessionId}:llm:${tileId}:${modelId}`, async () => {
       try {
         await canvasApi.updateLLMNodePosition(sessionId, tileId, modelId, position)
       } catch (err) {
@@ -799,7 +826,7 @@ export const useCanvasStore = defineStore('canvas', () => {
 
     // Debounce viewport persistence (fires on every zoom/pan frame)
     const sessionId = currentSession.value.id
-    _debouncedPersist('viewport', async () => {
+    _debouncedPersist(`${sessionId}:viewport`, async () => {
       try {
         await canvasApi.updateViewport(sessionId, viewport)
       } catch (err) {
@@ -808,7 +835,7 @@ export const useCanvasStore = defineStore('canvas', () => {
     })
   }
 
-  async function startDebate(tileIds, participatingModels, mode = 'auto', maxRounds = 2) {
+  async function startDebate(tileIds, participatingModels, mode = 'auto', maxRounds = 2, runtimeProvider = null) {
     if (!currentSession.value) {
       throw new Error('No active session')
     }
@@ -826,6 +853,7 @@ export const useCanvasStore = defineStore('canvas', () => {
       const request = {
         source_tile_ids: tileIds,
         participating_models: participatingModels,
+        runtime_provider: runtimeProvider,
         debate_mode: mode,
         max_rounds: maxRounds,
         reasoning_effort: reasoningEffort
@@ -1200,7 +1228,8 @@ export const useCanvasStore = defineStore('canvas', () => {
     promptType = 'standard',
     decisionMetadata = null,
     reasoningEffort = 'none',
-    twinLlmProvider = null
+    twinLlmProvider = null,
+    runtimeOptions = {}
   ) {
     return sendPrompt(
       newPrompt,
@@ -1217,7 +1246,9 @@ export const useCanvasStore = defineStore('canvas', () => {
       promptType,
       decisionMetadata,
       reasoningEffort,
-      twinLlmProvider
+      twinLlmProvider,
+      null,
+      runtimeOptions
     )
   }
 
@@ -1376,6 +1407,8 @@ export const useCanvasStore = defineStore('canvas', () => {
     deleteTile,
     deleteResponse,
     updateViewport,
+    updateReaderState,
+    flushPendingState,
     startDebate,
     continueDebate,
     saveAsNote,

@@ -66,7 +66,7 @@ describe('CanvasView', () => {
       global: {
         stubs: {
           RouterLink: { template: '<a><slot /></a>' },
-          CanvasContainer: { template: '<div class="canvas-container-stub" />' },
+          CanvasContainer: { methods: { guardLeave: async () => true }, template: '<div class="canvas-container-stub" />' },
           SettingsModal: { template: '<div class="settings-modal-stub" />' },
           ConfirmDialog: { template: '<div />' }
         }
@@ -83,7 +83,7 @@ describe('CanvasView', () => {
       global: {
         stubs: {
           RouterLink: { template: '<a><slot /></a>' },
-          CanvasContainer: { template: '<div class="canvas-container-stub" />' },
+          CanvasContainer: { methods: { guardLeave: async () => true }, template: '<div class="canvas-container-stub" />' },
           SettingsModal: {
             props: ['modelValue', 'isSetup'],
             template: '<div class="settings-modal-stub">{{ modelValue }}</div>'
@@ -104,7 +104,7 @@ describe('CanvasView', () => {
       global: {
         stubs: {
           RouterLink: { template: '<a><slot /></a>' },
-          CanvasContainer: { template: '<div class="canvas-container-stub" />' },
+          CanvasContainer: { methods: { guardLeave: async () => true }, template: '<div class="canvas-container-stub" />' },
           SettingsModal: {
             emits: ['saved'],
             template: '<button class="settings-modal-stub" @click="$emit(\'saved\', { modelSourceChanged: false })" />'
@@ -126,7 +126,7 @@ describe('CanvasView', () => {
       global: {
         stubs: {
           RouterLink: { template: '<a><slot /></a>' },
-          CanvasContainer: { template: '<div class="canvas-container-stub" />' },
+          CanvasContainer: { methods: { guardLeave: async () => true }, template: '<div class="canvas-container-stub" />' },
           SettingsModal: {
             emits: ['saved'],
             template: '<button class="settings-modal-stub" @click="$emit(\'saved\', { modelSourceChanged: true })" />'
@@ -148,7 +148,7 @@ describe('CanvasView', () => {
       global: {
         stubs: {
           RouterLink: { template: '<a><slot /></a>' },
-          CanvasContainer: { template: '<div class="canvas-container-stub" />' },
+          CanvasContainer: { methods: { guardLeave: async () => true }, template: '<div class="canvas-container-stub" />' },
           SettingsModal: { template: '<div class="settings-modal-stub" />' },
           ConfirmDialog: { template: '<div />' }
         }

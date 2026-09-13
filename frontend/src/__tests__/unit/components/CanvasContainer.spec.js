@@ -253,10 +253,11 @@ function mountContainerWithAddModelPromptStub() {
         LLMNode: { template: '<div />' },
         DebateNode: { template: '<div />' },
         AddModelDialog: {
-          props: ['models', 'existingModelIds'],
+          props: ['models', 'existingModelIds', 'runtimeProvider'],
           template: `
             <div class="add-model-dialog-stub">
               <span class="existing-models">{{ existingModelIds.join(',') }}</span>
+              <span class="runtime-provider">{{ runtimeProvider }}</span>
               <span class="available-models">{{ models.map(model => model.id).join(',') }}</span>
               <button class="add-local-model-submit" @click="$emit('submit', ['qwen3:14b'])" />
             </div>
@@ -400,7 +401,9 @@ describe('CanvasContainer', () => {
       'standard',
       null,
       'none',
-      'ollama'
+      'ollama',
+      null,
+      { runtimeProvider: null, preparedContextId: null, synthesisSources: [] }
     )
   })
 
@@ -471,7 +474,9 @@ describe('CanvasContainer', () => {
         review_date: '2026-05-15'
       },
       'none',
-      'ollama'
+      'ollama',
+      null,
+      { runtimeProvider: null, preparedContextId: null, synthesisSources: [] }
     )
   })
 
@@ -525,7 +530,9 @@ describe('CanvasContainer', () => {
       'standard',
       null,
       'none',
-      null
+      null,
+      null,
+      { runtimeProvider: null, preparedContextId: null, synthesisSources: [] }
     )
   })
 
@@ -558,7 +565,8 @@ describe('CanvasContainer', () => {
     await flushPromises()
     await wrapper.find('.branch-stub').trigger('click')
     await flushPromises()
-    await wrapper.find('.submit-stub').trigger('click')
+    await wrapper.find('#reader-branch-prompt').setValue('hello')
+    await wrapper.findAll('.reader-composer button').find(button => button.text() === 'Send branch').trigger('click')
     await flushPromises()
 
     expect(store.sendPrompt).not.toHaveBeenCalled()
@@ -570,14 +578,15 @@ describe('CanvasContainer', () => {
       null,
       0.7,
       null,
-      'knowledge_search',
+      'full_history',
       'simulation',
       false,
       undefined,
       'standard',
       null,
       'none',
-      null
+      null,
+      { runtimeProvider: 'openrouter', preparedContextId: null, synthesisSources: [] }
     )
   })
 
@@ -684,7 +693,25 @@ describe('CanvasContainer', () => {
     expect(wrapper.find('.available-models').text()).toContain('openai/gpt-4o')
   })
 
-  it('uses installed Ollama models when adding a model to a local twin tile', async () => {
+  it.each([
+    ['ollama', 'none', 'openrouter'],
+    ['openrouter', 'twin', 'ollama']
+  ])('uses persisted %s runtime for add-model regardless of context', async (runtime, context, legacy) => {
+    store.promptTiles = [{
+      id: 'tile-1', prompt: 'Existing prompt', runtime_provider: runtime,
+      context_mode: context, twin_llm_provider: legacy, responses: {},
+      position: { x: 40, y: 40, width: 200, height: 120 }
+    }]
+    const wrapper = mountContainerWithAddModelPromptStub()
+    await flushPromises()
+    await wrapper.find('.prompt-add-model-stub').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.runtime-provider').text()).toBe(runtime)
+    expect(listOllamaModels).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('opens the live Ollama picker when adding a model to a legacy local twin tile', async () => {
     getOpenRouterStatus.mockResolvedValue({ has_key: false, is_configured: false })
     store.promptTiles = [
       {
@@ -711,15 +738,32 @@ describe('CanvasContainer', () => {
     await wrapper.find('.prompt-add-model-stub').trigger('click')
     await flushPromises()
 
-    expect(listOllamaModels).toHaveBeenCalled()
+    expect(listOllamaModels).not.toHaveBeenCalled()
+    expect(wrapper.find('.runtime-provider').text()).toBe('ollama')
     expect(wrapper.find('.existing-models').text()).toContain('llama3.1:8b')
-    expect(wrapper.find('.available-models').text()).toContain('qwen3:14b')
     expect(wrapper.find('.available-models').text()).not.toContain('openai/gpt-4o')
 
     await wrapper.find('.add-local-model-submit').trigger('click')
     await flushPromises()
 
     expect(store.addModelToTile).toHaveBeenCalledWith('tile-1', ['qwen3:14b'])
+  })
+
+  it('keeps a legacy local response local in the shared reader and its branch', async () => {
+    getSettings.mockResolvedValue({ twin_llm_provider: 'ollama', ollama_model: 'llama3.1:8b' })
+    store.promptTiles = [{
+      id: 'legacy-local', prompt: 'Synthetic vault question', context_mode: 'knowledge_search',
+      runtime_provider: null, twin_llm_provider: null,
+      responses: { 'llama3.1:8b': { status: 'completed', content: 'Local answer', position: { x: 520, y: 40, width: 280, height: 200 } } },
+      position: { x: 40, y: 40, width: 400, height: 300 }
+    }]
+    const wrapper = mountContainer()
+    await flushPromises()
+    await wrapper.get('.branch-stub').trigger('click')
+    await flushPromises()
+    expect(wrapper.findComponent({ name: 'CanvasReader' }).props('activeResponse').runtime).toBe('ollama')
+    expect(wrapper.findComponent({ name: 'BranchOptions' }).props('activeResponse').runtime).toBe('ollama')
+    wrapper.unmount()
   })
 
   it('loads saved presets from settings and passes them into the prompt dialog', async () => {
