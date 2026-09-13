@@ -33,82 +33,86 @@
     </div>
 
     <div
-      class="node-content"
-      data-selectable-text="true"
-      @mousedown.stop
-    >
-      <p
-        class="prompt-text"
-        :title="tile.prompt"
-      >
-        {{ truncatedPrompt }}
-      </p>
-    </div>
-
-    <div
-      v-if="tile.context_notes?.length || approvedTwinRecords.length || candidateTwinRecords.length"
-      class="context-summary"
+      class="prompt-details"
+      @wheel.stop
     >
       <div
-        v-if="tile.context_notes?.length"
-        class="context-row"
+        class="node-content"
+        data-selectable-text="true"
+        @mousedown.stop
       >
-        <span class="context-label">Notes</span>
-        <span
-          v-for="note in tile.context_notes"
-          :key="note.id"
-          class="context-chip note"
-          :title="note.snippet"
+        <p
+          class="prompt-text"
+          :title="tile.prompt"
         >
-          {{ note.title }}
-        </span>
+          {{ truncatedPrompt }}
+        </p>
       </div>
-      <div
-        v-if="approvedTwinRecords.length"
-        class="context-row"
-      >
-        <span class="context-label">Approved</span>
-        <span
-          v-for="record in approvedTwinRecords"
-          :key="record.id"
-          class="context-chip approved"
-          :title="record.content"
-        >
-          {{ truncateRecord(record.content) }}
-        </span>
-      </div>
-      <div
-        v-if="candidateTwinRecords.length"
-        class="context-row"
-      >
-        <span class="context-label">Candidate</span>
-        <span
-          v-for="record in candidateTwinRecords"
-          :key="record.id"
-          class="context-chip candidate"
-          :title="record.content"
-        >
-          {{ truncateRecord(record.content) }}
-        </span>
-      </div>
-    </div>
 
-    <div class="lineage-summary">
-      <span
-        class="lineage-badge"
-        :class="{ branch: hasParentLink }"
-        :title="lineageTitle"
+      <div
+        v-if="tile.context_notes?.length || approvedTwinRecords.length || candidateTwinRecords.length"
+        class="context-summary"
       >
-        {{ lineageLabel }}
-      </span>
-      <span
-        class="context-mode-badge"
-        :title="contextModeTitle"
-      >
-        Context: {{ contextModeLabel }}
-      </span>
+        <div
+          v-if="tile.context_notes?.length"
+          class="context-row"
+        >
+          <span class="context-label">Notes</span>
+          <span
+            v-for="note in tile.context_notes"
+            :key="note.id"
+            class="context-chip note"
+            :title="note.snippet"
+          >
+            {{ note.title }}
+          </span>
+        </div>
+        <div
+          v-if="approvedTwinRecords.length"
+          class="context-row"
+        >
+          <span class="context-label">Approved</span>
+          <span
+            v-for="record in approvedTwinRecords"
+            :key="record.id"
+            class="context-chip approved"
+            :title="record.content"
+          >
+            {{ truncateRecord(record.content) }}
+          </span>
+        </div>
+        <div
+          v-if="candidateTwinRecords.length"
+          class="context-row"
+        >
+          <span class="context-label">Candidate</span>
+          <span
+            v-for="record in candidateTwinRecords"
+            :key="record.id"
+            class="context-chip candidate"
+            :title="record.content"
+          >
+            {{ truncateRecord(record.content) }}
+          </span>
+        </div>
+      </div>
+
+      <div class="lineage-summary">
+        <span
+          class="lineage-badge"
+          :class="{ branch: hasParentLink }"
+          :title="lineageTitle"
+        >
+          {{ lineageLabel }}
+        </span>
+        <span
+          class="context-mode-badge"
+          :title="contextModeTitle"
+        >
+          Context: {{ contextModeLabel }}
+        </span>
+      </div>
     </div>
-    
     <div class="node-footer">
       <span class="model-count">→ {{ modelCount }} model{{ modelCount !== 1 ? 's' : '' }}</span>
       <span
@@ -171,11 +175,13 @@
 <script setup>
 import { ref, computed, onBeforeUnmount } from 'vue'
 import GIcon from '@/components/ui/GIcon.vue'
+import { cardBounds } from './canvasGeometry'
 
 const MIN_WIDTH = 200
 const MIN_HEIGHT = 120
 
 const props = defineProps({
+  zoom: { type: Number, default: 1 },
   tile: {
     type: Object,
     required: true
@@ -220,8 +226,8 @@ const truncatedPrompt = computed(() => {
 const nodeStyle = computed(() => ({
   left: `${props.tile.position.x}px`,
   top: `${props.tile.position.y}px`,
-  width: `${props.tile.position.width || 200}px`,
-  minHeight: `${props.tile.position.height || 120}px`
+  width: `${cardBounds(props.tile.position, 'prompt').width}px`,
+  height: `${cardBounds(props.tile.position, 'prompt').height}px`
 }))
 
 // Methods
@@ -288,8 +294,8 @@ function startDrag(e) {
 function onDrag(e) {
   if (!isDragging.value) return
   
-  const deltaX = e.clientX - dragStart.value.x
-  const deltaY = e.clientY - dragStart.value.y
+  const deltaX = (e.clientX - dragStart.value.x) / props.zoom
+  const deltaY = (e.clientY - dragStart.value.y) / props.zoom
   
   emit('drag', props.tile.id, {
     x: dragStart.value.nodeX + deltaX,
@@ -322,8 +328,8 @@ function startResize(e) {
   e.stopPropagation()
 
   function onResize(moveEvent) {
-    const newWidth = Math.max(MIN_WIDTH, startWidth + (moveEvent.clientX - startX))
-    const newHeight = Math.max(MIN_HEIGHT, startHeight + (moveEvent.clientY - startY))
+    const newWidth = Math.max(MIN_WIDTH, startWidth + (moveEvent.clientX - startX) / props.zoom)
+    const newHeight = Math.max(MIN_HEIGHT, startHeight + (moveEvent.clientY - startY) / props.zoom)
 
     emit('drag', props.tile.id, {
       x: props.tile.position.x,
@@ -361,6 +367,7 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .prompt-node {
+  box-sizing: border-box;
   position: absolute;
   background: linear-gradient(135deg, var(--bg-secondary) 0%, var(--bg-tertiary) 100%);
   border: 1px solid var(--border-default);
@@ -400,6 +407,7 @@ onBeforeUnmount(() => {
 }
 
 .node-header {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: var(--spacing-xs);
@@ -457,10 +465,12 @@ onBeforeUnmount(() => {
   color: var(--accent-red);
 }
 
+.prompt-details { flex: 1; min-height: 0; overflow: auto; }
+
 .node-content {
   flex: 1;
   padding: var(--spacing-sm);
-  min-height: 40px;
+  min-height: 0;
   cursor: text;
   user-select: text;
 }
@@ -556,6 +566,7 @@ onBeforeUnmount(() => {
 }
 
 .node-footer {
+  flex-shrink: 0;
   display: flex;
   justify-content: space-between;
   align-items: center;

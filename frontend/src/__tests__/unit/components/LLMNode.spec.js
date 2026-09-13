@@ -24,6 +24,18 @@ function mountNode(response = {}) {
 }
 
 describe('LLMNode', () => {
+  it('uses the stored outer height and converts resize deltas through canvas zoom', async () => {
+    const wrapper = mountNode()
+    await wrapper.setProps({ zoom: 0.5 })
+    expect(wrapper.attributes('style')).toContain('height: 200px')
+    expect(wrapper.attributes('style')).not.toContain('min-height')
+    await wrapper.find('.resize-handle').trigger('mousedown', { clientX: 100, clientY: 100 })
+    document.dispatchEvent(new MouseEvent('mousemove', { clientX: 120, clientY: 140 }))
+    expect(wrapper.emitted('drag').at(-1)[2]).toMatchObject({ width: 320, height: 280 })
+    document.dispatchEvent(new MouseEvent('mouseup'))
+    wrapper.unmount()
+  })
+
   it('shows a friendly rounded provider-reported cost after completion', () => {
     const wrapper = mountNode({ cost_usd: 0.002341 })
 

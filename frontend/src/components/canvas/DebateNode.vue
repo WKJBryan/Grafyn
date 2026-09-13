@@ -27,44 +27,48 @@
       </div>
     </div>
 
-    <div class="node-content">
-      <div class="stats">
-        <span
-          v-if="isDebateStreaming"
-          class="live-badge"
-        >LIVE</span>
-        <span class="stat">{{ displayRounds.length }} round{{ displayRounds.length !== 1 ? 's' : '' }}</span>
-        <span class="stat-divider">•</span>
-        <span class="stat">{{ debate.participating_models.length }} models</span>
-      </div>
-      
-      <div class="model-list">
-        <span 
-          v-for="model in debate.participating_models" 
-          :key="model" 
-          class="model-tag"
-        >
-          {{ getModelName(model) }}
-        </span>
-      </div>
-      
-      <div class="status-row">
-        <span
-          class="status-badge"
-          :class="debate.status"
-        >{{ debate.status }}</span>
-      </div>
-    </div>
-    
     <div
-      v-if="recapPreview && !isExpanded"
-      class="conclusion-preview"
+      class="debate-details"
+      @wheel.stop
     >
-      <div class="conclusion-text recap-text">
-        {{ recapPreview }}
+      <div class="node-content">
+        <div class="stats">
+          <span
+            v-if="isDebateStreaming"
+            class="live-badge"
+          >LIVE</span>
+          <span class="stat">{{ displayRounds.length }} round{{ displayRounds.length !== 1 ? 's' : '' }}</span>
+          <span class="stat-divider">•</span>
+          <span class="stat">{{ debate.participating_models.length }} models</span>
+        </div>
+      
+        <div class="model-list">
+          <span
+            v-for="model in debate.participating_models"
+            :key="model"
+            class="model-tag"
+          >
+            {{ getModelName(model) }}
+          </span>
+        </div>
+      
+        <div class="status-row">
+          <span
+            class="status-badge"
+            :class="debate.status"
+          >{{ debate.status }}</span>
+        </div>
+      </div>
+    
+      <div
+        v-if="recapPreview && !isExpanded"
+        class="conclusion-preview"
+      >
+        <div class="conclusion-text recap-text">
+          {{ recapPreview }}
+        </div>
       </div>
     </div>
-    
     <div class="node-footer">
       <button
         class="expand-btn"
@@ -230,11 +234,13 @@
 import { ref, computed, onBeforeUnmount } from 'vue'
 import { renderMarkdown } from '@/utils/markdown'
 import GIcon from '@/components/ui/GIcon.vue'
+import { cardBounds } from './canvasGeometry'
 
 const MIN_WIDTH = 280
 const MIN_HEIGHT = 200
 
 const props = defineProps({
+  zoom: { type: Number, default: 1 },
   debate: {
     type: Object,
     required: true
@@ -301,8 +307,8 @@ const hasRounds = computed(() => displayRounds.value.length > 0)
 const nodeStyle = computed(() => ({
   left: `${props.debate.position.x}px`,
   top: `${props.debate.position.y}px`,
-  width: `${props.debate.position.width || 280}px`,
-  minHeight: `${props.debate.position.height || 200}px`
+  width: `${cardBounds(props.debate.position, 'debate').width}px`,
+  height: `${cardBounds(props.debate.position, 'debate').height}px`
 }))
 
 const recapPreview = computed(() => {
@@ -410,8 +416,8 @@ function startDrag(e) {
 function onDrag(e) {
   if (!isDragging.value) return
   
-  const deltaX = e.clientX - dragStart.value.x
-  const deltaY = e.clientY - dragStart.value.y
+  const deltaX = (e.clientX - dragStart.value.x) / props.zoom
+  const deltaY = (e.clientY - dragStart.value.y) / props.zoom
   
   emit('drag', props.debate.id, {
     x: dragStart.value.nodeX + deltaX,
@@ -444,8 +450,8 @@ function startResize(e) {
   e.stopPropagation()
 
   function onResize(moveEvent) {
-    const newWidth = Math.max(MIN_WIDTH, startWidth + (moveEvent.clientX - startX))
-    const newHeight = Math.max(MIN_HEIGHT, startHeight + (moveEvent.clientY - startY))
+    const newWidth = Math.max(MIN_WIDTH, startWidth + (moveEvent.clientX - startX) / props.zoom)
+    const newHeight = Math.max(MIN_HEIGHT, startHeight + (moveEvent.clientY - startY) / props.zoom)
 
     emit('drag', props.debate.id, {
       x: props.debate.position.x,
@@ -483,6 +489,7 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .debate-node {
+  box-sizing: border-box;
   position: absolute;
   background: linear-gradient(135deg, var(--bg-secondary) 0%, var(--bg-tertiary) 100%);
   border: 2px solid var(--accent-cyan);
@@ -521,6 +528,7 @@ onBeforeUnmount(() => {
 }
 
 .node-header {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   gap: var(--spacing-xs);
@@ -576,6 +584,8 @@ onBeforeUnmount(() => {
   background: color-mix(in srgb, var(--accent-red) 20%, transparent);
   color: var(--accent-red);
 }
+
+.debate-details { flex: 1; min-height: 0; overflow: auto; }
 
 .node-content {
   flex-shrink: 0;
@@ -674,6 +684,7 @@ onBeforeUnmount(() => {
 }
 
 .node-footer {
+  flex-shrink: 0;
   display: flex;
   gap: 4px;
   padding: var(--spacing-xs) var(--spacing-sm);

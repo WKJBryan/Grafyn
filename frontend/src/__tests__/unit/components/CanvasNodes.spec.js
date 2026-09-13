@@ -375,7 +375,7 @@ describe('Canvas Nodes', () => {
     expect(wrapper.emitted('continue')).toBeUndefined()
   })
 
-  it('shows every selected branch model chip instead of collapsing after three', async () => {
+  it('opens the shared branch reader instead of a card overlay', async () => {
     const availableModels = [
       { id: 'openai/gpt-4', name: 'OpenAI: GPT-4' },
       { id: 'anthropic/claude-3.5-sonnet', name: 'Anthropic: Claude 3.5 Sonnet' },
@@ -400,20 +400,8 @@ describe('Canvas Nodes', () => {
 
     await wrapper.find('.branch-btn').trigger('click')
     await nextTick()
-    await wrapper.find('.models-toggle').trigger('click')
-    await nextTick()
-
-    const checkboxes = wrapper.findAll('.model-picker-item input[type="checkbox"]')
-    for (const checkbox of checkboxes.slice(1)) {
-      await checkbox.setValue(true)
-    }
-    await nextTick()
-
-    expect(wrapper.findAll('.branch-model-tag')).toHaveLength(5)
-    expect(wrapper.find('.branch-model-tags').text()).toContain('GPT-4')
-    expect(wrapper.find('.branch-model-tags').text()).toContain('Claude 3.5 Sonnet')
-    expect(wrapper.find('.branch-model-tags').text()).toContain('Gemini 1.5 Pro')
-    expect(wrapper.find('.more-models').exists()).toBe(false)
+    expect(wrapper.emitted('branch')[0]).toEqual(['tile-1', 'openai/gpt-4'])
+    expect(wrapper.find('.branch-overlay').exists()).toBe(false)
   })
 
   it('shows Think Harder only for completed responses', () => {
