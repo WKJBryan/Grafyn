@@ -60,6 +60,9 @@ export const canvas = {
 
   getModels: () => invoke('get_available_models', {}),
 
+  preparePrompt: (sessionId, request) => invoke('prepare_canvas_prompt', { sessionId, request }),
+  getWorkingNote: (sessionId) => invoke('get_working_note', { sessionId }),
+  saveWorkingNote: (sessionId, changes) => invoke('save_working_note', { sessionId, ...changes }),
   sendPrompt: (sessionId, request) => invoke('send_prompt', { sessionId, request }),
 
   updateTilePosition: (sessionId, tileId, position) =>
@@ -77,7 +80,7 @@ export const canvas = {
 
   updateViewport: (sessionId, viewport) => invoke('update_viewport', { sessionId, viewport }),
 
-  exportToNote: (sessionId) => invoke('export_to_note', { sessionId }),
+  exportToNote: (sessionId, options) => invoke('export_to_note', { sessionId, options }),
 
   startDebate: (sessionId, request) => invoke('start_debate', { sessionId, request }),
 

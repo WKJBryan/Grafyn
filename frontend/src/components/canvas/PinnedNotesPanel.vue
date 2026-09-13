@@ -46,6 +46,9 @@
         >
       </div>
 
+      <p v-if="searchLoading" role="status">Searching notes…</p>
+      <p v-else-if="searchError" role="alert">{{ searchError }}</p>
+      <p v-else-if="searchQuery.trim() && !searchResults.length" role="status">No matching notes.</p>
       <!-- Search Results -->
       <div
         v-if="searchResults.length > 0"
@@ -114,11 +117,15 @@ import GIcon from '@/components/ui/GIcon.vue'
 import { search as searchApi, notes as notesApi } from '@/api/client'
 import { useCanvasStore } from '@/stores/canvas'
 
+const props = defineProps({ contextRevision: { type: Number, default: 0 } })
 const canvasStore = useCanvasStore()
 
 const showPanel = ref(false)
 const searchQuery = ref('')
 const searchResults = ref([])
+const searchLoading = ref(false)
+const searchError = ref('')
+let searchVersion = 0
 const pinnedNotes = ref([])
 let searchTimer = null
 let pinnedNotesSyncToken = 0
@@ -172,8 +179,19 @@ watch(
   { immediate: true }
 )
 
+watch(() => [canvasStore.currentSession?.id, showPanel.value, props.contextRevision], () => {
+  searchVersion++
+  clearTimeout(searchTimer)
+  searchResults.value = []
+  searchLoading.value = false
+  searchError.value = ''
+})
 function handleSearch() {
   clearTimeout(searchTimer)
+  const version = ++searchVersion
+  searchError.value = ''
+  searchLoading.value = !!searchQuery.value.trim()
+  searchResults.value = []
   if (!searchQuery.value.trim()) {
     searchResults.value = []
     return
@@ -181,6 +199,7 @@ function handleSearch() {
   searchTimer = setTimeout(async () => {
     try {
       const results = await searchApi.query(searchQuery.value, { limit: 8 })
+      if (version !== searchVersion) return
       searchResults.value = results
         .map(result => {
           const note = result.note || result
@@ -192,8 +211,10 @@ function handleSearch() {
           }
         })
         .filter(Boolean)
-    } catch (_err) {
-      searchResults.value = []
+    } catch (err) {
+      if (version === searchVersion) searchError.value = String(err?.message || err)
+    } finally {
+      if (version === searchVersion) searchLoading.value = false
     }
   }, 250)
 }
@@ -214,6 +235,7 @@ async function unpinNote(noteId) {
 }
 
 onBeforeUnmount(() => {
+  searchVersion++
   clearTimeout(searchTimer)
   pinnedNotesSyncToken++
 })

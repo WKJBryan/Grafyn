@@ -1,5 +1,6 @@
 <template>
   <BaseModal
+    v-if="!hidden"
     max-width="600px"
     :show-close="false"
     @close="$emit('cancel')"
@@ -141,28 +142,23 @@
       />
     </div>
 
-    <div
-      v-if="!usingLocalTwinRuntime"
-      class="form-group"
+    <RuntimeModelPicker
+      v-model="selectedModels"
+      v-model:provider="selectedTwinProvider"
+      :endpoint="ollamaEndpoint"
+      :api-models="models"
+      :api-available="openRouterConfigured"
+      @validity-change="runtimeValid = $event"
     >
-      <ModelSelector
-        v-model="selectedModels"
-        :models="models"
-        :presets="presets"
-        @create-preset="emit('create-preset', $event)"
-        @update-preset="emit('update-preset', $event)"
-        @delete-preset="emit('delete-preset', $event)"
-      />
-    </div>
-    <div
-      v-else
-      class="form-group local-model-panel"
-      :class="{ error: !configuredOllamaModel }"
-    >
-      <label>Local Model</label>
-      <span v-if="configuredOllamaModel">{{ configuredOllamaModel }}</span>
-      <span v-else>Select an Ollama model in Settings before using Private Local.</span>
-    </div>
+      <template #api-models>
+        <ModelSelector
+          v-model="selectedModels" :models="models" :presets="presets"
+          @create-preset="emit('create-preset', $event)"
+          @update-preset="emit('update-preset', $event)"
+          @delete-preset="emit('delete-preset', $event)"
+        />
+      </template>
+    </RuntimeModelPicker>
 
     <div class="thinking-config">
       <div class="form-group">
@@ -285,34 +281,7 @@
         </label>
       </div>
       <span class="context-mode-hint">
-        Selected vault notes and twin records use the Twin Runtime selected below.
-      </span>
-    </div>
-
-    <div
-      v-if="isTwinSensitivePrompt"
-      class="form-group twin-runtime-group"
-    >
-      <label>Context Runtime</label>
-      <div class="runtime-toggle">
-        <button
-          type="button"
-          :class="{ active: selectedTwinProvider === 'ollama' }"
-          @click="selectedTwinProvider = 'ollama'"
-        >
-          Private Local
-        </button>
-        <button
-          type="button"
-          :class="{ active: selectedTwinProvider === 'openrouter' }"
-          :disabled="!openRouterConfigured"
-          @click="selectedTwinProvider = 'openrouter'"
-        >
-          API / OpenRouter
-        </button>
-      </div>
-      <span class="context-mode-hint">
-        {{ twinRuntimeHint }}
+        Selected notes and records use the provider and model selected above.
       </span>
     </div>
 
@@ -358,6 +327,12 @@
       </div>
     </div>
 
+    <button class="btn btn-secondary" :disabled="!prompt.trim() || !runtimeValid || reviewing || !sessionId" @click="reviewContext">
+      {{ reviewing ? 'Preparing context…' : 'Review context' }}
+    </button>
+    <p v-if="reviewError" role="alert">{{ reviewError }}</p>
+    <ContextReceiptView v-if="prepared" :receipt="prepared.receipt" />
+
     <template #footer>
       <button
         class="btn btn-secondary"
@@ -378,6 +353,10 @@
 
 <script setup>
 import { ref, computed, watch } from 'vue'
+import RuntimeModelPicker from './RuntimeModelPicker.vue'
+import ContextReceiptView from './ContextReceiptView.vue'
+import { promptRequest, rememberRuntime } from './promptRequest'
+import { canvas as canvasApi } from '@/api/client'
 import BaseModal from '@/components/BaseModal.vue'
 import ModelSelector from './ModelSelector.vue'
 import ContextBudgetDisplay from './ContextBudgetDisplay.vue'
@@ -385,6 +364,13 @@ import GIcon from '@/components/ui/GIcon.vue'
 import { detectWebSearch } from '@/composables/useWebSearchDetection'
 
 const props = defineProps({
+  hidden: Boolean,
+  sessionId: { type: String, default: '' },
+  contextRevision: { type: String, default: '' },
+  initialPrompt: { type: String, default: '' },
+  runtimeChoice: { type: Object, default: null },
+  ollamaEndpoint: { type: String, default: 'http://localhost:11434' },
+  synthesisSources: { type: Array, default: () => [] },
   models: {
     type: Array,
     default: () => []
@@ -422,16 +408,21 @@ const props = defineProps({
 const emit = defineEmits(['submit', 'cancel', 'create-preset', 'update-preset', 'delete-preset'])
 
 // Form state
-const prompt = ref('')
+const prompt = ref(props.initialPrompt)
 const systemPrompt = ref('')
 const showSystemPrompt = ref(false)
-const selectedModels = ref([])
+const selectedModels = ref([...(props.runtimeChoice?.models || (props.ollamaModel ? [props.ollamaModel] : []))])
+const runtimeValid = ref(false)
+const prepared = ref(null)
+const reviewing = ref(false)
+const reviewError = ref('')
+let previewVersion = 0
 const temperature = ref(0.7)
 const reasoningEffortIndex = ref(0)
 const showAdvanced = ref(false)
 const contextMode = ref('none')
 const twinAnswerMode = ref('simulation')
-const selectedTwinProvider = ref(props.twinLlmProvider === 'ollama' ? 'ollama' : 'openrouter')
+const selectedTwinProvider = ref(props.runtimeChoice?.provider || (props.ollamaModel ? 'ollama' : 'openrouter'))
 const promptType = ref('standard')
 const decisionOptionsText = ref('')
 const decisionStakes = ref('')
@@ -441,9 +432,7 @@ const inlineTwinName = ref('')
 const inlineTwinRole = ref('')
 
 const searchDetection = computed(() => detectWebSearch(prompt.value))
-const isTwinSensitivePrompt = computed(() => promptType.value === 'decision' || contextMode.value !== 'none')
-const usingLocalTwinRuntime = computed(() => isTwinSensitivePrompt.value && selectedTwinProvider.value === 'ollama')
-const configuredOllamaModel = computed(() => props.ollamaModel.trim())
+const usingLocalTwinRuntime = computed(() => selectedTwinProvider.value === 'ollama')
 const hasTwinIdentity = computed(() =>
   Boolean(props.twinIdentity?.name?.trim() && props.twinIdentity?.role?.trim())
 )
@@ -464,7 +453,7 @@ const resolvedWebSearch = computed(() => (
 ))
 const webSearchHint = computed(() => {
   if (usingLocalTwinRuntime.value) {
-    return 'Live web search is off for local twin prompts so twin context stays with the local Ollama runtime.'
+    return 'Live web search is off. This prompt and its context stay with the selected Ollama runtime.'
   }
 
   if (!props.openRouterConfigured) {
@@ -484,18 +473,6 @@ const webSearchHint = computed(() => {
   }
 
   return 'This prompt looks self-contained, so live web search will stay off.'
-})
-
-const twinRuntimeHint = computed(() => {
-  if (selectedTwinProvider.value === 'ollama') {
-    return 'Private Local sends twin prompt/context only to the configured Ollama runtime on this machine and fails closed if setup is missing.'
-  }
-
-  if (!props.openRouterConfigured) {
-    return 'Configure an OpenRouter API key before using API runtime for selected context.'
-  }
-
-  return 'API / OpenRouter sends selected vault/twin context to OpenRouter and the chosen model provider.'
 })
 
 // Context mode descriptions
@@ -524,12 +501,9 @@ const reasoningEffortOptions = [
 // Computed
 const canSubmit = computed(() => {
   if (!prompt.value.trim()) return false
+  if (props.synthesisSources.length && selectedModels.value.length !== 1) return false
   if (needsInlineTwinIdentity.value && !hasInlineTwinIdentity.value) return false
-  if (isTwinSensitivePrompt.value && !usingLocalTwinRuntime.value) {
-    return props.openRouterConfigured && selectedModels.value.length > 0
-  }
-  if (usingLocalTwinRuntime.value) return Boolean(configuredOllamaModel.value)
-  return selectedModels.value.length > 0
+  return runtimeValid.value && selectedModels.value.length > 0 && !reviewing.value && !prepared.value?.receipt?.error
 })
 
 const promptLabel = computed(() => promptType.value === 'decision' ? 'Decision' : 'Prompt')
@@ -561,7 +535,7 @@ const submitLabel = computed(() => {
   const subject = promptType.value === 'decision'
     ? (twinAnswerMode.value === 'advisor' ? 'Create Reflection Card' : 'Run Decision Mirror')
     : 'Send'
-  const modelCount = usingLocalTwinRuntime.value ? (configuredOllamaModel.value ? 1 : 0) : selectedModels.value.length
+  const modelCount = selectedModels.value.length
   return `${subject} (${modelCount} model${modelCount !== 1 ? 's' : ''})`
 })
 
@@ -611,10 +585,6 @@ function setPromptType(type) {
   promptType.value = type
 }
 
-watch(() => props.twinLlmProvider, (provider) => {
-  selectedTwinProvider.value = provider === 'ollama' ? 'ollama' : 'openrouter'
-})
-
 watch(promptType, (type) => {
   if (type === 'decision') {
     contextMode.value = 'twin'
@@ -634,20 +604,58 @@ function handleSubmit() {
       }
     : null
 
+  rememberRuntime(selectedTwinProvider.value, selectedModels.value)
   emit('submit', {
     prompt: prompt.value.trim(),
     promptType: promptType.value,
     decisionMetadata: decisionMetadata.value,
-    models: usingLocalTwinRuntime.value ? [configuredOllamaModel.value] : selectedModels.value,
+    models: [...selectedModels.value],
     systemPrompt: allowSystemPrompt.value && showSystemPrompt.value ? systemPrompt.value.trim() : null,
     temperature: temperature.value,
     reasoningEffort: reasoningEffort.value,
     contextMode: contextMode.value,
     twinAnswerMode: twinAnswerMode.value,
-    twinLlmProvider: isTwinSensitivePrompt.value ? selectedTwinProvider.value : null,
+    twinLlmProvider: null,
+    runtimeProvider: selectedTwinProvider.value,
+    preparedContextId: prepared.value?.id || null,
+    synthesisSources: props.synthesisSources,
     webSearch: resolvedWebSearch.value,
     twinIdentitySetup
   })
+}
+
+function inputSnapshot() {
+  return {
+    prompt: prompt.value.trim(), models: [...selectedModels.value],
+    promptType: promptType.value, decisionMetadata: decisionMetadata.value,
+    systemPrompt: allowSystemPrompt.value && showSystemPrompt.value ? systemPrompt.value.trim() : null,
+    temperature: temperature.value, reasoningEffort: reasoningEffort.value,
+    contextMode: contextMode.value, twinAnswerMode: twinAnswerMode.value,
+    runtimeProvider: selectedTwinProvider.value, webSearch: resolvedWebSearch.value,
+    parentTileId: props.branchContext?.parentTileId,
+    parentModelId: props.branchContext?.parentModelId,
+    parentDebateId: props.branchContext?.parentDebateId,
+    synthesisSources: props.synthesisSources
+  }
+}
+watch(() => JSON.stringify([inputSnapshot(), props.contextRevision, props.sessionId, props.ollamaEndpoint]), () => {
+  previewVersion++
+  prepared.value = null
+  reviewError.value = ''
+  reviewing.value = false
+})
+async function reviewContext() {
+  const version = ++previewVersion
+  reviewing.value = true
+  reviewError.value = ''
+  try {
+    const result = await canvasApi.preparePrompt(props.sessionId, promptRequest(inputSnapshot()))
+    if (version === previewVersion) prepared.value = result
+  } catch (error) {
+    if (version === previewVersion) reviewError.value = String(error?.message || error)
+  } finally {
+    if (version === previewVersion) reviewing.value = false
+  }
 }
 </script>
 

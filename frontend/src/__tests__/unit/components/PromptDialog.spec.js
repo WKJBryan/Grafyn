@@ -1,7 +1,13 @@
-import { describe, expect, it } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { describe, expect, it, vi, beforeEach } from 'vitest'
+import { mount, flushPromises } from '@vue/test-utils'
 import PromptDialog from '@/components/canvas/PromptDialog.vue'
+import { canvas } from '@/api/client'
 
+vi.mock('@/api/client', () => ({
+  settings: { listOllamaModels: vi.fn(async () => [{ id: 'llama3.1:8b', name: 'llama3.1:8b' }]) },
+  canvas: { preparePrompt: vi.fn() }
+}))
+beforeEach(() => localStorage.clear())
 function mountDialog(props = {}) {
   return mount(PromptDialog, {
     props: {
@@ -32,6 +38,33 @@ function mountDialog(props = {}) {
 }
 
 describe('PromptDialog', () => {
+  it('retains typed text while a submission is pending or rejected', async () => {
+    const wrapper = mountDialog({ ollamaModel: 'llama3.1:8b', initialPrompt: 'Session description' })
+    await flushPromises()
+    await wrapper.find('#prompt').setValue('My edited idea')
+    await wrapper.setProps({ hidden: true })
+    expect(wrapper.find('#prompt').exists()).toBe(false)
+    await wrapper.setProps({ hidden: false })
+    expect(wrapper.find('#prompt').element.value).toBe('My edited idea')
+  })
+  it('discards stale context reviews after text or vault inputs change', async () => {
+    let finish
+    canvas.preparePrompt.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    const wrapper = mountDialog({ sessionId: 's', ollamaModel: 'llama3.1:8b' })
+    await flushPromises()
+    await wrapper.find('#prompt').setValue('Original idea')
+    await wrapper.findAll('button').find(button => button.text() === 'Review context').trigger('click')
+    await wrapper.find('#prompt').setValue('Changed idea')
+    finish({ id: 'stale', receipt: { status: 'included', provider: 'ollama' } })
+    await flushPromises()
+    expect(wrapper.find('.context-receipt').exists()).toBe(false)
+    canvas.preparePrompt.mockResolvedValueOnce({ id: 'fresh', receipt: { status: 'included', provider: 'ollama' } })
+    await wrapper.findAll('button').find(button => button.text() === 'Review context').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.context-receipt').exists()).toBe(true)
+    await wrapper.setProps({ contextRevision: 'vault-changed' })
+    expect(wrapper.find('.context-receipt').exists()).toBe(false)
+  })
   it('clarifies that vault notes context is not live web search', () => {
     const wrapper = mountDialog()
 
@@ -42,7 +75,8 @@ describe('PromptDialog', () => {
   it('shows Twin context mode and emits simulation mode by default', async () => {
     const wrapper = mountDialog({ twinLlmProvider: 'ollama', ollamaModel: 'llama3.1:8b' })
 
-    await wrapper.find('.model-selector-stub').trigger('click')
+    await flushPromises()
+    if (wrapper.find('.model-selector-stub').exists()) await wrapper.find('.model-selector-stub').trigger('click')
     await wrapper.find('#prompt').setValue('What should my twin consider?')
     await wrapper.find('#contextMode').setValue('twin')
     await wrapper.find('.btn-primary').trigger('click')
@@ -52,7 +86,7 @@ describe('PromptDialog', () => {
     expect(wrapper.emitted('submit')[0][0]).toMatchObject({
       contextMode: 'twin',
       twinAnswerMode: 'simulation',
-      twinLlmProvider: 'ollama'
+      runtimeProvider: 'ollama'
     })
   })
 
@@ -64,17 +98,18 @@ describe('PromptDialog', () => {
       openRouterConfigured: true
     })
 
-    await wrapper.find('.model-selector-stub').trigger('click')
+    await flushPromises()
+    if (wrapper.find('.model-selector-stub').exists()) await wrapper.find('.model-selector-stub').trigger('click')
     await wrapper.find('#prompt').setValue('Use my twin records and latest context')
     await wrapper.find('#contextMode').setValue('twin')
-    await wrapper.findAll('.runtime-toggle button').find(button => button.text() === 'Private Local').trigger('click')
+    await wrapper.findAll('.runtime-options button').find(button => button.text() === 'Private Local').trigger('click')
     await wrapper.find('.btn-primary').trigger('click')
 
-    expect(wrapper.text()).toContain('Context Runtime')
-    expect(wrapper.find('.web-search-hint').text()).toContain('local Ollama runtime')
+    expect(wrapper.text()).toContain('Private Local')
+    expect(wrapper.find('.web-search-hint').text()).toContain('selected Ollama runtime')
     expect(wrapper.emitted('submit')[0][0]).toMatchObject({
       contextMode: 'twin',
-      twinLlmProvider: 'ollama',
+      runtimeProvider: 'ollama',
       models: ['llama3.1:8b'],
       webSearch: false
     })
@@ -88,18 +123,21 @@ describe('PromptDialog', () => {
       openRouterConfigured: true
     })
 
-    await wrapper.find('.model-selector-stub').trigger('click')
+    await flushPromises()
+    if (wrapper.find('.model-selector-stub').exists()) await wrapper.find('.model-selector-stub').trigger('click')
     await wrapper.find('#prompt').setValue('Use my twin records with the selected API model')
     await wrapper.find('#contextMode').setValue('twin')
-    await wrapper.findAll('.runtime-toggle button').find(button => button.text() === 'API / OpenRouter').trigger('click')
+    await wrapper.findAll('.runtime-options button').find(button => button.text() === 'API').trigger('click')
+    await flushPromises()
+    if (wrapper.find('.model-selector-stub').exists()) await wrapper.find('.model-selector-stub').trigger('click')
     await wrapper.find('.btn-primary').trigger('click')
 
-    expect(wrapper.findAll('.runtime-toggle button').find(button => button.text() === 'API / OpenRouter').attributes('disabled')).toBeUndefined()
-    expect(wrapper.find('.web-search-hint').text()).not.toContain('local Ollama runtime')
-    expect(wrapper.text()).toContain('sends selected vault/twin context to OpenRouter')
+    expect(wrapper.findAll('.runtime-options button').find(button => button.text() === 'API').attributes('disabled')).toBeUndefined()
+    expect(wrapper.find('.web-search-hint').text()).not.toContain('selected Ollama runtime')
+    expect(wrapper.text()).toContain('sent to the API provider')
     expect(wrapper.emitted('submit')[0][0]).toMatchObject({
       contextMode: 'twin',
-      twinLlmProvider: 'openrouter',
+      runtimeProvider: 'openrouter',
       models: ['openai/gpt-4o']
     })
   })
@@ -107,13 +145,14 @@ describe('PromptDialog', () => {
   it('blocks Private Local twin prompts when no Ollama model is configured', async () => {
     const wrapper = mountDialog({
       twinLlmProvider: 'ollama',
-      ollamaModel: ''
+      ollamaModel: '',
+      runtimeChoice: { provider: 'ollama', models: [] }
     })
 
     await wrapper.find('#prompt').setValue('Use my twin records')
     await wrapper.find('#contextMode').setValue('twin')
 
-    expect(wrapper.text()).toContain('Select an Ollama model in Settings')
+    expect(wrapper.text()).toContain('Private Local')
     expect(wrapper.find('.btn-primary').attributes('disabled')).toBeDefined()
   })
 
@@ -134,6 +173,7 @@ describe('PromptDialog', () => {
 
     await wrapper.find('#inlineTwinName').setValue('Alex Chen')
     await wrapper.find('#inlineTwinRole').setValue('founder deciding from product evidence')
+    await flushPromises()
     await wrapper.find('.btn-primary').trigger('click')
 
     expect(wrapper.emitted('submit')[0][0]).toMatchObject({
@@ -153,7 +193,8 @@ describe('PromptDialog', () => {
       twinIdentity: { name: 'Alex Chen', role: 'founder deciding from product evidence' }
     })
 
-    await wrapper.find('.model-selector-stub').trigger('click')
+    await flushPromises()
+    if (wrapper.find('.model-selector-stub').exists()) await wrapper.find('.model-selector-stub').trigger('click')
     await wrapper.find('#prompt').setValue('Simulate my likely response')
     await wrapper.find('#contextMode').setValue('twin')
     await wrapper.find('.btn-primary').trigger('click')
@@ -167,7 +208,8 @@ describe('PromptDialog', () => {
   it('emits simulation mode when selected', async () => {
     const wrapper = mountDialog({ twinLlmProvider: 'ollama', ollamaModel: 'llama3.1:8b' })
 
-    await wrapper.find('.model-selector-stub').trigger('click')
+    await flushPromises()
+    if (wrapper.find('.model-selector-stub').exists()) await wrapper.find('.model-selector-stub').trigger('click')
     await wrapper.find('#prompt').setValue('Simulate my likely response')
     await wrapper.find('#contextMode').setValue('twin')
     await wrapper.findAll('.segmented-control button').find(button => button.text() === 'Simulation').trigger('click')
@@ -182,7 +224,8 @@ describe('PromptDialog', () => {
   it('sets Decision mode to Twin Simulation and emits decision metadata', async () => {
     const wrapper = mountDialog({ twinLlmProvider: 'ollama', ollamaModel: 'llama3.1:8b' })
 
-    await wrapper.find('.model-selector-stub').trigger('click')
+    await flushPromises()
+    if (wrapper.find('.model-selector-stub').exists()) await wrapper.find('.model-selector-stub').trigger('click')
     await wrapper.findAll('.segmented-control button').find(button => button.text() === 'Decision').trigger('click')
     await wrapper.find('#prompt').setValue('Should Grafyn build Decision Mirror first?')
     await wrapper.find('#decisionOptions').setValue('Decision Mirror\nTopology')
@@ -195,7 +238,7 @@ describe('PromptDialog', () => {
       promptType: 'decision',
       contextMode: 'twin',
       twinAnswerMode: 'simulation',
-      twinLlmProvider: 'ollama',
+      runtimeProvider: 'ollama',
       systemPrompt: null,
       decisionMetadata: {
         decision: 'Should Grafyn build Decision Mirror first?',
@@ -216,7 +259,8 @@ describe('PromptDialog', () => {
   it('allows Advisor mode to be selected explicitly', async () => {
     const wrapper = mountDialog({ twinLlmProvider: 'ollama', ollamaModel: 'llama3.1:8b' })
 
-    await wrapper.find('.model-selector-stub').trigger('click')
+    await flushPromises()
+    if (wrapper.find('.model-selector-stub').exists()) await wrapper.find('.model-selector-stub').trigger('click')
     await wrapper.find('#prompt').setValue('Give me the structured card')
     await wrapper.find('#contextMode').setValue('twin')
     await wrapper.findAll('.segmented-control button').find(button => button.text() === 'Advisor').trigger('click')
@@ -240,7 +284,8 @@ describe('PromptDialog', () => {
   it('clears custom system prompt when switching into Decision mode', async () => {
     const wrapper = mountDialog({ twinLlmProvider: 'ollama', ollamaModel: 'llama3.1:8b' })
 
-    await wrapper.find('.model-selector-stub').trigger('click')
+    await flushPromises()
+    if (wrapper.find('.model-selector-stub').exists()) await wrapper.find('.model-selector-stub').trigger('click')
     await wrapper.find('input[type="checkbox"]').setValue(true)
     await wrapper.find('textarea.system-input').setValue('Use this custom system prompt')
     await wrapper.findAll('.segmented-control button').find(button => button.text() === 'Decision').trigger('click')
@@ -260,7 +305,8 @@ describe('PromptDialog', () => {
       openRouterConfigured: true
     })
 
-    await wrapper.find('.model-selector-stub').trigger('click')
+    await flushPromises()
+    if (wrapper.find('.model-selector-stub').exists()) await wrapper.find('.model-selector-stub').trigger('click')
     await wrapper.find('#prompt').setValue('What is the latest version of Node.js?')
     await wrapper.vm.$nextTick()
     await wrapper.find('.btn-primary').trigger('click')
@@ -275,7 +321,8 @@ describe('PromptDialog', () => {
       openRouterConfigured: true
     })
 
-    await wrapper.find('.model-selector-stub').trigger('click')
+    await flushPromises()
+    if (wrapper.find('.model-selector-stub').exists()) await wrapper.find('.model-selector-stub').trigger('click')
     await wrapper.find('#prompt').setValue('Explain recursion in simple terms')
     await wrapper.vm.$nextTick()
     await wrapper.find('.btn-primary').trigger('click')
@@ -290,7 +337,8 @@ describe('PromptDialog', () => {
       openRouterConfigured: true
     })
 
-    await wrapper.find('.model-selector-stub').trigger('click')
+    await flushPromises()
+    if (wrapper.find('.model-selector-stub').exists()) await wrapper.find('.model-selector-stub').trigger('click')
     await wrapper.find('#prompt').setValue('What is the latest version of Node.js?')
     await wrapper.vm.$nextTick()
     await wrapper.find('.btn-primary').trigger('click')
@@ -328,7 +376,8 @@ describe('PromptDialog', () => {
   it('emits default and selected reasoning effort from thinking config', async () => {
     const wrapper = mountDialog()
 
-    await wrapper.find('.model-selector-stub').trigger('click')
+    await flushPromises()
+    if (wrapper.find('.model-selector-stub').exists()) await wrapper.find('.model-selector-stub').trigger('click')
     await wrapper.find('#prompt').setValue('Reason through this plan')
 
     expect(wrapper.find('.reasoning-hint').text()).toContain('Higher reasoning may cost more')

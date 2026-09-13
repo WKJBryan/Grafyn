@@ -16,8 +16,17 @@
       </button>
     </template>
 
+    <RuntimeModelPicker
+      v-if="runtimeProvider === 'ollama'"
+      v-model="selectedModels"
+      provider="ollama"
+      :endpoint="endpoint"
+      :excluded-model-ids="existingModelIds"
+      lock-provider
+      @validity-change="localSelectionValid = $event"
+    />
     <ModelSelector
-      v-if="filteredModels.length > 0"
+      v-else-if="filteredModels.length > 0"
       v-model="selectedModels"
       :models="filteredModels"
       :presets="presets"
@@ -41,7 +50,7 @@
       </button>
       <button
         class="btn btn-primary"
-        :disabled="selectedModels.length === 0"
+        :disabled="!canSubmit"
         @click="handleSubmit"
       >
         Add {{ selectedModels.length }} Model{{ selectedModels.length !== 1 ? 's' : '' }}
@@ -54,9 +63,12 @@
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import BaseModal from '@/components/BaseModal.vue'
 import ModelSelector from './ModelSelector.vue'
+import RuntimeModelPicker from './RuntimeModelPicker.vue'
 import GIcon from '@/components/ui/GIcon.vue'
 
 const props = defineProps({
+  runtimeProvider: { type: String, default: 'openrouter' },
+  endpoint: { type: String, default: '' },
   models: {
     type: Array,
     default: () => []
@@ -74,13 +86,16 @@ const props = defineProps({
 const emit = defineEmits(['submit', 'cancel', 'create-preset', 'update-preset', 'delete-preset'])
 
 const selectedModels = ref([])
+const localSelectionValid = ref(false)
+const canSubmit = computed(() => selectedModels.value.length > 0 &&
+  (props.runtimeProvider === 'ollama' ? localSelectionValid.value : true))
 
 const filteredModels = computed(() => {
   return props.models.filter(m => !props.existingModelIds.includes(m.id))
 })
 
 function handleSubmit() {
-  if (selectedModels.value.length === 0) return
+  if (!canSubmit.value) return
   emit('submit', selectedModels.value)
 }
 

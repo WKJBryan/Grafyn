@@ -1,6 +1,9 @@
-import { describe, expect, it } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
 import AddModelDialog from '@/components/canvas/AddModelDialog.vue'
+
+const { listOllamaModels } = vi.hoisted(() => ({ listOllamaModels: vi.fn() }))
+vi.mock('@/api/client', () => ({ settings: { listOllamaModels } }))
 
 function mountDialog(props = {}) {
   return mount(AddModelDialog, {
@@ -34,6 +37,28 @@ function mountDialog(props = {}) {
 }
 
 describe('AddModelDialog', () => {
+  it('uses live installed local models and excludes responses already on the tile', async () => {
+    listOllamaModels.mockResolvedValue([{ id: 'existing:8b' }, { id: 'new:8b' }])
+    const wrapper = mountDialog({ runtimeProvider: 'ollama', existingModelIds: ['existing:8b'] })
+    await flushPromises()
+    expect(wrapper.findAll('input[type="checkbox"]')).toHaveLength(1)
+    expect(wrapper.find('.runtime-model-list').text()).toContain('new:8b')
+    expect(wrapper.find('.runtime-options').exists()).toBe(false)
+    await wrapper.get('input[type="checkbox"]').setValue(true)
+    await wrapper.get('.btn-primary').trigger('click')
+    expect(wrapper.emitted('submit')).toEqual([[['new:8b']]])
+    wrapper.unmount()
+  })
+
+  it('keeps local submission blocked when Ollama fails, without claiming no models exist', async () => {
+    listOllamaModels.mockRejectedValue(new Error('disconnected'))
+    const wrapper = mountDialog({ runtimeProvider: 'ollama' })
+    await flushPromises()
+    expect(wrapper.text()).toContain('Ollama unavailable: disconnected')
+    expect(wrapper.text()).not.toContain('No additional models are available')
+    expect(wrapper.get('.btn-primary').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
   it('passes presets into the selector and starts blank while excluding existing models', () => {
     const wrapper = mountDialog({
       presets: [{ id: 'preset-1', name: 'Compare', model_ids: ['anthropic/claude-3.5-sonnet'] }],
