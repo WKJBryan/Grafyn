@@ -8,6 +8,8 @@ export const THINK_HARDER_WEB_SEARCH_MAX_RESULTS = 8
 // Streams are finalized after this long with NO chunk (idle), not after a total duration.
 export const STREAM_IDLE_TIMEOUT_MS = 120000
 export const DEBATE_IDLE_TIMEOUT_MS = 180000
+// Upper bound; the debate usually stops earlier, once no one changes position for a round.
+export const DEFAULT_DEBATE_MAX_ROUNDS = 4
 export const REASONING_EFFORTS =['none', 'minimal', 'low', 'medium', 'high', 'xhigh']
 export const THINK_HARDER_PROMPT = 'Think harder and improve your previous answer.'
 export const THINK_HARDER_SYSTEM_PROMPT = [
@@ -292,6 +294,38 @@ export const useCanvasStore = defineStore('canvas', () => {
       branch_memories: branchMemories,
       ...(isToolbarSubject ? { working_memory: data.working_memory } : {})
     }
+  }
+
+  // Replace a debate with the backend's latest state, keeping the local position
+  // so a drag in progress isn't undone.
+  function applyDebateUpdate(debate) {
+    if (!currentSession.value || !debate?.id) return
+    currentSession.value = {
+      ...currentSession.value,
+      debates: (currentSession.value.debates || []).map(existing =>
+        existing.id === debate.id
+          ? {
+              ...debate,
+              position: existing.position || debate.position,
+              reasoning_effort: normalizeReasoningEffort(debate.reasoning_effort)
+            }
+          : existing
+      )
+    }
+  }
+
+  // Record which side of a finished debate convinced the user (saved as twin evidence).
+  async function recordDebateVerdict(debateId, winnerModelId, rationale) {
+    if (!currentSession.value) {
+      throw new Error('No active session')
+    }
+    const sessionId = currentSession.value.id
+    const debate = await canvasApi.recordDebateVerdict(sessionId, debateId, {
+      winner_model_id: winnerModelId || null,
+      rationale: rationale?.trim() || null
+    })
+    if (currentSession.value?.id === sessionId) applyDebateUpdate(debate)
+    return debate
   }
 
   function applyDebateRecapUpdate(data) {
@@ -873,6 +907,46 @@ export const useCanvasStore = defineStore('canvas', () => {
         onRoundStart(data)
         participatingModels.forEach(m => tracker.mark(m))
       },
+      // Turn-taking debates: one speaker holds the floor at a time.
+      debate_turn_start: (data) => {
+        streamActivity.set(`debate:${data.debate_id}`, Date.now())
+        tracker.mark(data.model_id)
+        const state = debateStreamingContent.value[data.debate_id]
+        if (state && state.currentRound === data.round_number) {
+          state.speaking = data.model_id
+          state.moderating = false
+          if (!(data.model_id in state.models)) state.models[data.model_id] = ''
+        }
+      },
+      debate_moderating: (data) => {
+        streamActivity.set(`debate:${data.debate_id}`, Date.now())
+        const state = debateStreamingContent.value[data.debate_id]
+        if (state) {
+          state.moderating = true
+          state.speaking = null
+        } else {
+          debateStreamingContent.value[data.debate_id] = {
+            currentRound: data.round_number,
+            models: {},
+            completedRounds: [],
+            moderating: true,
+            speaking: null
+          }
+        }
+      },
+      debate_updated: (data) => {
+        streamActivity.set(`debate:${data.debate_id}`, Date.now())
+        applyDebateUpdate(data.debate)
+        const state = debateStreamingContent.value[data.debate_id]
+        if (state) {
+          state.moderating = false
+          // Once a round is saved, show the saved copy instead of the streamed one.
+          if ((data.debate?.rounds || []).some(r => r.round_number === state.currentRound)) {
+            state.models = {}
+            state.speaking = null
+          }
+        }
+      },
       debate_chunk: (data) => {
         streamActivity.set(`debate:${data.debate_id}`, Date.now())
         const state = debateStreamingContent.value[data.debate_id]
@@ -904,7 +978,7 @@ export const useCanvasStore = defineStore('canvas', () => {
     }
   }
 
-  async function startDebate(tileIds, participatingModels, mode = 'auto', maxRounds = 2) {
+  async function startDebate(tileIds, participatingModels, mode = 'auto', maxRounds = DEFAULT_DEBATE_MAX_ROUNDS) {
     if (!currentSession.value) {
       throw new Error('No active session')
     }
@@ -946,7 +1020,9 @@ export const useCanvasStore = defineStore('canvas', () => {
           ...(existing || {}),
           currentRound: data.round_number,
           models: {},
-          completedRounds: existing?.completedRounds || []
+          completedRounds: existing?.completedRounds || [],
+          moderating: false,
+          speaking: null
         }
       }, () => { done = true })
 
@@ -1020,7 +1096,9 @@ export const useCanvasStore = defineStore('canvas', () => {
         debateStreamingContent.value[debateId] = {
           currentRound: data.round_number,
           models: {},
-          completedRounds: []
+          completedRounds: [],
+          moderating: false,
+          speaking: null
         }
       }, () => { done = true })
       const handlers = {}
@@ -1440,6 +1518,7 @@ export const useCanvasStore = defineStore('canvas', () => {
     updateViewport,
     startDebate,
     continueDebate,
+    recordDebateVerdict,
     saveAsNote,
     clearError,
     clearSession,

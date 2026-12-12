@@ -86,6 +86,9 @@ export const canvas = {
   continueDebate: (sessionId, debateId, request) =>
     invoke('continue_debate', { sessionId, debateId, request }),
 
+  recordDebateVerdict: (sessionId, debateId, request) =>
+    invoke('record_debate_verdict', { sessionId, debateId, request }),
+
   addModelsToTile: (sessionId, tileId, request) =>
     invoke('add_models_to_tile', { sessionId, tileId, request }),
 

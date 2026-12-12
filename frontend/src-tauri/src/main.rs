@@ -278,6 +278,7 @@ fn main() {
             commands::canvas::export_to_note,
             commands::canvas::start_debate,
             commands::canvas::continue_debate,
+            commands::canvas::record_debate_verdict,
             commands::canvas::add_models_to_tile,
             commands::canvas::regenerate_response,
             // Twin collector commands

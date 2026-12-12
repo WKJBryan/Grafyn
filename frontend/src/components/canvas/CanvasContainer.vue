@@ -247,6 +247,7 @@
           @collapse="collapseDebate"
           @continue="handleDebateContinue"
           @reply="handleDebateReply"
+          @verdict="handleDebateVerdict"
         />
       </div>
     </div>
@@ -1576,7 +1577,7 @@ async function handleStartDebate() {
   }
 
   try {
-    await canvasStore.startDebate(Array.from(tileIds), Array.from(models), 'auto', 2)
+    await canvasStore.startDebate(Array.from(tileIds), Array.from(models), 'auto')
     clearSelection()
   } catch (err) {
     console.error('Failed to start debate:', err)
@@ -1595,6 +1596,16 @@ function handleDebateReply(debateId) {
     parentContent: debate?.recap || ''
   }
   showPromptDialog.value = true
+}
+
+async function handleDebateVerdict(debateId, winnerModelId, rationale) {
+  try {
+    await canvasStore.recordDebateVerdict(debateId, winnerModelId, rationale)
+    showCanvasMessage('success', 'Saved. Your pick is waiting for review in the Twin workspace.')
+  } catch (err) {
+    console.error('Failed to record debate verdict:', err)
+    showCanvasMessage('error', err.message || err || 'Failed to save your pick')
+  }
 }
 
 async function handleDebateContinue(debateId, prompt) {
