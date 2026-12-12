@@ -4,92 +4,103 @@
     max-width="520px"
     @close="$emit('close')"
   >
-    <!-- Feedback Type Selection -->
-    <div class="type-section">
-      <label class="section-label">Type</label>
-      <div class="type-options">
-        <div
-          v-for="type in feedbackTypes"
-          :key="type.value"
-          class="type-option"
-          :class="{ selected: selectedType === type.value }"
-          @click="selectedType = type.value"
-        >
-          <span class="option-icon">{{ type.icon }}</span>
-          <div class="option-text">
-            <span class="option-label">{{ type.label }}</span>
-            <span class="option-desc">{{ type.description }}</span>
+    <template v-if="!previewData">
+      <!-- Feedback Type Selection -->
+      <div class="type-section">
+        <label class="section-label">Type</label>
+        <div class="type-options">
+          <div
+            v-for="type in feedbackTypes"
+            :key="type.value"
+            class="type-option"
+            :class="{ selected: selectedType === type.value }"
+            @click="selectedType = type.value"
+          >
+            <span class="option-icon">{{ type.icon }}</span>
+            <div class="option-text">
+              <span class="option-label">{{ type.label }}</span>
+              <span class="option-desc">{{ type.description }}</span>
+            </div>
           </div>
         </div>
       </div>
-    </div>
 
-    <!-- Title Input -->
-    <div class="input-section">
-      <label class="section-label">Title</label>
-      <input
-        v-model="title"
-        type="text"
-        class="text-input"
-        placeholder="Brief summary of your feedback..."
-        maxlength="200"
-        @input="validateForm"
-      >
-      <span
-        class="char-count"
-        :class="{ error: title.length < 5 || title.length > 200 }"
-      >
-        {{ title.length }}/200
-      </span>
-    </div>
-
-    <!-- Description Input -->
-    <div class="input-section">
-      <label class="section-label">Description</label>
-      <textarea
-        v-model="description"
-        class="textarea-input"
-        placeholder="Please provide details about your feedback, bug, or feature request..."
-        maxlength="10000"
-        rows="6"
-        @input="validateForm"
-      />
-      <span
-        class="char-count"
-        :class="{ error: description.length < 10 || description.length > 10000 }"
-      >
-        {{ description.length }}/10000
-      </span>
-    </div>
-
-    <!-- System Info Opt-in -->
-    <div class="system-info-section">
-      <label class="checkbox-label">
+      <!-- Title Input -->
+      <div class="input-section">
+        <label class="section-label">Title</label>
         <input
-          v-model="includeSystemInfo"
-          type="checkbox"
-          @change="loadSystemInfo"
+          v-model="title"
+          type="text"
+          class="text-input"
+          placeholder="Brief summary of your feedback..."
+          maxlength="200"
+          @input="validateForm"
         >
-        Include system information
-      </label>
-
-      <div
-        v-if="includeSystemInfo && systemInfo"
-        class="system-info-preview"
-      >
-        <div class="info-item">
-          <span class="info-label">Platform:</span>
-          <span class="info-value">{{ systemInfo.platform }}</span>
-        </div>
-        <div class="info-item">
-          <span class="info-label">App Version:</span>
-          <span class="info-value">{{ systemInfo.app_version }}</span>
-        </div>
-        <div class="info-item">
-          <span class="info-label">Runtime:</span>
-          <span class="info-value">{{ systemInfo.runtime }}</span>
-        </div>
+        <span
+          class="char-count"
+          :class="{ error: title.length < 5 || title.length > 200 }"
+        >
+          {{ title.length }}/200
+        </span>
       </div>
+
+      <!-- Description Input -->
+      <div class="input-section">
+        <label class="section-label">Description</label>
+        <textarea
+          v-model="description"
+          class="textarea-input"
+          placeholder="Please provide details about your feedback, bug, or feature request..."
+          maxlength="10000"
+          rows="6"
+          @input="validateForm"
+        />
+        <span
+          class="char-count"
+          :class="{ error: description.length < 10 || description.length > 10000 }"
+        >
+          {{ description.length }}/10000
+        </span>
+      </div>
+
+      <!-- Attachments: on by default, reviewed in the next step -->
+      <div class="system-info-section">
+        <label class="checkbox-label">
+          <input
+            v-model="includeSystemInfo"
+            type="checkbox"
+            data-testid="feedback-include-system"
+          >
+          Attach app version and OS
+        </label>
+        <label class="checkbox-label">
+          <input
+            v-model="includeLogs"
+            type="checkbox"
+            data-testid="feedback-include-logs"
+          >
+          Attach recent app logs (paths, names and keys removed)
+        </label>
+        <p class="public-note">
+          Reports become public GitHub issues. You'll see exactly what is sent before it goes.
+        </p>
+      </div>
+    </template>
+
+    <!-- Step 2: exact preview of the public issue -->
+    <div
+      v-else
+      class="preview-section"
+      data-testid="feedback-preview"
+    >
+      <p class="public-note">
+        This is exactly what will be posted publicly on GitHub. Check that it contains nothing private,
+        or go back and untick the attachments.
+      </p>
+      <div class="preview-title">
+        {{ previewData.title }}
+      </div>
+      <pre class="preview-body">{{ previewData.body }}</pre>
     </div>
 
     <!-- Error Message -->
@@ -125,16 +136,39 @@
         {{ submitted ? 'Close' : 'Cancel' }}
       </button>
       <button
-        v-if="!submitted"
+        v-if="previewData && !submitted"
+        class="btn btn-ghost"
+        :disabled="isSubmitting"
+        data-testid="feedback-back"
+        @click="previewData = null"
+      >
+        Back to edit
+      </button>
+      <button
+        v-if="!submitted && !previewData"
         class="btn btn-primary"
-        :disabled="!isValid || isSubmitting"
+        :disabled="!isValid || isPreviewing"
+        data-testid="feedback-review"
+        @click="handlePreview"
+      >
+        <span
+          v-if="isPreviewing"
+          class="loading-spinner"
+        />
+        {{ isPreviewing ? 'Preparing...' : 'Review report' }}
+      </button>
+      <button
+        v-if="!submitted && previewData"
+        class="btn btn-primary"
+        :disabled="isSubmitting"
+        data-testid="feedback-send"
         @click="handleSubmit"
       >
         <span
           v-if="isSubmitting"
           class="loading-spinner"
         />
-        {{ isSubmitting ? 'Submitting...' : 'Submit Feedback' }}
+        {{ isSubmitting ? 'Sending...' : 'Send report' }}
       </button>
     </template>
   </BaseModal>
@@ -143,15 +177,19 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
 import BaseModal from '@/components/BaseModal.vue'
-import { feedback as feedbackApi, isDesktopApp } from '../api/client'
+import { feedback as feedbackApi } from '../api/client'
 
 const emit = defineEmits(['close', 'submitted'])
 
-const selectedType = ref('general')
+const selectedType = ref('bug')
 const title = ref('')
 const description = ref('')
-const includeSystemInfo = ref(false)
-const systemInfo = ref(null)
+// Version, OS and redacted logs are attached by default so a fixer can
+// reproduce; the user reviews the exact text before anything is sent.
+const includeSystemInfo = ref(true)
+const includeLogs = ref(true)
+const previewData = ref(null)
+const isPreviewing = ref(false)
 const isSubmitting = ref(false)
 const errorMessage = ref('')
 const successMessage = ref('')
@@ -174,43 +212,52 @@ function validateForm() {
   errorMessage.value = ''
 }
 
-async function loadSystemInfo() {
-  if (!includeSystemInfo.value) {
-    systemInfo.value = null
-    return
-  }
-
-  try {
-    systemInfo.value = await feedbackApi.getSystemInfo(window.location.pathname)
-  } catch (e) {
-    console.error('Failed to load system info:', e)
-    // Fallback for web mode
-    systemInfo.value = {
-      platform: navigator.platform || 'Unknown',
-      app_version: '1.0.0',
-      runtime: isDesktopApp() ? 'tauri-desktop' : 'web-browser',
-      current_page: window.location.pathname,
+async function buildFeedbackData() {
+  let systemInfo = null
+  if (includeSystemInfo.value) {
+    try {
+      systemInfo = await feedbackApi.getSystemInfo(window.location.pathname)
+    } catch (e) {
+      console.warn('Failed to load system info:', e)
     }
+  }
+  return {
+    title: title.value.trim(),
+    description: description.value.trim(),
+    feedback_type: selectedType.value,
+    include_system_info: includeSystemInfo.value,
+    system_info: systemInfo,
+    include_logs: includeLogs.value,
+    logs: null,
+  }
+}
+
+async function handlePreview() {
+  if (!isValid.value || isPreviewing.value) return
+  isPreviewing.value = true
+  errorMessage.value = ''
+  try {
+    const data = await buildFeedbackData()
+    const preview = await feedbackApi.preview(data)
+    // Send exactly the previewed logs, not a fresh capture.
+    previewData.value = { ...preview, request: { ...data, logs: preview.logs ?? null } }
+  } catch (e) {
+    console.error('Failed to prepare feedback preview:', e)
+    errorMessage.value = (e && e.message) || String(e) || 'Could not prepare the report'
+  } finally {
+    isPreviewing.value = false
   }
 }
 
 async function handleSubmit() {
-  if (!isValid.value || isSubmitting.value) return
+  if (!previewData.value || isSubmitting.value) return
 
   isSubmitting.value = true
   errorMessage.value = ''
   successMessage.value = ''
 
   try {
-    const feedbackData = {
-      title: title.value.trim(),
-      description: description.value.trim(),
-      feedback_type: selectedType.value,
-      include_system_info: includeSystemInfo.value,
-      system_info: includeSystemInfo.value ? systemInfo.value : null,
-    }
-
-    const response = await feedbackApi.submit(feedbackData)
+    const response = await feedbackApi.submit(previewData.value.request)
 
     if (response.success) {
       submitted.value = true
@@ -226,7 +273,7 @@ async function handleSubmit() {
     }
   } catch (e) {
     console.error('Failed to submit feedback:', e)
-    errorMessage.value = e.message || 'An unexpected error occurred'
+    errorMessage.value = (e && e.message) || String(e) || 'An unexpected error occurred'
   } finally {
     isSubmitting.value = false
   }
@@ -240,7 +287,6 @@ onMounted(async () => {
       errorMessage.value = 'Feedback service is not configured. Please contact the administrator.'
     }
   } catch (e) {
-    // Service might not be available in web mode without backend
     console.warn('Could not check feedback status:', e)
   }
 })
@@ -397,31 +443,37 @@ onMounted(async () => {
   accent-color: var(--accent-primary);
 }
 
-.system-info-preview {
-  margin-top: var(--spacing-sm);
-  padding: var(--spacing-sm) var(--spacing-md);
-  background: var(--bg-tertiary);
-  border-radius: var(--radius-md);
-  font-size: 0.85rem;
+.checkbox-label + .checkbox-label {
+  margin-top: var(--spacing-xs);
 }
 
-.info-item {
-  display: flex;
-  gap: var(--spacing-sm);
-  margin-bottom: 4px;
-}
-
-.info-item:last-child {
-  margin-bottom: 0;
-}
-
-.info-label {
+.public-note {
+  margin: 8px 0 0;
+  font-size: 12px;
   color: var(--text-muted);
-  min-width: 90px;
 }
 
-.info-value {
-  color: var(--text-secondary);
+.preview-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.preview-title {
+  font-weight: 600;
+}
+
+.preview-body {
+  max-height: 320px;
+  overflow: auto;
+  margin: 0;
+  padding: 10px;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-word;
+  border-radius: 6px;
+  background: var(--bg-secondary, rgba(127, 127, 127, 0.08));
+  border: 1px solid var(--border-color, rgba(127, 127, 127, 0.25));
 }
 
 .error-message {

@@ -161,6 +161,9 @@ export const twin = {
 export const feedback = {
   submit: (data) => invoke('submit_feedback', { feedback: data }),
 
+  // Exactly what submit would post (issue body with redacted logs), for review
+  preview: (data) => invoke('preview_feedback', { feedback: data }),
+
   status: () => invoke('feedback_status', {}),
 
   getSystemInfo: (currentPage = null) => invoke('get_system_info', { currentPage }),

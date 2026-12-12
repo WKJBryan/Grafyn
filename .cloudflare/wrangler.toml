@@ -10,3 +10,11 @@ bucket_name = "grafyn-releases"
 # Feedback proxy config (secrets set via `wrangler secret put`)
 [vars]
 FEEDBACK_REPO = "WKJBryan/Grafyn"
+
+# Feedback rate limits (per install and per IP, per day). Create once with
+#   npx wrangler kv namespace create FEEDBACK_RATE
+# then uncomment and paste the id. Without this binding the worker accepts
+# feedback unthrottled (and logs a warning).
+# [[kv_namespaces]]
+# binding = "FEEDBACK_RATE"
+# id = "<namespace id>"
