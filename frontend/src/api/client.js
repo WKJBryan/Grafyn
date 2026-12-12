@@ -219,9 +219,6 @@ export const memory = {
 
 // Zettelkasten Link Discovery API
 export const zettelkasten = {
-  discoverLinks: (noteId, mode = 'suggested', maxLinks = 10) =>
-    invoke('discover_links', { noteId, mode, maxLinks }),
-
   applyLinks: (noteId, candidates) =>
     invoke('apply_links', {
       noteId,
@@ -230,11 +227,6 @@ export const zettelkasten = {
         candidates,
       },
     }),
-
-  createLink: (sourceId, targetId, linkType = 'related') =>
-    invoke('create_link', { sourceId, targetId, linkType }),
-
-  getLinkTypes: () => invoke('get_link_types', {}),
 
   listSuggestionQueue: (status = 'pending', limit = 25) =>
     invoke('list_link_suggestion_queue', { status, limit }),

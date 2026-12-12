@@ -173,7 +173,7 @@ pub(crate) async fn rebuild_all_indexes(state: &AppState) -> Result<Vec<Note>, S
 /// (which also rebuilds the graph + link-discovery bootstrap).
 ///
 /// Before this helper existed, five call sites (`notes::create_note`,
-/// `notes::update_note`, `zettelkasten::apply_links`, `zettelkasten::create_link`,
+/// `notes::update_note`, `zettelkasten::apply_links`, the old `create_link`,
 /// plus ad-hoc copies in `canvas::export_to_note`, `import.rs`, `distill.rs`)
 /// each hand-rolled a subset of this sequence. `notes.rs` and `zettelkasten.rs`
 /// called only `sync_topic_hubs` — but

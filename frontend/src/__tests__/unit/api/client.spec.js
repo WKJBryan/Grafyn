@@ -11,7 +11,7 @@
  * - Settings API methods (get, getStatus, update, completeSetup, pickVaultFolder, etc.)
  * - MCP API methods (getStatus, getConfigSnippet)
  * - Memory API methods (recall, contradictions, extract)
- * - Zettelkasten API methods (discoverLinks, applyLinks, createLink, getLinkTypes)
+ * - Zettelkasten API methods (applyLinks, suggestion queue)
  * - isDesktopApp detects the Tauri IPC bridge
  */
 
@@ -502,36 +502,6 @@ describe('API Client (Tauri)', () => {
   // ============================================================================
 
   describe('Zettelkasten API', () => {
-    it('discoverLinks() invokes discover_links with defaults', async () => {
-      mockInvoke.mockResolvedValue([])
-      await zettelkasten.discoverLinks('n1')
-      expect(mockInvoke).toHaveBeenCalledWith('discover_links', {
-        noteId: 'n1',
-        mode: 'suggested',
-        maxLinks: 10,
-      })
-    })
-
-    it('discoverLinks() passes explicit algorithm mode', async () => {
-      mockInvoke.mockResolvedValue([])
-      await zettelkasten.discoverLinks('n1', 'algorithm', 5)
-      expect(mockInvoke).toHaveBeenCalledWith('discover_links', {
-        noteId: 'n1',
-        mode: 'algorithm',
-        maxLinks: 5,
-      })
-    })
-
-    it('discoverLinks() passes explicit llm mode', async () => {
-      mockInvoke.mockResolvedValue([])
-      await zettelkasten.discoverLinks('n1', 'llm', 7)
-      expect(mockInvoke).toHaveBeenCalledWith('discover_links', {
-        noteId: 'n1',
-        mode: 'llm',
-        maxLinks: 7,
-      })
-    })
-
     it('applyLinks() invokes apply_links', async () => {
       mockInvoke.mockResolvedValue({})
       const candidates = [
@@ -546,22 +516,6 @@ describe('API Client (Tauri)', () => {
           candidates,
         },
       })
-    })
-
-    it('createLink() invokes create_link', async () => {
-      mockInvoke.mockResolvedValue({})
-      await zettelkasten.createLink('src', 'tgt', 'supports')
-      expect(mockInvoke).toHaveBeenCalledWith('create_link', {
-        sourceId: 'src',
-        targetId: 'tgt',
-        linkType: 'supports',
-      })
-    })
-
-    it('getLinkTypes() invokes get_link_types', async () => {
-      mockInvoke.mockResolvedValue([])
-      await zettelkasten.getLinkTypes()
-      expect(mockInvoke).toHaveBeenCalledWith('get_link_types', {})
     })
 
     it('listSuggestionQueue() invokes list_link_suggestion_queue', async () => {

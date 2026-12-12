@@ -105,7 +105,7 @@ Grafyn is a **desktop-only** app — a single Tauri binary with a Vue frontend a
 | `memory.rs` | Memory recall, contradiction detection, claim extraction |
 | `priority.rs` | Configurable search-result ranking |
 | `retrieval.rs` | Temporal + graph-aware retrieval pipeline + config |
-| `zettelkasten.rs` | On-demand link discovery + background suggestion queue |
+| `zettelkasten.rs` | Background link-suggestion queue: list, accept (`apply_links`), dismiss, status |
 | `import.rs` | Conversation + document import (`preview_import` → `apply_import`) |
 | `twin.rs` | 27 commands: user records, review, inference, Decision Mirror, Constitution, action gaps, setup, export, memory digest, session trace. Naming quirks: list commands are plural (`list_constitution_items`, `list_action_gaps`) and the digest review command is `review_memory_digest_item` |
 | `boot.rs` | App startup state (index ready) |
@@ -172,7 +172,7 @@ Container (evidence) → Atomic Notes (draft) → Hub (topic index)
 
 ### Zettelkasten Link Discovery
 
-Discovers potential links using semantic similarity and LLM analysis. Three methods: **Semantic** (cosine similarity > threshold), **LLM** (OpenRouter analyzes content), **Hybrid** (semantic candidates + LLM ranking).
+The background worker (`services/link_discovery.rs`) finds link candidates for changed notes. Three methods: **Semantic** (cosine similarity > threshold), **LLM** (OpenRouter analyzes content), **Hybrid** (semantic candidates + LLM ranking). Suggestions land in the inbox (`LinkSuggestionInbox.vue`), where the user accepts or dismisses them.
 
 ### Multi-LLM Canvas (with Note Context)
 
@@ -258,7 +258,7 @@ Underlying atomic file I/O is `services/atomic_io.rs::write_atomic` (temp-file-t
 
 These services run automatically in the background and have dedicated queue/dismiss APIs. Do not re-implement any of these — they already exist.
 
-**`services/link_discovery.rs`** — background link-discovery worker. Distinct from on-demand zettelkasten discovery (`discover_links` command). Uses YAKE keyword extraction (`services/yake.rs`) and TF-IDF cosine similarity (`services/similarity.rs`) to find wikilink candidates without LLM calls. Optional LLM pass controlled by `background_link_discovery_llm_enabled`. Results surface via `list_link_suggestion_queue` / `dismiss_link_suggestion` commands.
+**`services/link_discovery.rs`** — background link-discovery worker, the only link-discovery path (the on-demand `discover_links` command was removed). Uses YAKE keyword extraction (`services/yake.rs`) and TF-IDF cosine similarity (`services/similarity.rs`) to find wikilink candidates without LLM calls. Optional LLM pass controlled by `background_link_discovery_llm_enabled`. Results surface via `list_link_suggestion_queue` / `dismiss_link_suggestion` commands.
 
 **`services/yake.rs`** / **`services/similarity.rs`** — keyword extraction (YAKE algorithm) and TF-IDF similarity, used by link discovery. Not to be re-implemented as generic utilities.
 

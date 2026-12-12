@@ -3,64 +3,12 @@ use crate::models::link_discovery::{
     DismissLinkSuggestionResponse, LinkDiscoveryStatus, LinkSuggestionQueueEntry,
 };
 use crate::models::note::{
-    ApplyLinksRequest, ApplyLinksResponse, CreateLinkResponse, DiscoverLinksResponse, NoteUpdate,
-    RelationType, ZettelLinkCandidate,
+    ApplyLinksRequest, ApplyLinksResponse, NoteUpdate, RelationType, ZettelLinkCandidate,
 };
-use crate::services::link_discovery::{discover_for_note, DiscoverMode};
+use crate::services::link_discovery::discover_for_note;
 use crate::AppState;
 use std::collections::{HashMap, HashSet};
 use tauri::State;
-
-// ── Link type definitions ────────────────────────────────────────────────
-
-/// Link type definitions derived from the RelationType enum
-fn link_type_definitions() -> Vec<serde_json::Value> {
-    let types = [
-        (
-            RelationType::Related,
-            "Related",
-            "General topical relationship",
-        ),
-        (
-            RelationType::Supports,
-            "Supports",
-            "Provides evidence or backing",
-        ),
-        (
-            RelationType::Contradicts,
-            "Contradicts",
-            "Presents opposing evidence",
-        ),
-        (
-            RelationType::Expands,
-            "Expands",
-            "Elaborates on the concept",
-        ),
-        (
-            RelationType::Questions,
-            "Questions",
-            "Raises questions about",
-        ),
-        (RelationType::Answers, "Answers", "Answers questions from"),
-        (
-            RelationType::Example,
-            "Example",
-            "Provides a concrete example",
-        ),
-        (RelationType::PartOf, "Part Of", "Is a component of"),
-    ];
-    types
-        .iter()
-        .map(|(rt, label, desc)| {
-            serde_json::json!({
-                "id": rt.to_string(),
-                "label": label,
-                "description": desc,
-                "reverse": rt.reverse().to_string(),
-            })
-        })
-        .collect()
-}
 
 /// Get the reverse link type for bidirectional linking
 fn reverse_link_type(link_type: &str) -> String {
@@ -160,29 +108,7 @@ fn deduplicate_links(links: Vec<ZettelLinkCandidate>) -> Vec<ZettelLinkCandidate
     seen.into_values().collect()
 }
 
-/// `create_link` status: "linked" only when the reverse write (if one was needed) landed.
-fn create_link_status(reverse_ok: bool) -> &'static str {
-    if reverse_ok {
-        "linked"
-    } else {
-        "linked_one_way"
-    }
-}
-
 // ── Tauri commands ───────────────────────────────────────────────────────
-
-/// Discover potential links for a note using multiple strategies
-#[tauri::command]
-pub async fn discover_links(
-    state: State<'_, AppState>,
-    #[allow(non_snake_case)] noteId: String,
-    mode: Option<String>,
-    #[allow(non_snake_case)] maxLinks: Option<usize>,
-) -> Result<DiscoverLinksResponse, String> {
-    let discover_mode = DiscoverMode::parse(mode.as_deref());
-    let max_links = maxLinks.unwrap_or(10);
-    discover_for_note(state.inner(), &noteId, discover_mode, max_links, true).await
-}
 
 #[cfg(test)]
 mod tests {
@@ -198,12 +124,6 @@ mod tests {
             DiscoverMode::Algorithm
         );
         assert_eq!(DiscoverMode::parse(Some("manual")), DiscoverMode::Manual);
-    }
-
-    #[test]
-    fn create_link_status_reports_one_way_when_reverse_write_fails() {
-        assert_eq!(super::create_link_status(true), "linked");
-        assert_eq!(super::create_link_status(false), "linked_one_way");
     }
 
     #[test]
@@ -339,98 +259,6 @@ pub async fn apply_links(
         links_created,
         links_attempted,
     })
-}
-
-/// Create a single bidirectional link between two notes
-#[tauri::command]
-pub async fn create_link(
-    state: State<'_, AppState>,
-    #[allow(non_snake_case)] sourceId: String,
-    #[allow(non_snake_case)] targetId: String,
-    #[allow(non_snake_case)] linkType: Option<String>,
-) -> Result<CreateLinkResponse, String> {
-    let link_type = linkType.unwrap_or_else(|| "related".to_string());
-    let mut dirty_note_ids: HashSet<String> = HashSet::new();
-
-    // Get both notes
-    let (source_title, target_title) = {
-        let store = state.knowledge_store.read().await;
-        let source = store.get_note(&sourceId).map_err(|e| e.to_string())?;
-        let target = store.get_note(&targetId).map_err(|e| e.to_string())?;
-        (source.title.clone(), target.title.clone())
-    };
-
-    // Forward link: source → target
-    {
-        let store = state.knowledge_store.read().await;
-        let source = store.get_note(&sourceId).map_err(|e| e.to_string())?;
-
-        if let Some(new_content) =
-            add_wikilink_to_content(&source.content, &target_title, &link_type)
-        {
-            drop(store);
-            let mut store = state.knowledge_store.write().await;
-            store
-                .update_note(
-                    &sourceId,
-                    NoteUpdate {
-                        content: Some(new_content),
-                        ..Default::default()
-                    },
-                )
-                .map_err(|e| e.to_string())?;
-            dirty_note_ids.insert(sourceId.clone());
-        }
-    }
-
-    // Reverse link: target → source
-    let reverse = reverse_link_type(&link_type);
-    let mut reverse_ok = true;
-    {
-        let store = state.knowledge_store.read().await;
-        let target = store.get_note(&targetId).map_err(|e| e.to_string())?;
-
-        if let Some(new_content) = add_wikilink_to_content(&target.content, &source_title, &reverse)
-        {
-            drop(store);
-            let mut store = state.knowledge_store.write().await;
-            match store.update_note(
-                &targetId,
-                NoteUpdate {
-                    content: Some(new_content),
-                    ..Default::default()
-                },
-            ) {
-                Ok(_) => {
-                    dirty_note_ids.insert(targetId.clone());
-                }
-                Err(error) => {
-                    log::warn!(
-                        "create_link: reverse link {targetId} -> {sourceId} failed: {error}"
-                    );
-                    reverse_ok = false;
-                }
-            }
-        }
-    }
-
-    if !dirty_note_ids.is_empty() {
-        let dirty_ids: Vec<String> = dirty_note_ids.iter().cloned().collect();
-        commit_note_writes(state.inner(), &dirty_ids, "link_created").await?;
-    }
-
-    Ok(CreateLinkResponse {
-        status: create_link_status(reverse_ok).to_string(),
-        source: sourceId,
-        target: targetId,
-        link_type,
-    })
-}
-
-/// Get available link type definitions
-#[tauri::command]
-pub async fn get_link_types() -> Result<Vec<serde_json::Value>, String> {
-    Ok(link_type_definitions())
 }
 
 /// List cached link suggestions for the global inbox.

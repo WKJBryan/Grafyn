@@ -166,21 +166,6 @@ export const guideCategories = [
     ],
   },
   {
-    id: 'links',
-    title: 'Link Discovery',
-    icon: '\u{1F517}',
-    route: '/',
-    steps: [
-      {
-        id: 'links-discover',
-        title: 'Discover Links',
-        content: 'Click "Discover Links" on any saved note to find potential connections. Uses semantic similarity and optional LLM analysis.',
-        anchor: '[data-guide="discover-links-btn"]',
-        sinceVersion: '0.1.0',
-      },
-    ],
-  },
-  {
     id: 'import',
     title: 'Import Content',
     icon: '\u{1F4E5}',

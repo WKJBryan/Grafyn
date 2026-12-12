@@ -699,12 +699,3 @@ pub struct ApplyLinksResponse {
     pub links_created: usize,
     pub links_attempted: usize,
 }
-
-/// Response from creating a single link
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CreateLinkResponse {
-    pub status: String,
-    pub source: String,
-    pub target: String,
-    pub link_type: String,
-}

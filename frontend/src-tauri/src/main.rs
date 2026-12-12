@@ -331,10 +331,7 @@ fn main() {
             commands::priority::update_priority_settings,
             commands::priority::reset_priority_settings,
             // Zettelkasten commands
-            commands::zettelkasten::discover_links,
             commands::zettelkasten::apply_links,
-            commands::zettelkasten::create_link,
-            commands::zettelkasten::get_link_types,
             commands::zettelkasten::list_link_suggestion_queue,
             commands::zettelkasten::dismiss_link_suggestion,
             commands::zettelkasten::get_link_discovery_status,
