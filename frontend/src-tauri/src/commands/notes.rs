@@ -1,4 +1,4 @@
-use crate::commands::{commit_note_delete, commit_note_write};
+use crate::commands::{commit_note_delete, commit_note_write_deferred};
 use crate::models::note::{Note, NoteCreate, NoteMeta, NoteStatus, NoteUpdate};
 use crate::models::twin::TraceEventType;
 use crate::AppState;
@@ -42,7 +42,7 @@ pub async fn create_note(note: NoteCreate, state: State<'_, AppState>) -> Result
         )
         .await;
     }
-    commit_note_write(state.inner(), &created_id, "note_created").await?;
+    commit_note_write_deferred(state.inner(), &created_id, "note_created").await?;
 
     let store = state.knowledge_store.read().await;
     store.get_note(&created_id).map_err(|e| e.to_string())
@@ -78,7 +78,7 @@ pub async fn update_note(
         )
         .await;
     }
-    commit_note_write(state.inner(), &updated_id, "note_updated").await?;
+    commit_note_write_deferred(state.inner(), &updated_id, "note_updated").await?;
 
     let store = state.knowledge_store.read().await;
     store.get_note(&updated_id).map_err(|e| e.to_string())
