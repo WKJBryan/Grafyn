@@ -479,7 +479,6 @@ mod commit_note_write_tests {
     use crate::services::graph_index::GraphIndex;
     use crate::services::knowledge_store::KnowledgeStore;
     use crate::services::link_discovery::LinkDiscoveryService;
-    use crate::services::markdown_migration::MarkdownMigrationService;
     use crate::services::memory::MemoryService;
     use crate::services::ollama::OllamaService;
     use crate::services::openrouter::OpenRouterService;
@@ -532,9 +531,6 @@ mod commit_note_write_tests {
             retrieval_service: Arc::new(RwLock::new(RetrievalService::new(data_path.clone()))),
             chunk_index: Arc::new(RwLock::new(chunk_index)),
             link_discovery: Arc::new(RwLock::new(LinkDiscoveryService::new(data_path.clone()))),
-            markdown_migration: Arc::new(RwLock::new(MarkdownMigrationService::new(
-                data_path.clone(),
-            ))),
             vault_optimizer: Arc::new(RwLock::new(VaultOptimizerService::new(data_path.clone()))),
             twin_store: Arc::new(RwLock::new(TwinStore::new(data_path.join("twin")))),
             memory_service: Arc::new(MemoryService::new()),

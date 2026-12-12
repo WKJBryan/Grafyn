@@ -191,16 +191,6 @@ export const settings = {
   listOllamaModels: () => invoke('list_ollama_models', {}),
 }
 
-export const migration = {
-  preview: (vaultPath, request) => invoke('preview_markdown_migration', { vaultPath, request }),
-
-  apply: (previewId, request) => invoke('apply_markdown_migration', { previewId, request }),
-
-  status: (runId = null) => invoke('get_markdown_migration_status', { runId }),
-
-  rollback: (runId) => invoke('rollback_markdown_migration', { runId }),
-}
-
 export const optimizer = {
   status: () => invoke('get_vault_optimizer_status', {}),
 

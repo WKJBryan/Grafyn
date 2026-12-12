@@ -92,13 +92,6 @@
       >
         ⚠️ Please select a vault location to continue
       </p>
-      <button
-        v-if="vaultPath"
-        class="action-btn action-btn-secondary"
-        @click="showMigrationModal = true"
-      >
-        Migrate Markdown Vault
-      </button>
     </div>
 
     <!-- OpenRouter API Key Section (Desktop only) -->
@@ -574,11 +567,6 @@
       </button>
     </template>
   </BaseModal>
-  <MarkdownMigrationModal
-    v-model="showMigrationModal"
-    :vault-path="vaultPath"
-    @applied="handleMigrationApplied"
-  />
 </template>
 
 <script setup>
@@ -588,7 +576,6 @@ import { settings as settingsApi, mcp as mcpApi, canvas as canvasApi, optimizer 
 import { useToast } from '@/composables/useToast'
 import { useThemeStore } from '@/stores/theme'
 import BaseModal from '@/components/BaseModal.vue'
-import MarkdownMigrationModal from '@/components/MarkdownMigrationModal.vue'
 
 const props = defineProps({
   modelValue: {
@@ -639,7 +626,6 @@ const backgroundVaultOptimizerProgramEnabled = ref(true)
 const vaultOptimizerProgramPath = ref('_grafyn/program.md')
 const optimizerStatus = ref(null)
 const keyValidationState = ref(null) // 'validating' | 'valid' | 'invalid' | null
-const showMigrationModal = ref(false)
 
 // LLM model state
 const availableModels = ref([])
@@ -975,12 +961,6 @@ const saveSettings = async () => {
   } finally {
     isSaving.value = false
   }
-}
-
-const handleMigrationApplied = async () => {
-  toast.success('Vault migration complete. Reindexing panels…')
-  await loadCurrentSettings()
-  emit('saved')
 }
 
 const restoreThemePreview = () => {

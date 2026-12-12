@@ -13,7 +13,6 @@ use services::{
     graph_index::GraphIndex,
     knowledge_store::KnowledgeStore,
     link_discovery::LinkDiscoveryService,
-    markdown_migration::MarkdownMigrationService,
     memory::MemoryService,
     ollama::OllamaService,
     openrouter::OpenRouterService,
@@ -46,7 +45,6 @@ pub struct AppState {
     pub retrieval_service: Arc<RwLock<RetrievalService>>,
     pub chunk_index: Arc<RwLock<ChunkIndex>>,
     pub link_discovery: Arc<RwLock<LinkDiscoveryService>>,
-    pub markdown_migration: Arc<RwLock<MarkdownMigrationService>>,
     pub vault_optimizer: Arc<RwLock<VaultOptimizerService>>,
     pub twin_store: Arc<RwLock<TwinStore>>,
     /// MemoryService is stateless — no lock needed, just Arc for shared ownership
@@ -187,7 +185,6 @@ fn main() {
             // Initialize retrieval service
             let retrieval_service = RetrievalService::new(data_path.clone());
             let link_discovery = LinkDiscoveryService::new(data_path.clone());
-            let markdown_migration = MarkdownMigrationService::new(data_path.clone());
             let vault_optimizer = VaultOptimizerService::new(data_path.clone());
 
             // Initialize feedback service using runtime environment only.
@@ -210,7 +207,6 @@ fn main() {
                 retrieval_service: Arc::new(RwLock::new(retrieval_service)),
                 chunk_index: Arc::new(RwLock::new(chunk_index)),
                 link_discovery: Arc::new(RwLock::new(link_discovery)),
-                markdown_migration: Arc::new(RwLock::new(markdown_migration)),
                 vault_optimizer: Arc::new(RwLock::new(vault_optimizer)),
                 twin_store: Arc::new(RwLock::new(twin_store)),
                 memory_service: Arc::new(MemoryService::new()),
@@ -325,11 +321,7 @@ fn main() {
             commands::settings::get_openrouter_status,
             commands::settings::get_ollama_status,
             commands::settings::list_ollama_models,
-            // Migration + optimizer commands
-            commands::migration::preview_markdown_migration,
-            commands::migration::apply_markdown_migration,
-            commands::migration::get_markdown_migration_status,
-            commands::migration::rollback_markdown_migration,
+            // Vault optimizer commands
             commands::migration::get_vault_optimizer_status,
             commands::migration::update_vault_optimizer_settings,
             commands::migration::list_vault_optimizer_decisions,
@@ -383,14 +375,6 @@ async fn warm_start_services(app_handle: tauri::AppHandle, state: AppState) -> R
         BootStatus::new("opening_store", "Loading notes from your vault"),
     )
     .await;
-
-    {
-        let migration = state.markdown_migration.read().await;
-        let mut store = state.knowledge_store.write().await;
-        migration
-            .backfill_legacy_grafyn_notes(&mut store)
-            .map_err(|error| error.to_string())?;
-    }
 
     let full_notes = crate::commands::sync_topic_hubs(&state).await?;
 
