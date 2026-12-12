@@ -48,14 +48,6 @@
               ⚙️
             </button>
             <button
-              class="btn btn-ghost"
-              title="Guide"
-              data-guide="help-btn"
-              @click="guide.togglePanel()"
-            >
-              ?
-            </button>
-            <button
               class="btn btn-primary"
               data-guide="new-note-btn"
               @click="handleNewNote"
@@ -276,10 +268,8 @@ import FeedbackModal from '../components/FeedbackModal.vue'
 import SettingsModal from '../components/SettingsModal.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import { useToast } from '../composables/useToast'
-import { useGuide } from '../composables/useGuide'
 import grafynLogo from '../assets/grafyn-logo.png'
 
-const guide = useGuide()
 const canvasStore = useCanvasStore()
 const notes = ref([])
 const selectedNoteId = ref(null)

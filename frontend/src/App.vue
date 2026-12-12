@@ -2,8 +2,6 @@
   <div id="app">
     <router-view />
     <ToastNotification />
-    <GuidePanel />
-    <GuideTip />
     <Transition name="startup-splash">
       <StartupSplash
         v-if="boot.isVisible"
@@ -15,17 +13,11 @@
 </template>
 
 <script setup>
-import { onBeforeUnmount, onMounted, watch } from 'vue'
-import { useRoute } from 'vue-router'
+import { onBeforeUnmount, onMounted } from 'vue'
 import ToastNotification from '@/components/ToastNotification.vue'
-import GuidePanel from '@/components/GuidePanel.vue'
-import GuideTip from '@/components/GuideTip.vue'
 import StartupSplash from '@/components/StartupSplash.vue'
 import { useBootStore } from '@/stores/boot'
-import { useGuide } from '@/composables/useGuide'
 
-const route = useRoute()
-const guide = useGuide()
 const boot = useBootStore()
 
 function handleExternalLinkClick(event) {
@@ -45,21 +37,10 @@ function handleExternalLinkClick(event) {
 onMounted(() => {
   window.dispatchEvent(new Event('grafyn-app-mounted'))
   boot.initialize()
-  guide.setCurrentRoute(route.path)
-  guide.checkNewFeatures()
 
   if (window.__TAURI__) {
     document.addEventListener('click', handleExternalLinkClick)
   }
-})
-
-let tipTimer = null
-watch(() => route.path, (path) => {
-  guide.setCurrentRoute(path)
-  clearTimeout(tipTimer)
-  tipTimer = setTimeout(() => {
-    guide.showTipForRoute(path)
-  }, 800)
 })
 
 onBeforeUnmount(() => {
