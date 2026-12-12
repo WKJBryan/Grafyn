@@ -1,4 +1,4 @@
-use crate::commands::{commit_note_writes, enqueue_vault_optimizer_note};
+use crate::commands::commit_note_writes;
 use crate::models::link_discovery::{
     DismissLinkSuggestionResponse, LinkDiscoveryStatus, LinkSuggestionQueueEntry,
 };
@@ -452,10 +452,7 @@ pub async fn dismiss_link_suggestion(
     #[allow(non_snake_case)] targetId: String,
 ) -> Result<DismissLinkSuggestionResponse, String> {
     let mut discovery = state.link_discovery.write().await;
-    let response = discovery.dismiss_suggestion(&noteId, &targetId);
-    drop(discovery);
-    enqueue_vault_optimizer_note(state.inner(), &noteId, "link_dismissed").await;
-    Ok(response)
+    Ok(discovery.dismiss_suggestion(&noteId, &targetId))
 }
 
 /// Get background discovery worker status and queue metrics.

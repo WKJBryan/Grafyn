@@ -4,7 +4,6 @@ pub mod feedback;
 pub mod import;
 pub mod link_discovery;
 pub mod memory;
-pub mod migration;
 pub mod note;
 pub mod settings;
 pub mod twin;

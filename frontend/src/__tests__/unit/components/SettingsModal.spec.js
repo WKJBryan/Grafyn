@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import SettingsModal from '@/components/SettingsModal.vue'
 
-const { settingsGet, settingsStatus, settingsUpdate, pickVaultFolder, validateOpenRouterKey, getOllamaStatus, listOllamaModels, getModels, getMcpStatus, optimizerStatus, themeStore, toast, routerPush } = vi.hoisted(() => ({
+const { settingsGet, settingsStatus, settingsUpdate, pickVaultFolder, validateOpenRouterKey, getOllamaStatus, listOllamaModels, getModels, getMcpStatus, themeStore, toast, routerPush } = vi.hoisted(() => ({
   settingsGet: vi.fn(),
   settingsStatus: vi.fn(),
   settingsUpdate: vi.fn(),
@@ -12,7 +12,6 @@ const { settingsGet, settingsStatus, settingsUpdate, pickVaultFolder, validateOp
   listOllamaModels: vi.fn(),
   getModels: vi.fn(),
   getMcpStatus: vi.fn(),
-  optimizerStatus: vi.fn(),
   themeStore: {
     setTheme: vi.fn()
   },
@@ -38,9 +37,6 @@ vi.mock('@/api/client', () => ({
   },
   canvas: {
     getModels
-  },
-  optimizer: {
-    status: optimizerStatus
   },
   isDesktopApp: () => true
 }))
@@ -85,7 +81,6 @@ describe('SettingsModal', () => {
     ])
     getModels.mockResolvedValue([])
     getMcpStatus.mockResolvedValue({ available: false, config_snippet: '' })
-    optimizerStatus.mockResolvedValue({ queue_size: 0, inbox_count: 0, rollback_rate: 0 })
     themeStore.setTheme.mockReset()
     window.matchMedia = vi.fn().mockReturnValue({
       matches: false,

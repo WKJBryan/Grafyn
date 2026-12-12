@@ -22,7 +22,6 @@ use services::{
     search::{is_writer_lock_busy, SearchService},
     settings::SettingsService,
     twin::TwinStore,
-    vault_optimizer::{OptimizerTick, VaultOptimizerService},
 };
 use std::sync::Arc;
 use std::time::Instant;
@@ -45,7 +44,6 @@ pub struct AppState {
     pub retrieval_service: Arc<RwLock<RetrievalService>>,
     pub chunk_index: Arc<RwLock<ChunkIndex>>,
     pub link_discovery: Arc<RwLock<LinkDiscoveryService>>,
-    pub vault_optimizer: Arc<RwLock<VaultOptimizerService>>,
     pub twin_store: Arc<RwLock<TwinStore>>,
     /// MemoryService is stateless — no lock needed, just Arc for shared ownership
     pub memory_service: Arc<MemoryService>,
@@ -185,7 +183,6 @@ fn main() {
             // Initialize retrieval service
             let retrieval_service = RetrievalService::new(data_path.clone());
             let link_discovery = LinkDiscoveryService::new(data_path.clone());
-            let vault_optimizer = VaultOptimizerService::new(data_path.clone());
 
             // Initialize feedback service using runtime environment only.
             // Release builds must not embed repository credentials.
@@ -207,7 +204,6 @@ fn main() {
                 retrieval_service: Arc::new(RwLock::new(retrieval_service)),
                 chunk_index: Arc::new(RwLock::new(chunk_index)),
                 link_discovery: Arc::new(RwLock::new(link_discovery)),
-                vault_optimizer: Arc::new(RwLock::new(vault_optimizer)),
                 twin_store: Arc::new(RwLock::new(twin_store)),
                 memory_service: Arc::new(MemoryService::new()),
                 boot_state,
@@ -221,7 +217,6 @@ fn main() {
                 match warm_start_services(app_handle.clone(), state.clone()).await {
                     Ok(()) => {
                         start_link_discovery_worker(state.clone());
-                        start_vault_optimizer_worker(state.clone());
                     }
                     Err(error) => {
                         publish_boot_status(
@@ -321,12 +316,6 @@ fn main() {
             commands::settings::get_openrouter_status,
             commands::settings::get_ollama_status,
             commands::settings::list_ollama_models,
-            // Vault optimizer commands
-            commands::migration::get_vault_optimizer_status,
-            commands::migration::update_vault_optimizer_settings,
-            commands::migration::list_vault_optimizer_decisions,
-            commands::migration::get_vault_optimizer_inbox,
-            commands::migration::rollback_vault_optimizer_change,
             // Distill commands
             commands::distill::distill_note,
             commands::distill::normalize_tags,
@@ -419,11 +408,6 @@ async fn warm_start_services(app_handle: tauri::AppHandle, state: AppState) -> R
         }
     }
 
-    {
-        let mut optimizer = state.vault_optimizer.write().await;
-        optimizer.bootstrap(&full_notes);
-    }
-
     publish_boot_phase(
         &app_handle,
         &state,
@@ -500,76 +484,6 @@ fn start_link_discovery_worker(state: AppState) {
                         error
                     );
                     discovery.complete_background_job(&job.note_id, Some("stale"));
-                }
-            }
-        }
-    });
-}
-
-fn start_vault_optimizer_worker(state: AppState) {
-    tauri::async_runtime::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-
-            let settings = {
-                let settings = state.settings_service.read().await;
-                settings.get().clone()
-            };
-
-            // Lock order: knowledge_store before vault_optimizer (see
-            // commands/mod.rs doc comment). `prepare_next` only needs *read*
-            // access to the vault — it resolves the sidecar_first write path
-            // (and every no-op/error/cap-deferred case) entirely under a read
-            // lock, so LLM/network work (once added) and disk I/O here never
-            // block other note/search/canvas commands that need
-            // `knowledge_store.write()`.
-            let tick = {
-                let store = state.knowledge_store.read().await;
-                let mut optimizer = state.vault_optimizer.write().await;
-                optimizer.prepare_next(&store, &settings)
-            };
-
-            // Whichever branch below reindexes a note, it does so only AFTER
-            // the block that produced `applied_note_id` has ended and its
-            // `knowledge_store`/`vault_optimizer` guards have dropped —
-            // `commit_note_index_refresh` reacquires `knowledge_store` itself
-            // (see its doc comment in `commands/mod.rs` for why this can't
-            // just be a call to `commit_note_write`).
-            let applied_note_id = match tick {
-                Ok(OptimizerTick::Idle) => None,
-                Ok(OptimizerTick::Applied(note_id)) => Some(note_id),
-                Ok(OptimizerTick::Pending(pending)) => {
-                    // Only non-`sidecar_first` edit modes reach here, and only
-                    // for the narrow `update_note` write itself — acquire the
-                    // write lock just for this, in the same canonical order.
-                    let result = {
-                        let mut store = state.knowledge_store.write().await;
-                        let mut optimizer = state.vault_optimizer.write().await;
-                        optimizer.apply_pending(&mut store, *pending)
-                    };
-                    match result {
-                        Ok(applied_note_id) => applied_note_id,
-                        Err(error) => {
-                            log::warn!("Background vault optimizer failed to apply: {}", error);
-                            None
-                        }
-                    }
-                }
-                Err(error) => {
-                    log::warn!("Background vault optimizer failed to prepare: {}", error);
-                    None
-                }
-            };
-
-            if let Some(note_id) = applied_note_id {
-                if let Err(error) =
-                    crate::commands::commit_note_index_refresh(&state, &note_id).await
-                {
-                    log::warn!(
-                        "Background vault optimizer failed to reindex note '{}': {}",
-                        note_id,
-                        error
-                    );
                 }
             }
         }

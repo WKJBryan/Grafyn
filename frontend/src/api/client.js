@@ -191,21 +191,6 @@ export const settings = {
   listOllamaModels: () => invoke('list_ollama_models', {}),
 }
 
-export const optimizer = {
-  status: () => invoke('get_vault_optimizer_status', {}),
-
-  updateSettings: (update) => invoke('update_vault_optimizer_settings', { update }),
-
-  decisions: (limit = 20, cursor = null) =>
-    invoke('list_vault_optimizer_decisions', { limit, cursor }),
-
-  inbox: (status = null, limit = 20) =>
-    invoke('get_vault_optimizer_inbox', { status, limit }),
-
-  rollbackChange: (changeId) =>
-    invoke('rollback_vault_optimizer_change', { changeId }),
-}
-
 // MCP API
 export const mcp = {
   getStatus: () => invoke('get_mcp_status', {}),
