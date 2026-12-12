@@ -27,6 +27,9 @@ pub struct GraphIndex {
     topic_hub_members: HashMap<String, Vec<String>>,
     /// Topic hub ID -> adjacent topic hub IDs
     topic_related: HashMap<String, Vec<String>>,
+    /// Co-occurrence scores behind `topic_related`, kept so a link-only edit can
+    /// subtract one note's contribution instead of rescoring the whole vault.
+    topic_pairs: HashMap<(String, String), usize>,
 }
 
 impl GraphIndex {
@@ -90,69 +93,10 @@ impl GraphIndex {
             self.note_meta.insert(note.id.clone(), NoteMeta::from(note));
         }
 
-        for note in self.notes.values() {
-            let auto_inserted = note.auto_inserted_link_ids();
-            let explicit_targets = note
-                .parsed_links
-                .iter()
-                .filter_map(|parsed_link| {
-                    self.resolve_target_id(parsed_link).map(|target_id| {
-                        let provenance = if auto_inserted.iter().any(|id| id == &target_id) {
-                            GraphEdgeProvenance::AutoInserted
-                        } else {
-                            GraphEdgeProvenance::Explicit
-                        };
-                        (target_id, parsed_link.relation.clone(), provenance)
-                    })
-                })
-                .collect::<Vec<_>>();
-            let outgoing_edges = self.outgoing.entry(note.id.clone()).or_default();
-
-            for (target_id, relation, provenance) in explicit_targets {
-                if !outgoing_edges
-                    .iter()
-                    .any(|edge| edge.target_id == target_id)
-                {
-                    outgoing_edges.push(TypedEdge {
-                        target_id: target_id.clone(),
-                        relation: relation.clone(),
-                        provenance: provenance.clone(),
-                    });
-
-                    self.backlinks
-                        .entry(target_id.clone())
-                        .or_default()
-                        .push(TypedEdge {
-                            target_id: note.id.clone(),
-                            relation: relation.reverse(),
-                            provenance,
-                        });
-                }
-            }
-
-            for inferred_target_id in note.inferred_link_ids() {
-                if inferred_target_id == note.id
-                    || outgoing_edges
-                        .iter()
-                        .any(|edge| edge.target_id == inferred_target_id)
-                {
-                    continue;
-                }
-
-                outgoing_edges.push(TypedEdge {
-                    target_id: inferred_target_id.clone(),
-                    relation: RelationType::Untyped,
-                    provenance: GraphEdgeProvenance::Inferred,
-                });
-                self.backlinks
-                    .entry(inferred_target_id)
-                    .or_default()
-                    .push(TypedEdge {
-                        target_id: note.id.clone(),
-                        relation: RelationType::Untyped,
-                        provenance: GraphEdgeProvenance::Inferred,
-                    });
-            }
+        let ids = self.notes.keys().cloned().collect::<Vec<_>>();
+        for id in ids {
+            let edges = self.compute_outgoing(&self.notes[&id]);
+            self.insert_outgoing(&id, edges);
         }
 
         let hub_ids = self
@@ -183,49 +127,165 @@ impl GraphIndex {
         }
 
         let mut topic_pairs: HashMap<(String, String), usize> = HashMap::new();
-        for note in self.notes.values().filter(|note| !note.is_topic_hub()) {
-            let source_hubs = self
-                .topic_memberships
-                .get(&note.id)
-                .cloned()
-                .unwrap_or_default();
-            for index in 0..source_hubs.len() {
-                for next in (index + 1)..source_hubs.len() {
-                    bump_topic_pair(&mut topic_pairs, &source_hubs[index], &source_hubs[next], 1);
+        for note in self.notes.values() {
+            for (pair, amount) in self.topic_contribution(note) {
+                *topic_pairs.entry(pair).or_default() += amount;
+            }
+        }
+        self.topic_pairs = topic_pairs;
+        self.rebuild_topic_related();
+    }
+
+    /// Typed outgoing edges for one note, deduped by target: explicit links first,
+    /// then inferred ones.
+    fn compute_outgoing(&self, note: &Note) -> Vec<TypedEdge> {
+        let auto_inserted = note.auto_inserted_link_ids();
+        let mut edges: Vec<TypedEdge> = Vec::new();
+        for parsed_link in &note.parsed_links {
+            let Some(target_id) = self.resolve_target_id(parsed_link) else {
+                continue;
+            };
+            if edges.iter().any(|edge| edge.target_id == target_id) {
+                continue;
+            }
+            let provenance = if auto_inserted.iter().any(|id| id == &target_id) {
+                GraphEdgeProvenance::AutoInserted
+            } else {
+                GraphEdgeProvenance::Explicit
+            };
+            edges.push(TypedEdge {
+                target_id,
+                relation: parsed_link.relation.clone(),
+                provenance,
+            });
+        }
+        for inferred_target_id in note.inferred_link_ids() {
+            if inferred_target_id == note.id
+                || edges
+                    .iter()
+                    .any(|edge| edge.target_id == inferred_target_id)
+            {
+                continue;
+            }
+            edges.push(TypedEdge {
+                target_id: inferred_target_id,
+                relation: RelationType::Untyped,
+                provenance: GraphEdgeProvenance::Inferred,
+            });
+        }
+        edges
+    }
+
+    /// Records `edges` as `source_id`'s outgoing edges plus their reverse backlinks.
+    fn insert_outgoing(&mut self, source_id: &str, edges: Vec<TypedEdge>) {
+        for edge in &edges {
+            self.backlinks
+                .entry(edge.target_id.clone())
+                .or_default()
+                .push(TypedEdge {
+                    target_id: source_id.to_string(),
+                    relation: edge.relation.reverse(),
+                    provenance: edge.provenance.clone(),
+                });
+        }
+        self.outgoing.insert(source_id.to_string(), edges);
+    }
+
+    /// Removes `source_id`'s outgoing edges and the backlinks they created.
+    fn remove_outgoing(&mut self, source_id: &str) {
+        let Some(edges) = self.outgoing.remove(source_id) else {
+            return;
+        };
+        for edge in edges {
+            if let Some(backlinks) = self.backlinks.get_mut(&edge.target_id) {
+                backlinks.retain(|backlink| backlink.target_id != source_id);
+                if backlinks.is_empty() {
+                    self.backlinks.remove(&edge.target_id);
                 }
             }
+        }
+    }
 
-            for parsed_link in &note.parsed_links {
-                let Some(target_id) = self.resolve_target_id(parsed_link) else {
-                    continue;
-                };
-
-                let target_hubs = self.effective_topic_hubs(&target_id);
-                for source_hub in &source_hubs {
-                    for target_hub in &target_hubs {
-                        if source_hub != target_hub {
-                            bump_topic_pair(&mut topic_pairs, source_hub, target_hub, 2);
-                        }
+    /// The topic-hub pair scores one regular note adds: +1 for each pair of hubs it
+    /// belongs to, +2 for each (own hub, linked note's hub) pair.
+    fn topic_contribution(&self, note: &Note) -> Vec<((String, String), usize)> {
+        if note.is_topic_hub() {
+            return Vec::new();
+        }
+        let mut pairs = Vec::new();
+        let source_hubs = self
+            .topic_memberships
+            .get(&note.id)
+            .cloned()
+            .unwrap_or_default();
+        for index in 0..source_hubs.len() {
+            for next in (index + 1)..source_hubs.len() {
+                pairs.push((topic_pair_key(&source_hubs[index], &source_hubs[next]), 1));
+            }
+        }
+        if source_hubs.is_empty() {
+            return pairs;
+        }
+        for parsed_link in &note.parsed_links {
+            let Some(target_id) = self.resolve_target_id(parsed_link) else {
+                continue;
+            };
+            let target_hubs = self.effective_topic_hubs(&target_id);
+            for source_hub in &source_hubs {
+                for target_hub in &target_hubs {
+                    if source_hub != target_hub {
+                        pairs.push((topic_pair_key(source_hub, target_hub), 2));
                     }
                 }
             }
         }
+        pairs
+    }
 
-        for ((left, right), score) in topic_pairs {
-            if score == 0 {
+    fn rebuild_topic_related(&mut self) {
+        self.topic_related.clear();
+        for ((left, right), score) in &self.topic_pairs {
+            if *score == 0 {
                 continue;
             }
             self.topic_related
                 .entry(left.clone())
                 .or_default()
                 .push(right.clone());
-            self.topic_related.entry(right).or_default().push(left);
+            self.topic_related
+                .entry(right.clone())
+                .or_default()
+                .push(left.clone());
         }
-
         for neighbors in self.topic_related.values_mut() {
             neighbors.sort();
             neighbors.dedup();
         }
+    }
+
+    /// Applies an edit that changed only a note's links (not its title, aliases,
+    /// path or topic metadata, which other notes' links resolve against): swaps
+    /// that note's edges and topic-pair contribution without a full rebuild.
+    fn apply_link_only_change(&mut self, note: &Note) {
+        if let Some(old) = self.notes.get(&note.id).cloned() {
+            for (pair, amount) in self.topic_contribution(&old) {
+                if let Some(score) = self.topic_pairs.get_mut(&pair) {
+                    *score = score.saturating_sub(amount);
+                    if *score == 0 {
+                        self.topic_pairs.remove(&pair);
+                    }
+                }
+            }
+        }
+        self.remove_outgoing(&note.id);
+        self.notes.insert(note.id.clone(), note.clone());
+        self.note_meta.insert(note.id.clone(), NoteMeta::from(note));
+        let edges = self.compute_outgoing(note);
+        self.insert_outgoing(&note.id, edges);
+        for (pair, amount) in self.topic_contribution(note) {
+            *self.topic_pairs.entry(pair).or_default() += amount;
+        }
+        self.rebuild_topic_related();
     }
 
     /// Clear the index
@@ -240,6 +300,7 @@ impl GraphIndex {
         self.topic_memberships.clear();
         self.topic_hub_members.clear();
         self.topic_related.clear();
+        self.topic_pairs.clear();
     }
 
     /// Add or update a note in the index
@@ -256,6 +317,10 @@ impl GraphIndex {
                 Some(old) if old == note => continue,
                 Some(old) if same_graph_shape(old, note) => {
                     self.note_meta.insert(note.id.clone(), NoteMeta::from(note));
+                }
+                Some(old) if !rebuild && same_resolution_shape(old, note) => {
+                    self.apply_link_only_change(note);
+                    continue;
                 }
                 _ => rebuild = true,
             }
@@ -710,18 +775,23 @@ fn same_graph_shape(old: &Note, new: &Note) -> bool {
         && old.auto_inserted_link_ids() == new.auto_inserted_link_ids()
 }
 
-fn bump_topic_pair(
-    scores: &mut HashMap<(String, String), usize>,
-    left: &str,
-    right: &str,
-    amount: usize,
-) {
-    let key = if left <= right {
+/// True when two versions of a note differ at most in their own outgoing links,
+/// so no other note's link resolution or topic membership can change.
+fn same_resolution_shape(old: &Note, new: &Note) -> bool {
+    old.title == new.title
+        && old.relative_path == new.relative_path
+        && old.aliases == new.aliases
+        && old.is_topic_hub() == new.is_topic_hub()
+        && old.topic_key() == new.topic_key()
+        && old.topic_hub_ids() == new.topic_hub_ids()
+}
+
+fn topic_pair_key(left: &str, right: &str) -> (String, String) {
+    if left <= right {
         (left.to_string(), right.to_string())
     } else {
         (right.to_string(), left.to_string())
-    };
-    *scores.entry(key).or_default() += amount;
+    }
 }
 
 /// Statistics about the note graph
@@ -865,5 +935,95 @@ mod tests {
         graph.sync_notes(&[b.clone(), c.clone()]);
         assert!(backlink_ids(&graph, "c").is_empty());
         assert!(graph.get_outgoing("a").is_empty());
+    }
+
+    type EdgeSnapshot = Vec<(String, Vec<String>)>;
+
+    fn edge_snapshot(map: &HashMap<String, Vec<TypedEdge>>) -> EdgeSnapshot {
+        let mut entries = map
+            .iter()
+            .filter(|(_, edges)| !edges.is_empty())
+            .map(|(id, edges)| {
+                let mut rendered = edges
+                    .iter()
+                    .map(|edge| {
+                        format!(
+                            "{}|{:?}|{:?}",
+                            edge.target_id, edge.relation, edge.provenance
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                rendered.sort();
+                (id.clone(), rendered)
+            })
+            .collect::<Vec<_>>();
+        entries.sort();
+        entries
+    }
+
+    fn graph_snapshot(
+        graph: &GraphIndex,
+    ) -> (EdgeSnapshot, EdgeSnapshot, Vec<(String, Vec<String>)>) {
+        let mut related = graph
+            .topic_related
+            .iter()
+            .map(|(id, hubs)| (id.clone(), hubs.clone()))
+            .collect::<Vec<_>>();
+        related.sort();
+        (
+            edge_snapshot(&graph.outgoing),
+            edge_snapshot(&graph.backlinks),
+            related,
+        )
+    }
+
+    #[test]
+    fn link_only_edits_match_a_full_rebuild() {
+        let mut hub_one = make_note("hub-one", "Hub One", vec![]);
+        hub_one.set_topic_hub_metadata(true, Some("one".to_string()), Vec::new(), Vec::new());
+        let mut hub_two = make_note("hub-two", "Hub Two", vec![]);
+        hub_two.set_topic_hub_metadata(true, Some("two".to_string()), Vec::new(), Vec::new());
+        let mut alpha = make_note("alpha", "Alpha", vec![("Beta", RelationType::Supports)]);
+        alpha.set_topic_hub_metadata(false, None, vec!["hub-one".to_string()], Vec::new());
+        let mut beta = make_note("beta", "Beta", vec![("Gamma", RelationType::Related)]);
+        beta.set_topic_hub_metadata(false, None, vec!["hub-two".to_string()], Vec::new());
+        let mut gamma = make_note("gamma", "Gamma", vec![]);
+        gamma.set_topic_hub_metadata(
+            false,
+            None,
+            vec!["hub-one".to_string(), "hub-two".to_string()],
+            Vec::new(),
+        );
+
+        let mut graph = GraphIndex::new();
+        graph.build_from_notes(&[
+            hub_one.clone(),
+            hub_two.clone(),
+            alpha.clone(),
+            beta.clone(),
+            gamma.clone(),
+        ]);
+
+        // Alpha drops its link to Beta and gains typed links to Gamma and a missing note.
+        let mut edited_alpha = make_note(
+            "alpha",
+            "Alpha",
+            vec![
+                ("Gamma", RelationType::Questions),
+                ("Nowhere", RelationType::Related),
+            ],
+        );
+        edited_alpha.set_topic_hub_metadata(false, None, vec!["hub-one".to_string()], Vec::new());
+        graph.update_note(&edited_alpha);
+        // Beta stops linking anywhere.
+        let mut edited_beta = make_note("beta", "Beta", vec![]);
+        edited_beta.set_topic_hub_metadata(false, None, vec!["hub-two".to_string()], Vec::new());
+        graph.update_note(&edited_beta);
+
+        let mut rebuilt = GraphIndex::new();
+        rebuilt.build_from_notes(&[hub_one, hub_two, edited_alpha, edited_beta, gamma]);
+        assert_eq!(graph_snapshot(&graph), graph_snapshot(&rebuilt));
+        assert_eq!(graph.get_backlinks("gamma").len(), 1);
+        assert!(graph.get_backlinks("beta").is_empty());
     }
 }
