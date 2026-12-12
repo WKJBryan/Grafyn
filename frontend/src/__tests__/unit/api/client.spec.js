@@ -10,7 +10,7 @@
  * - Feedback API methods (submit, status, getSystemInfo, getPending, retryPending)
  * - Settings API methods (get, getStatus, update, completeSetup, pickVaultFolder, etc.)
  * - MCP API methods (getStatus, getConfigSnippet)
- * - Memory API methods (recall, contradictions, extract)
+ * - Retrieval API recall and contradictions
  * - Zettelkasten API methods (applyLinks, suggestion queue)
  * - isDesktopApp detects the Tauri IPC bridge
  */
@@ -33,7 +33,7 @@ import {
   feedback,
   settings,
   mcp,
-  memory,
+  retrieval,
   zettelkasten,
   isDesktopApp,
 } from '@/api/client'
@@ -463,13 +463,13 @@ describe('API Client (Tauri)', () => {
   })
 
   // ============================================================================
-  // Memory API
+  // Retrieval recall + contradictions
   // ============================================================================
 
-  describe('Memory API', () => {
+  describe('Retrieval recall API', () => {
     it('recall() invokes recall_relevant with request', async () => {
       mockInvoke.mockResolvedValue([])
-      await memory.recall('test query', ['n1'], 3)
+      await retrieval.recall('test query', ['n1'], 3)
       expect(mockInvoke).toHaveBeenCalledWith('recall_relevant', {
         request: { query: 'test query', context_note_ids: ['n1'], limit: 3 },
       })
@@ -477,7 +477,7 @@ describe('API Client (Tauri)', () => {
 
     it('recall() uses defaults', async () => {
       mockInvoke.mockResolvedValue([])
-      await memory.recall('query')
+      await retrieval.recall('query')
       expect(mockInvoke).toHaveBeenCalledWith('recall_relevant', {
         request: { query: 'query', context_note_ids: [], limit: 5 },
       })
@@ -485,15 +485,8 @@ describe('API Client (Tauri)', () => {
 
     it('contradictions() invokes find_contradictions', async () => {
       mockInvoke.mockResolvedValue([])
-      await memory.contradictions('n1')
+      await retrieval.contradictions('n1')
       expect(mockInvoke).toHaveBeenCalledWith('find_contradictions', { noteId: 'n1' })
-    })
-
-    it('extract() invokes extract_claims', async () => {
-      const messages = [{ role: 'user', content: 'hello' }]
-      mockInvoke.mockResolvedValue([])
-      await memory.extract(messages)
-      expect(mockInvoke).toHaveBeenCalledWith('extract_claims', { request: { messages } })
     })
   })
 

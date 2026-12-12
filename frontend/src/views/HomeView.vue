@@ -251,7 +251,7 @@
 
 <script setup>
 import { ref, watch, onMounted, computed } from 'vue'
-import { notes as notesApi, memory, settings as settingsApi, isDesktopApp } from '../api/client'
+import { notes as notesApi, retrieval, settings as settingsApi, isDesktopApp } from '../api/client'
 import { useCanvasStore } from '../stores/canvas'
 import SearchBar from '../components/SearchBar.vue'
 import NoteEditor from '../components/NoteEditor.vue'
@@ -373,7 +373,7 @@ watch(selectedNoteId, (newId) => {
   if (newId) {
     contradictionTimer = setTimeout(async () => {
       try {
-        const data = await memory.contradictions(newId)
+        const data = await retrieval.contradictions(newId)
         const items = data.contradictions || data // unwrap Pydantic wrapper (web) or flat array (Tauri)
         contradictions.value = (Array.isArray(items) ? items : []).map(c => ({
           note_id: c.note_id,

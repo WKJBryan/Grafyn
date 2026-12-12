@@ -5,9 +5,7 @@ pub mod feedback;
 pub mod graph;
 pub mod import;
 pub mod mcp;
-pub mod memory;
 pub mod notes;
-pub mod priority;
 pub mod retrieval;
 pub mod search;
 pub mod settings;
@@ -20,7 +18,7 @@ use crate::services::retrieval::RetrievalResult;
 use crate::AppState;
 use std::collections::HashSet;
 
-/// Shared retrieval helper — acquires the 4 retrieval-pipeline read locks, calls
+/// Shared retrieval helper — acquires the 3 retrieval-pipeline read locks, calls
 /// `retrieval.retrieve()`, and releases all locks before returning. Used by
 /// `retrieve_relevant`, `recall_relevant`, and the canvas context resolvers to
 /// avoid duplicating the same lock sequence in each caller.
@@ -32,9 +30,8 @@ pub(crate) async fn run_retrieval(
 ) -> Result<Vec<RetrievalResult>, String> {
     let search = state.search_service.read().await;
     let graph = state.graph_index.read().await;
-    let priority = state.priority_service.read().await;
     let retrieval = state.retrieval_service.read().await;
-    retrieval.retrieve(&search, &graph, &priority, query, limit, context_ids)
+    retrieval.retrieve(&search, &graph, query, limit, context_ids)
 }
 
 pub(crate) async fn sync_chunk_index_for_note(state: &AppState, note: &Note) {
@@ -314,10 +311,8 @@ mod commit_note_write_tests {
     use crate::services::graph_index::GraphIndex;
     use crate::services::knowledge_store::KnowledgeStore;
     use crate::services::link_discovery::LinkDiscoveryService;
-    use crate::services::memory::MemoryService;
     use crate::services::ollama::OllamaService;
     use crate::services::openrouter::OpenRouterService;
-    use crate::services::priority::PriorityScoringService;
     use crate::services::retrieval::RetrievalService;
     use crate::services::search::SearchService;
     use crate::services::settings::SettingsService;
@@ -355,12 +350,10 @@ mod commit_note_write_tests {
                 data_path.join("feedback"),
             ))),
             settings_service: Arc::new(RwLock::new(SettingsService::load_defaults())),
-            priority_service: Arc::new(RwLock::new(PriorityScoringService::new(data_path.clone()))),
             retrieval_service: Arc::new(RwLock::new(RetrievalService::new(data_path.clone()))),
             chunk_index: Arc::new(RwLock::new(chunk_index)),
             link_discovery: Arc::new(RwLock::new(LinkDiscoveryService::new(data_path.clone()))),
             twin_store: Arc::new(RwLock::new(TwinStore::new(data_path.join("twin")))),
-            memory_service: Arc::new(MemoryService::new()),
             boot_state: Arc::new(RwLock::new(BootStatus::default())),
         };
 

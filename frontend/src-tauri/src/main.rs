@@ -13,10 +13,8 @@ use services::{
     graph_index::GraphIndex,
     knowledge_store::KnowledgeStore,
     link_discovery::LinkDiscoveryService,
-    memory::MemoryService,
     ollama::OllamaService,
     openrouter::OpenRouterService,
-    priority::PriorityScoringService,
     retrieval::RetrievalService,
     search::{is_writer_lock_busy, SearchService},
     settings::SettingsService,
@@ -38,13 +36,10 @@ pub struct AppState {
     pub ollama: Arc<RwLock<OllamaService>>,
     pub feedback_service: Arc<RwLock<FeedbackService>>,
     pub settings_service: Arc<RwLock<SettingsService>>,
-    pub priority_service: Arc<RwLock<PriorityScoringService>>,
     pub retrieval_service: Arc<RwLock<RetrievalService>>,
     pub chunk_index: Arc<RwLock<ChunkIndex>>,
     pub link_discovery: Arc<RwLock<LinkDiscoveryService>>,
     pub twin_store: Arc<RwLock<TwinStore>>,
-    /// MemoryService is stateless — no lock needed, just Arc for shared ownership
-    pub memory_service: Arc<MemoryService>,
     pub boot_state: Arc<RwLock<BootStatus>>,
 }
 
@@ -174,9 +169,6 @@ fn main() {
             let openrouter = OpenRouterService::new(api_key);
             let ollama = OllamaService::new(settings_service.get().ollama_base_url.clone());
 
-            // Initialize priority scoring service
-            let priority_service = PriorityScoringService::new(data_path.clone());
-
             // Initialize retrieval service
             let retrieval_service = RetrievalService::new(data_path.clone());
             let link_discovery = LinkDiscoveryService::new(data_path.clone());
@@ -186,7 +178,7 @@ fn main() {
             let feedback_service = FeedbackService::new(data_path.join("feedback"));
             let boot_state = Arc::new(RwLock::new(BootStatus::default()));
 
-            // Create app state (MemoryService is stateless — no RwLock needed)
+            // Create app state
             let state = AppState {
                 knowledge_store: Arc::new(RwLock::new(knowledge_store)),
                 graph_index: Arc::new(RwLock::new(graph_index)),
@@ -196,12 +188,10 @@ fn main() {
                 ollama: Arc::new(RwLock::new(ollama)),
                 feedback_service: Arc::new(RwLock::new(feedback_service)),
                 settings_service: Arc::new(RwLock::new(settings_service)),
-                priority_service: Arc::new(RwLock::new(priority_service)),
                 retrieval_service: Arc::new(RwLock::new(retrieval_service)),
                 chunk_index: Arc::new(RwLock::new(chunk_index)),
                 link_discovery: Arc::new(RwLock::new(link_discovery)),
                 twin_store: Arc::new(RwLock::new(twin_store)),
-                memory_service: Arc::new(MemoryService::new()),
                 boot_state,
             };
 
@@ -316,14 +306,6 @@ fn main() {
             // MCP commands
             commands::mcp::get_mcp_status,
             commands::mcp::get_mcp_config_snippet,
-            // Memory commands
-            commands::memory::recall_relevant,
-            commands::memory::find_contradictions,
-            commands::memory::extract_claims,
-            // Priority commands
-            commands::priority::get_priority_settings,
-            commands::priority::update_priority_settings,
-            commands::priority::reset_priority_settings,
             // Zettelkasten commands
             commands::zettelkasten::apply_links,
             commands::zettelkasten::list_link_suggestion_queue,
@@ -335,6 +317,8 @@ fn main() {
             commands::import::get_supported_formats,
             // Retrieval commands
             commands::retrieval::retrieve_relevant,
+            commands::retrieval::recall_relevant,
+            commands::retrieval::find_contradictions,
             commands::retrieval::get_retrieval_config,
             commands::retrieval::update_retrieval_config,
         ])

@@ -13,12 +13,16 @@ use crate::services::atomic_io::write_atomic;
 use crate::services::chunk_index::ChunkIndex;
 use crate::services::graph_index::GraphIndex;
 use crate::services::knowledge_store::KnowledgeStore;
-use crate::services::priority::PriorityScoringService;
 use crate::services::search::SearchService;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+
+pub mod contradictions;
+mod priority;
+
+pub use priority::PrioritySettings;
 
 /// Per-relation-type weights for graph expansion scoring.
 ///
@@ -99,6 +103,9 @@ pub struct RetrievalConfig {
     /// Per-relation-type weights for graph expansion
     #[serde(default)]
     pub relation_weights: RelationWeights,
+    /// Recency/status/tag weights applied before graph expansion
+    #[serde(default)]
+    pub priority: PrioritySettings,
 }
 
 impl Default for RetrievalConfig {
@@ -112,6 +119,7 @@ impl Default for RetrievalConfig {
             default_token_budget: 4000,
             chunk_retrieval_enabled: true,
             relation_weights: RelationWeights::default(),
+            priority: PrioritySettings::default(),
         }
     }
 }
@@ -123,6 +131,46 @@ pub struct RetrievalResult {
     pub score: f32,
     pub snippet: String,
     pub relevance_reasons: Vec<String>,
+}
+
+/// Request for `recall_relevant`: retrieval results in a compact shape.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RecallRequest {
+    pub query: String,
+    #[serde(default)]
+    pub context_note_ids: Vec<String>,
+    #[serde(default = "default_recall_limit")]
+    pub limit: usize,
+}
+
+fn default_recall_limit() -> usize {
+    5
+}
+
+/// A recalled note. `score` already includes graph and priority boosts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecallResult {
+    pub note_id: String,
+    pub title: String,
+    pub snippet: String,
+    pub score: f32,
+    pub tags: Vec<String>,
+    pub graph_boost: f32,
+    pub total_score: f32,
+}
+
+impl From<RetrievalResult> for RecallResult {
+    fn from(r: RetrievalResult) -> Self {
+        Self {
+            note_id: r.note.id,
+            title: r.note.title,
+            snippet: r.snippet,
+            score: r.score,
+            tags: r.note.tags,
+            graph_boost: 0.0,
+            total_score: r.score,
+        }
+    }
 }
 
 /// Internal candidate entry during scoring
@@ -175,6 +223,11 @@ impl RetrievalService {
         &self.config
     }
 
+    /// Re-rank keyword search results by recency, status and tag boosts.
+    pub fn score_results(&self, results: &mut [crate::models::note::SearchResult]) {
+        self.config.priority.score_results(results);
+    }
+
     pub fn update_config(&mut self, update: RetrievalConfigUpdate) -> Result<RetrievalConfig> {
         if let Some(v) = update.graph_hop_depth {
             self.config.graph_hop_depth = v.clamp(1, 3);
@@ -200,6 +253,11 @@ impl RetrievalService {
         if let Some(v) = update.relation_weights {
             self.config.relation_weights = v;
         }
+        if let Some(mut v) = update.priority {
+            v.recency_weight = v.recency_weight.clamp(0.0, 1.0);
+            v.recency_half_life_days = v.recency_half_life_days.max(1.0);
+            self.config.priority = v;
+        }
         self.save_to_disk()?;
         Ok(self.config.clone())
     }
@@ -215,7 +273,6 @@ impl RetrievalService {
         &self,
         search: &SearchService,
         graph: &GraphIndex,
-        priority: &PriorityScoringService,
         query: &str,
         limit: usize,
         context_note_ids: &[String],
@@ -235,7 +292,7 @@ impl RetrievalService {
         }
 
         // Step 3: Apply priority scoring (recency, status, tag boosts)
-        priority.score_results(&mut search_results);
+        self.config.priority.score_results(&mut search_results);
 
         // Build candidate map: note_id → CandidateEntry
         let mut candidates: HashMap<String, CandidateEntry> = HashMap::new();
@@ -341,7 +398,6 @@ impl RetrievalService {
         &self,
         chunk_index: &ChunkIndex,
         graph: &GraphIndex,
-        priority: &PriorityScoringService,
         query: &str,
         token_budget: usize,
         context_note_ids: &[String],
@@ -371,7 +427,7 @@ impl RetrievalService {
 
             // Priority scoring (recency, status, tags) via parent note
             if let Some(meta) = graph.get_note_meta(parent_id) {
-                let priority_boost = priority.compute_boost(&meta);
+                let priority_boost = self.config.priority.compute_boost(&meta);
                 chunk.search_score += priority_boost;
             }
 
@@ -542,6 +598,7 @@ pub struct RetrievalConfigUpdate {
     pub default_token_budget: Option<usize>,
     pub chunk_retrieval_enabled: Option<bool>,
     pub relation_weights: Option<RelationWeights>,
+    pub priority: Option<PrioritySettings>,
 }
 
 #[cfg(test)]
@@ -759,6 +816,11 @@ mod tests {
                 default_token_budget: Some(100),   // min 1000
                 chunk_retrieval_enabled: Some(false),
                 relation_weights: None,
+                priority: Some(PrioritySettings {
+                    recency_weight: 2.0,          // max 1.0
+                    recency_half_life_days: 0.0, // min 1.0
+                    ..Default::default()
+                }),
             })
             .unwrap();
 
@@ -769,8 +831,23 @@ mod tests {
         assert_eq!(updated.base_search_limit, 10);
         assert_eq!(updated.default_token_budget, 1000);
         assert!(!updated.chunk_retrieval_enabled);
+        assert_eq!(updated.priority.recency_weight, 1.0);
+        assert_eq!(updated.priority.recency_half_life_days, 1.0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn configs_saved_before_priority_merge_load_default_priority() {
+        let json = r#"{
+            "graph_hop_depth": 2,
+            "graph_proximity_weight": 0.2,
+            "hub_boost_weight": 0.15,
+            "hub_threshold": 3,
+            "base_search_limit": 50
+        }"#;
+        let config: RetrievalConfig = serde_json::from_str(json).expect("old config should load");
+        assert_eq!(config.priority, PrioritySettings::default());
     }
 
     #[test]
@@ -787,6 +864,7 @@ mod tests {
             default_token_budget: None,
             chunk_retrieval_enabled: None,
             relation_weights: None,
+            priority: None,
         })
         .expect("config update should succeed");
 

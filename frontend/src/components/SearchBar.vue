@@ -72,7 +72,7 @@
 
 <script setup>
 import { ref, onMounted, onBeforeUnmount } from 'vue'
-import { memory } from '../api/client'
+import { retrieval } from '../api/client'
 
 const emit = defineEmits(['select'])
 
@@ -93,7 +93,7 @@ function handleInput() {
 
   debounceTimer = setTimeout(async () => {
     try {
-      const data = await memory.recall(query.value, [], 5)
+      const data = await retrieval.recall(query.value, [], 5)
       const items = data.results || data // unwrap Pydantic wrapper (web) or flat array (Tauri)
       results.value = (Array.isArray(items) ? items : []).map(r => ({
         note_id: r.note_id,

@@ -237,13 +237,11 @@ pub(super) async fn resolve_prompt_context(
                 let retrieval = state.retrieval_service.read().await;
                 let chunk_index = state.chunk_index.read().await;
                 let graph = state.graph_index.read().await;
-                let priority = state.priority_service.read().await;
                 let token_budget = retrieval.get_config().default_token_budget;
                 retrieval
                     .retrieve_chunks(
                         &chunk_index,
                         &graph,
-                        &priority,
                         &retrieval_query,
                         token_budget,
                         &pinned_ids,
@@ -385,13 +383,11 @@ async fn resolve_twin_prompt_context(
                 let retrieval = state.retrieval_service.read().await;
                 let chunk_index = state.chunk_index.read().await;
                 let graph = state.graph_index.read().await;
-                let priority = state.priority_service.read().await;
                 let token_budget = retrieval.get_config().default_token_budget;
                 retrieval
                     .retrieve_chunks(
                         &chunk_index,
                         &graph,
-                        &priority,
                         &retrieval_query,
                         token_budget,
                         &pinned_ids,

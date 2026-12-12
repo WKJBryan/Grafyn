@@ -73,9 +73,8 @@ Grafyn is a **desktop-only** app — a single Tauri binary with a Vue frontend a
 │  │            Rust Backend                   │  │
 │  │  Commands → Services → Local Filesystem   │  │
 │  │  (notes, search, graph, canvas, distill,   │  │
-│  │   settings, feedback, mcp, memory, import, │  │
-│  │   priority, retrieval, zettelkasten, twin, │  │
-│  │   boot)                                     │  │
+│  │   settings, feedback, mcp, import,         │  │
+│  │   retrieval, zettelkasten, twin, boot)     │  │
 │  └──────────────────────────────────────────┘  │
 │  ~/Documents/Grafyn/                          │
 │  ├── vault/  (markdown notes)                   │
@@ -90,7 +89,7 @@ Grafyn is a **desktop-only** app — a single Tauri binary with a Vue frontend a
 
 ### Tauri IPC Commands
 
-15 modules in `frontend/src-tauri/src/commands/`. `canvas` is a directory module (split — see below); every other module is a single file. Enumerate exact command names with `grep -rn "#\[tauri::command\]" -A1 src/commands/` — purposes only below, to avoid drift.
+13 modules in `frontend/src-tauri/src/commands/`. `canvas` is a directory module (split — see below); every other module is a single file. Enumerate exact command names with `grep -rn "#\[tauri::command\]" -A1 src/commands/` — purposes only below, to avoid drift.
 
 | Module | Purpose |
 |--------|---------|
@@ -102,9 +101,7 @@ Grafyn is a **desktop-only** app — a single Tauri binary with a Vue frontend a
 | `settings.rs` | Settings, first-run setup, OpenRouter key validation, Ollama status/models |
 | `feedback.rs` | Feedback with offline queue |
 | `mcp.rs` | MCP status + config snippet for Claude Desktop |
-| `memory.rs` | Memory recall, contradiction detection, claim extraction |
-| `priority.rs` | Configurable search-result ranking |
-| `retrieval.rs` | Temporal + graph-aware retrieval pipeline + config |
+| `retrieval.rs` | Temporal + graph-aware retrieval pipeline + config, `recall_relevant` (search bar), `find_contradictions` |
 | `zettelkasten.rs` | Background link-suggestion queue: list, accept (`apply_links`), dismiss, status |
 | `import.rs` | Conversation + document import (`preview_import` → `apply_import`) |
 | `twin.rs` | 27 commands: user records, review, inference, Decision Mirror, Constitution, action gaps, setup, export, memory digest, session trace. Naming quirks: list commands are plural (`list_constitution_items`, `list_action_gaps`) and the digest review command is `review_memory_digest_item` |
@@ -240,7 +237,7 @@ Import external content as evidence notes. Six parsers in `services/import/`: `c
 
 **Chunk-level pipeline:** `retrieve_chunks()` searches the `ChunkIndex` (paragraph-level Tantivy index built via TextTiling), applies the same graph/hub/priority boosts via parent note, then greedily fills a token budget. Used by canvas semantic mode for precise context injection.
 
-Configurable via `RetrievalConfig` (persisted in `data/retrieval_config.json`): `graph_hop_depth`, `graph_proximity_weight`, `hub_boost_weight`, `hub_threshold`, `base_search_limit`, `default_token_budget`, `chunk_retrieval_enabled`, `relation_weights`.
+Configurable via `RetrievalConfig` (persisted in `data/retrieval_config.json`): `graph_hop_depth`, `graph_proximity_weight`, `hub_boost_weight`, `hub_threshold`, `base_search_limit`, `default_token_budget`, `chunk_retrieval_enabled`, `relation_weights`, `priority` (recency/status/tag weights; formerly a separate priority service). `services/retrieval/` is a directory module: `mod.rs` (pipeline), `priority.rs` (scoring), `contradictions.rs`.
 
 ### Topic Hub Auto-Management
 

@@ -196,25 +196,6 @@ export const mcp = {
   getConfigSnippet: () => invoke('get_mcp_config_snippet', {}),
 }
 
-// Priority Scoring API
-export const priority = {
-  get: () => invoke('get_priority_settings', {}),
-
-  update: (update) => invoke('update_priority_settings', { update }),
-
-  reset: () => invoke('reset_priority_settings', {}),
-}
-
-// Memory API
-export const memory = {
-  recall: (query, contextNoteIds = [], limit = 5) =>
-    invoke('recall_relevant', { request: { query, context_note_ids: contextNoteIds, limit } }),
-
-  contradictions: (noteId) => invoke('find_contradictions', { noteId }),
-
-  extract: (messages) => invoke('extract_claims', { request: { messages } }),
-}
-
 // Zettelkasten Link Discovery API
 export const zettelkasten = {
   applyLinks: (noteId, candidates) =>
@@ -239,6 +220,11 @@ export const zettelkasten = {
 export const retrieval = {
   retrieve: (query, limit = 10, contextNoteIds = []) =>
     invoke('retrieve_relevant', { query, limit, contextNoteIds }),
+
+  recall: (query, contextNoteIds = [], limit = 5) =>
+    invoke('recall_relevant', { request: { query, context_note_ids: contextNoteIds, limit } }),
+
+  contradictions: (noteId) => invoke('find_contradictions', { noteId }),
 
   getConfig: () => invoke('get_retrieval_config', {}),
 
