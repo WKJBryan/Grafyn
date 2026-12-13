@@ -7,13 +7,13 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-2}"
 
 if ! command -v rustup >/dev/null 2>&1; then
-  echo "rustup is required. Install the 1.93.1 toolchain, then re-run." >&2
+  echo "rustup is required. Install the 1.97.0 toolchain, then re-run." >&2
   exit 1
 fi
 
-if ! rustup toolchain list | grep -q '^1\.93\.1'; then
-  echo "Rust 1.93.1 is required (the toolchain CI pins)." >&2
-  echo "Install it with: rustup toolchain install 1.93.1" >&2
+if ! rustup toolchain list | grep -q '^1\.97\.0'; then
+  echo "Rust 1.97.0 is required (the toolchain CI pins)." >&2
+  echo "Install it with: rustup toolchain install 1.97.0" >&2
   exit 1
 fi
 
@@ -29,7 +29,7 @@ if ! command -v pkg-config >/dev/null 2>&1 || ! pkg-config --exists openssl; the
 fi
 
 cd "$ROOT/frontend/src-tauri"
-cargo +1.93.1 build --locked --bin grafyn-mcp --no-default-features --features mcp
+cargo +1.97.0 build --locked --bin grafyn-mcp --no-default-features --features mcp
 
 exec node "$ROOT/.cursor/skills/verify-grafyn/scripts/exercise-app.mjs" \
   "$ROOT/frontend/src-tauri/target/debug/grafyn-mcp"
