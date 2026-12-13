@@ -21,13 +21,13 @@ From the repo root. Needs Node 20+, rustup, and a C toolchain that can see OpenS
 
 ```bash
 sudo apt-get install -y pkg-config libssl-dev   # once, if pkg-config cannot find openssl
-rustup toolchain install 1.93.1                 # once; this is the toolchain CI pins
+rustup toolchain install 1.97.0                 # once; this is the toolchain CI pins
 bash .cursor/skills/verify-grafyn/scripts/verify.sh
 ```
 
 The wrapper:
 
-1. Refuses to continue when toolchain `1.93.1` is missing, or when `pkg-config` cannot find OpenSSL.
+1. Refuses to continue when toolchain `1.97.0` is missing, or when `pkg-config` cannot find OpenSSL.
 2. Builds only `grafyn-mcp`, with `--locked --no-default-features --features mcp`. It does not build the Tauri app and does not need WebKit.
 3. Starts the binary with `--vault` and `--data` under a new directory in the system temp folder. It does not read or write `~/Documents/Grafyn`.
 4. Speaks newline-delimited JSON-RPC (`protocolVersion` `2025-03-26`) and runs the flows in the feature map that this binary exposes.
@@ -63,7 +63,7 @@ Run the row that matches the diff. These sit beside the live check. They do not 
 
 | Change | Command | Where it runs |
 | --- | --- | --- |
-| Rust services, models, or MCP | `cd frontend/src-tauri && cargo +1.93.1 test --locked --no-default-features --features mcp` | Cloud VM, no WebKit. Covers service tests compiled into the MCP binary, including twin store tests. It does not compile `commands/`, which is the Tauri binary. |
+| Rust services, models, or MCP | `cd frontend/src-tauri && cargo +1.97.0 test --locked --no-default-features --features mcp` | Cloud VM, no WebKit. Covers service tests compiled into the MCP binary, including twin store tests. It does not compile `commands/`, which is the Tauri binary. |
 | Vue, Pinia, or the API client | `cd frontend && npm ci && npm run test:run` | Cloud VM. |
 | Tauri commands, canvas streaming, or the desktop window | CI's `cargo test` on `ubuntu-22.04`, or locally: `cd frontend && npm run prepare:sidecar`, `mkdir -p dist && echo '<html></html>' > dist/index.html`, then `cd src-tauri && cargo test` | Needs WebKitGTK 4.0. |
 | Desktop UI with a real window | Terminal 1: `cd frontend && npm run tauri:dev`. Terminal 2: `cd frontend && npm run e2e` | Manual. Needs a display and the IPC backend. Not part of CI. |

@@ -140,28 +140,6 @@
             class="icon"
           />
         </button>
-        <button
-          class="btn btn-secondary btn-sm"
-          title="Zoom In"
-          @click="zoomIn"
-        >
-          <GIcon
-            name="zoom-in"
-            :size="14"
-            class="icon"
-          />
-        </button>
-        <button
-          class="btn btn-secondary btn-sm"
-          title="Zoom Out"
-          @click="zoomOut"
-        >
-          <GIcon
-            name="zoom-out"
-            :size="14"
-            class="icon"
-          />
-        </button>
         <span class="zoom-level">{{ Math.round(viewport.zoom * 100) }}%</span>
       </div>
     </div>
@@ -292,8 +270,8 @@
         + New Prompt
       </button>
       <button
+        v-if="selectedLLMNodes.length >= 2"
         class="btn btn-secondary"
-        :disabled="selectedLLMNodes.length < 2"
         @click="handleStartDebate"
       >
         Debate ({{ selectedLLMNodes.length }})
@@ -845,24 +823,6 @@ function resetZoom() {
       .transition()
       .duration(500)
       .call(zoom.transform, zoomIdentity)
-  }
-}
-
-function zoomIn() {
-  if (surface.value && zoom) {
-    select(surface.value)
-      .transition()
-      .duration(300)
-      .call(zoom.scaleBy, 1.3)
-  }
-}
-
-function zoomOut() {
-  if (surface.value && zoom) {
-    select(surface.value)
-      .transition()
-      .duration(300)
-      .call(zoom.scaleBy, 0.7)
   }
 }
 

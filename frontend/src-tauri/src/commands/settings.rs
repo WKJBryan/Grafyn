@@ -89,22 +89,16 @@ pub async fn complete_setup(state: State<'_, AppState>) -> Result<(), String> {
 
 /// Open folder picker dialog for vault selection
 #[tauri::command]
-pub async fn pick_vault_folder() -> Result<Option<String>, String> {
-    use std::sync::mpsc;
-    use tauri::api::dialog::FileDialogBuilder;
+pub async fn pick_vault_folder(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
 
-    let (tx, rx) = mpsc::channel();
-
-    FileDialogBuilder::new()
+    let folder = app
+        .dialog()
+        .file()
         .set_title("Select Vault Folder")
         .set_directory(dirs::document_dir().unwrap_or_else(|| std::path::PathBuf::from(".")))
-        .pick_folder(move |folder_path| {
-            let path = folder_path.map(|p| p.to_string_lossy().to_string());
-            let _ = tx.send(path);
-        });
-
-    // Wait for the dialog result
-    rx.recv().map_err(|e| format!("Dialog error: {}", e))
+        .blocking_pick_folder();
+    Ok(folder.map(|path| path.to_string()))
 }
 
 /// Check if OpenRouter API key is valid by making a test request

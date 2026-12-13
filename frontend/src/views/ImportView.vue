@@ -171,7 +171,6 @@
             Go to Notes
           </router-link>
         </div>
-
       </div>
     </div>
   </div>
@@ -179,7 +178,7 @@
 
 <script setup>
 import { ref, computed } from 'vue'
-import { open } from '@tauri-apps/api/dialog'
+import { open } from '@tauri-apps/plugin-dialog'
 import { importApi } from '@/api/client'
 
 const loading = ref(false)

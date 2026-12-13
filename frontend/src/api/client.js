@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/tauri'
+import { invoke } from '@tauri-apps/api/core'
 
 // App boot API
 export const boot = {
@@ -247,4 +247,4 @@ export const importApi = {
   getSupportedFormats: () => invoke('get_supported_formats', {}),
 }
 
-export const isDesktopApp = () => typeof window !== 'undefined' && typeof window.__TAURI_IPC__ === 'function'
+export const isDesktopApp = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window

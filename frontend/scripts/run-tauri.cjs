@@ -90,25 +90,21 @@ function main() {
 
   if (
     subcommand === 'build' &&
-    !process.env.TAURI_PRIVATE_KEY &&
+    !process.env.TAURI_SIGNING_PRIVATE_KEY &&
     !hasOption(tauriArgs, '--bundles') &&
     !hasOption(tauriArgs, '--config')
   ) {
     const bundleTargets = localBundleTargets(resolveTargetForBundles(target))
     if (bundleTargets.length > 0) {
       console.log(
-        `TAURI_PRIVATE_KEY is not set; building local installer bundles only (${bundleTargets.join(', ')})`,
+        `TAURI_SIGNING_PRIVATE_KEY is not set; building local installer bundles only (${bundleTargets.join(', ')})`,
       )
       tauriArgs.push(
         '--config',
         JSON.stringify({
-          tauri: {
-            bundle: {
-              targets: bundleTargets,
-            },
-            updater: {
-              active: false,
-            },
+          bundle: {
+            targets: bundleTargets,
+            createUpdaterArtifacts: false,
           },
         }),
       )

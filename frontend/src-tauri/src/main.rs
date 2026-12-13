@@ -5,6 +5,7 @@ mod commands;
 mod models;
 mod services;
 
+use tauri::Emitter;
 use models::boot::BootStatus;
 use services::{
     canvas_store::CanvasStore,
@@ -108,6 +109,10 @@ fn main() {
     services::log_buffer::init();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_shell::init())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             // Load user settings first (fall back to defaults on error)
             let settings_service = match SettingsService::load() {
@@ -197,7 +202,7 @@ fn main() {
 
             app.manage(state);
 
-            let app_handle = app.handle();
+            let app_handle = app.handle().clone();
             let state = app.state::<AppState>().inner().clone();
             tauri::async_runtime::spawn(async move {
                 match warm_start_services(app_handle.clone(), state.clone()).await {
@@ -214,6 +219,17 @@ fn main() {
                     }
                 }
             });
+
+            // Tauri v1's built-in updater dialog is gone in v2: check once at startup
+            // and ask before installing. Release builds only.
+            if !cfg!(debug_assertions) {
+                let update_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(error) = check_for_update(update_handle).await {
+                        log::warn!("Update check failed: {}", error);
+                    }
+                });
+            }
 
             Ok(())
         })
@@ -331,6 +347,41 @@ fn main() {
         });
 }
 
+/// Checks the update endpoint, asks the user, then installs and restarts.
+async fn check_for_update(app: tauri::AppHandle) -> Result<(), String> {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+    use tauri_plugin_updater::UpdaterExt;
+
+    let updater = app.updater().map_err(|error| error.to_string())?;
+    let Some(update) = updater.check().await.map_err(|error| error.to_string())? else {
+        return Ok(());
+    };
+
+    let (answer_tx, answer_rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .message(format!(
+            "Grafyn {} is available. Install it now? Grafyn will restart.",
+            update.version
+        ))
+        .title("Update available")
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            "Install".to_string(),
+            "Later".to_string(),
+        ))
+        .show(move |install| {
+            let _ = answer_tx.send(install);
+        });
+    if !answer_rx.await.unwrap_or(false) {
+        return Ok(());
+    }
+
+    update
+        .download_and_install(|_, _| {}, || {})
+        .await
+        .map_err(|error| error.to_string())?;
+    app.restart();
+}
+
 async fn warm_start_services(app_handle: tauri::AppHandle, state: AppState) -> Result<(), String> {
     let boot_started = Instant::now();
 
@@ -419,7 +470,7 @@ async fn update_boot_state(boot_state: &Arc<RwLock<BootStatus>>, status: &BootSt
 async fn publish_boot_status(app_handle: &tauri::AppHandle, state: &AppState, status: BootStatus) {
     update_boot_state(&state.boot_state, &status).await;
 
-    let _ = app_handle.emit_all("boot-status", status);
+    let _ = app_handle.emit("boot-status", status);
 }
 
 fn start_link_discovery_worker(state: AppState) {

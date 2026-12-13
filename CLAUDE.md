@@ -25,7 +25,7 @@ npm run format       # Format code
 
 ### Desktop App (Tauri)
 
-**Prerequisites:** See [Tauri v1 prerequisites](https://v1.tauri.app/v1/guides/getting-started/prerequisites). Also need Rust via [rustup](https://rustup.rs/). Generate app icons with `npm run generate-icons`.
+**Prerequisites:** See [Tauri v2 prerequisites](https://v2.tauri.app/start/prerequisites/) (Linux: `libwebkit2gtk-4.1-dev`). Also need Rust via [rustup](https://rustup.rs/). Generate app icons with `npm run generate-icons`.
 
 ```bash
 cd frontend
@@ -335,7 +335,7 @@ cargo build --release --bin grafyn-mcp --no-default-features --features mcp
 prepare-release → build (4-platform matrix: MCP binary + tauri-action) → verify-release-assets → publish-release → upload-to-r2 (Cloudflare R2 + updater endpoint verify) → cleanup-draft → build-summary
 ```
 
-**Required secrets:** `TAURI_PRIVATE_KEY`, `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `FEEDBACK_REPO`, `FEEDBACK_TOKEN`
+**Required secrets:** `TAURI_PRIVATE_KEY` (passed to the build as `TAURI_SIGNING_PRIVATE_KEY`), `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `FEEDBACK_REPO`, `FEEDBACK_TOKEN`
 
 **Required vars:** `CLOUDFLARE_WORKER_URL` (optional, has default)
 
@@ -345,7 +345,7 @@ prepare-release → build (4-platform matrix: MCP binary + tauri-action) → ver
 
 ### Weekly Dependency Check
 
-`.github/workflows/latest-deps.yml` — runs Mondays 4am UTC + manual trigger. Tests `cargo update` + full build + tests with both pinned Rust 1.93.1 and stable toolchains to detect breaking dependency changes early. Uses `continue-on-error` so failures are informational.
+`.github/workflows/latest-deps.yml` — runs Mondays 4am UTC + manual trigger. Tests `cargo update` + full build + tests with both pinned Rust 1.97.0 and stable toolchains to detect breaking dependency changes early. Uses `continue-on-error` so failures are informational.
 
 ### Dependabot
 
@@ -353,12 +353,14 @@ prepare-release → build (4-platform matrix: MCP binary + tauri-action) → ver
 
 ## CI Pitfalls (Known Issues & Fixes)
 
-### Tauri v1 Requires Ubuntu 22.04
+### Tauri v2: Linux Builds Need webkit2gtk-4.1
 
-Tauri v1 depends on `libwebkit2gtk-4.0-dev` which **does not exist on Ubuntu 24.04** (`ubuntu-latest`). The `rust-tests` and `lint` CI jobs must use `runs-on: ubuntu-22.04`. Do NOT use `ubuntu-latest` for any job that compiles Tauri Rust code.
+Grafyn runs on Tauri v2 (since 2026-12). Linux builds need `libwebkit2gtk-4.1-dev` (available on Ubuntu 22.04 and 24.04). Release builds stay on `ubuntu-22.04` so the AppImage and DEB link against an older glibc.
 
-- `libwebkit2gtk-4.1-dev` (Ubuntu 24.04) does NOT satisfy Tauri v1's `webkit2gtk-sys` crate — it provides `webkit2gtk-4.1.pc` but Tauri v1 needs `webkit2gtk-4.0.pc`.
-- The `linux-ipc-protocol` Tauri feature is **Tauri v2 only** — do not attempt to use it with Tauri v1.8.
+- Permissions live in `src-tauri/capabilities/default.json`; add a permission there when the frontend needs a new plugin API.
+- Plugins (dialog, shell, process, updater) are optional dependencies enabled by the `tauri-app` feature, so the MCP binary never pulls them in.
+- The updater is `tauri-plugin-updater`, checked at startup in `main.rs::check_for_update` (release builds only). `bundle.createUpdaterArtifacts` is `"v1Compatible"` so users still on v1 builds can update; switch it to `true` once they are on v2.
+- A hidden WebKitGTK window may never fire `requestAnimationFrame`, so `main.js` calls `getCurrentWindow().show()` directly.
 
 ### Rust CI Requires MCP Binary + Stub dist/
 
@@ -369,22 +371,18 @@ Tauri v1 depends on `libwebkit2gtk-4.0-dev` which **does not exist on Ubuntu 24.
    cd frontend && npm run prepare:sidecar
    ```
    (Builds `grafyn-mcp` with `--no-default-features --features mcp` and copies it to `binaries/grafyn-mcp-<host-triple>`. Supports `--release`, `--locked`, `--target <triple>`.)
-2. **Stub dist directory** — `tauri::generate_context!()` panics if `distDir` (configured as `../dist`) doesn't exist.
+2. **Stub dist directory** — `tauri::generate_context!()` panics if `frontendDist` (configured as `../dist`) doesn't exist.
    ```bash
    mkdir -p ../dist && echo '<html></html>' > ../dist/index.html
    ```
 
 ### Cargo.lock Must Be Committed
 
-`Cargo.lock` is committed (not gitignored) to ensure reproducible CI builds. Without it, CI resolves fresh dependency versions that may break — e.g., `webkit2gtk` updates that are incompatible with `wry` 0.24.x.
+`Cargo.lock` is committed (not gitignored) to ensure reproducible CI builds. Without it, CI resolves fresh dependency versions that may break — e.g., `webkit2gtk` or `wry` updates that break the Linux build.
 
 ### Cargo.lock Must Be Regenerated After Version Bumps
 
 When `Cargo.toml` version changes, `Cargo.lock` must be regenerated with `cargo generate-lockfile` (not just `cargo update -p grafyn`). The lockfile must satisfy `--locked` for all 4 release targets (Windows x64/ARM64, macOS ARM64, Linux x64) and both feature sets (default features for desktop app, `--no-default-features --features mcp` for MCP binary). The `npm run release:prepare` script handles this automatically.
-
-### Tauri Features Must Include `process-all` and `protocol-all`
-
-Removing `process-all` or `protocol-all` from the Tauri features in `Cargo.toml` changes the `wry`/`webkit2gtk` feature graph and breaks the Linux build. The `wry` crate's webkitgtk code depends on `SettingsExt` trait methods that are only in scope when these features are enabled.
 
 ### ESLint `_` Prefix Convention
 

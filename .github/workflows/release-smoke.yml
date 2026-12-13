@@ -50,7 +50,7 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
 
       - name: Setup Rust
-        uses: dtolnay/rust-toolchain@1.93.1
+        uses: dtolnay/rust-toolchain@1.97.0
         with:
           targets: ${{ matrix.target }}
 
@@ -66,7 +66,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y \
             libgtk-3-dev \
-            libwebkit2gtk-4.0-dev \
+            libwebkit2gtk-4.1-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
             patchelf
@@ -102,15 +102,15 @@ jobs:
         id: tauri_args
         shell: bash
         env:
-          TAURI_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
         run: |
           args="--target ${{ matrix.target }} -- --locked"
 
-          if [ -z "${TAURI_PRIVATE_KEY}" ]; then
+          if [ -z "${TAURI_SIGNING_PRIVATE_KEY}" ]; then
             config_path="$RUNNER_TEMP/tauri-smoke-config.json"
-            printf '%s' '{"tauri":{"updater":{"active":false}}}' > "$config_path"
+            printf '%s' '{"bundle":{"createUpdaterArtifacts":false}}' > "$config_path"
             args="$args --config $config_path"
-            echo "TAURI_PRIVATE_KEY is unavailable; updater signing is disabled for this smoke build."
+            echo "TAURI_SIGNING_PRIVATE_KEY is unavailable; updater signing is disabled for this smoke build."
           fi
 
           echo "args=$args" >> "$GITHUB_OUTPUT"
@@ -119,8 +119,8 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
-          TAURI_KEY_PASSWORD: ${{ secrets.TAURI_KEY_PASSWORD }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_KEY_PASSWORD }}
         with:
           projectPath: frontend
           tauriScript: npx tauri
