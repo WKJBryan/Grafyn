@@ -4,9 +4,12 @@
 //! to the worker with an anti-abuse key, and the worker creates the GitHub issue.
 
 use crate::models::feedback::{
-    FeedbackCreate, FeedbackResponse, FeedbackStatus, FeedbackType, PendingFeedback, SystemInfo,
+    FeedbackCreate, FeedbackPreview, FeedbackResponse, FeedbackStatus, FeedbackType,
+    PendingFeedback, SystemInfo,
 };
 use crate::services::atomic_io::write_atomic;
+use crate::services::log_buffer;
+use crate::services::redact::Redactor;
 use anyhow::{Context, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -19,6 +22,84 @@ const WORKER_URL: &str = "https://grafyn-updater.grafyn-updater.workers.dev";
 /// This is NOT a secret — it only prevents casual abuse of the feedback endpoint.
 /// The worst case if extracted is spam issues on a public repo.
 const FEEDBACK_KEY: &str = "gfyn-fb-a7x9k2m4";
+
+/// Random per-install id sent as `X-Grafyn-Install` so the worker can rate-limit
+/// per install. It is not tied to the user or the vault, and the worker only
+/// stores a hash of it.
+const INSTALL_ID_FILE: &str = "install_id";
+const INSTALL_HEADER: &str = "X-Grafyn-Install";
+
+/// Most log lines attached to a report.
+pub const MAX_REPORT_LOG_LINES: usize = 200;
+/// Hard cap on the attached log excerpt, in bytes, so the issue body stays well
+/// under GitHub's 65,536-character limit.
+pub const MAX_REPORT_LOG_BYTES: usize = 24_000;
+
+/// Why a submission to the worker failed.
+#[derive(Debug)]
+enum SubmitError {
+    /// The worker refused the request (4xx). Retrying will not help, so the
+    /// report is not queued.
+    Rejected { status: u16, message: String },
+    /// Network or server error. Safe to queue and retry later.
+    Transient(anyhow::Error),
+}
+
+impl std::fmt::Display for SubmitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SubmitError::Rejected { status, message } => {
+                write!(f, "Feedback proxy refused the report ({status}): {message}")
+            }
+            SubmitError::Transient(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+/// Human-readable message for a refused report.
+fn rejection_message(status: u16, detail: &str) -> String {
+    if status == 429 {
+        "Too many reports from this device today. Please try again tomorrow.".to_string()
+    } else if detail.is_empty() {
+        format!("The feedback service refused the report (HTTP {status}).")
+    } else {
+        format!("The feedback service refused the report: {detail}")
+    }
+}
+
+/// Labels the app requests for a feedback type. The worker only accepts these
+/// and adds its own triage labels.
+pub fn labels_for(feedback_type: &FeedbackType) -> Vec<&'static str> {
+    match feedback_type {
+        FeedbackType::Bug => vec!["bug", "user-feedback"],
+        FeedbackType::Feature => vec!["enhancement", "user-feedback"],
+        FeedbackType::General => vec!["feedback", "user-feedback"],
+    }
+}
+
+/// Recent log lines, redacted and trimmed to the report caps (newest kept).
+pub fn capture_redacted_logs(redactor: &Redactor) -> Option<String> {
+    let lines = log_buffer::recent_lines(MAX_REPORT_LOG_LINES);
+    if lines.is_empty() {
+        return None;
+    }
+    Some(clamp_logs(&redactor.redact(&lines.join("\n"))))
+}
+
+/// Keep the newest lines that fit in [`MAX_REPORT_LOG_BYTES`].
+fn clamp_logs(text: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut size = 0;
+    for line in text.lines().rev().take(MAX_REPORT_LOG_LINES) {
+        if size + line.len() + 1 > MAX_REPORT_LOG_BYTES {
+            break;
+        }
+        size += line.len() + 1;
+        kept.push(line);
+    }
+    kept.reverse();
+    kept.join("\n")
+}
 
 /// Service for handling feedback submission via Cloudflare Worker proxy
 #[derive(Debug, Clone)]
@@ -66,15 +147,55 @@ impl FeedbackService {
         }
     }
 
-    /// Submit feedback - sends to worker proxy or queues if offline
-    pub async fn submit(&self, mut feedback: FeedbackCreate) -> Result<FeedbackResponse> {
-        // Validate input
-        feedback.validate().map_err(|e| anyhow::anyhow!(e))?;
-
-        // Add system info if requested
+    /// Fill in system info and redacted logs the way a submission would, and
+    /// enforce redaction on any logs the caller supplied.
+    fn prepare(&self, feedback: &mut FeedbackCreate, redactor: &Redactor) {
         if feedback.include_system_info && feedback.system_info.is_none() {
             feedback.system_info = Some(self.get_system_info(None));
         }
+        if !feedback.include_system_info {
+            feedback.system_info = None;
+        }
+        feedback.logs = if feedback.include_logs {
+            match feedback.logs.take() {
+                Some(supplied) => {
+                    Some(clamp_logs(&redactor.redact(&supplied))).filter(|l| !l.trim().is_empty())
+                }
+                None => capture_redacted_logs(redactor),
+            }
+        } else {
+            None
+        };
+    }
+
+    /// Exactly what [`submit`](Self::submit) would send, for the user to review.
+    pub fn preview(
+        &self,
+        mut feedback: FeedbackCreate,
+        redactor: &Redactor,
+    ) -> Result<FeedbackPreview> {
+        self.prepare(&mut feedback, redactor);
+        Ok(FeedbackPreview {
+            title: feedback.title.trim().to_string(),
+            body: self.format_issue_body(&feedback),
+            labels: labels_for(&feedback.feedback_type)
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            logs: feedback.logs,
+        })
+    }
+
+    /// Submit feedback - sends to worker proxy or queues if offline
+    pub async fn submit(
+        &self,
+        mut feedback: FeedbackCreate,
+        redactor: &Redactor,
+    ) -> Result<FeedbackResponse> {
+        // Validate input
+        feedback.validate().map_err(|e| anyhow::anyhow!(e))?;
+
+        self.prepare(&mut feedback, redactor);
 
         // Check connectivity
         if !self.is_online().await {
@@ -85,6 +206,10 @@ impl FeedbackService {
         // Submit to worker
         match self.submit_to_worker(&feedback).await {
             Ok(response) => Ok(response),
+            Err(SubmitError::Rejected { status, message }) => {
+                log::warn!("Feedback refused by proxy ({}): {}", status, message);
+                Ok(FeedbackResponse::error(rejection_message(status, &message)))
+            }
             Err(e) => {
                 // Queue on failure
                 log::warn!("Failed to submit feedback, queueing: {}", e);
@@ -105,43 +230,74 @@ impl FeedbackService {
     }
 
     /// Submit feedback to the Cloudflare Worker proxy
-    async fn submit_to_worker(&self, feedback: &FeedbackCreate) -> Result<FeedbackResponse> {
-        // Build issue body
-        let body = self.format_issue_body(feedback);
-
-        // Determine labels based on feedback type
-        let labels = match feedback.feedback_type {
-            FeedbackType::Bug => vec!["bug", "user-feedback"],
-            FeedbackType::Feature => vec!["enhancement", "user-feedback"],
-            FeedbackType::General => vec!["feedback", "user-feedback"],
-        };
-
+    async fn submit_to_worker(
+        &self,
+        feedback: &FeedbackCreate,
+    ) -> std::result::Result<FeedbackResponse, SubmitError> {
         let request_body = WorkerFeedbackRequest {
-            title: feedback.title.clone(),
-            body,
-            labels,
+            title: feedback.title.trim().to_string(),
+            body: self.format_issue_body(feedback),
+            labels: labels_for(&feedback.feedback_type),
         };
 
-        let response = self
+        let mut request = self
             .client
             .post(format!("{}/feedback", WORKER_URL))
             .header("X-Feedback-Key", FEEDBACK_KEY)
-            .json(&request_body)
+            .json(&request_body);
+        if let Some(install_id) = self.install_id() {
+            request = request.header(INSTALL_HEADER, install_id);
+        }
+
+        let response = request
             .send()
             .await
-            .context("Failed to send request to feedback proxy")?;
+            .context("Failed to send request to feedback proxy")
+            .map_err(SubmitError::Transient)?;
 
-        if !response.status().is_success() {
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(anyhow::anyhow!("Feedback proxy error: {}", error_text));
+        let status = response.status();
+        if status.is_client_error() {
+            let text = response.text().await.unwrap_or_default();
+            let detail = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
+                .unwrap_or_default();
+            return Err(SubmitError::Rejected {
+                status: status.as_u16(),
+                message: detail,
+            });
+        }
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            return Err(SubmitError::Transient(anyhow::anyhow!(
+                "Feedback proxy error ({}): {}",
+                status,
+                text
+            )));
         }
 
         let issue: WorkerFeedbackResponse = response
             .json()
             .await
-            .context("Failed to parse feedback proxy response")?;
+            .context("Failed to parse feedback proxy response")
+            .map_err(SubmitError::Transient)?;
 
         Ok(FeedbackResponse::success(issue.number, issue.html_url))
+    }
+
+    /// Read or create the random per-install id. `None` if the data folder is
+    /// not writable; the worker then falls back to per-IP limits.
+    fn install_id(&self) -> Option<String> {
+        let path = self.store_path.join(INSTALL_ID_FILE);
+        if let Ok(existing) = std::fs::read_to_string(&path) {
+            let id = existing.trim();
+            if uuid::Uuid::parse_str(id).is_ok() {
+                return Some(id.to_string());
+            }
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        write_atomic(&path, id.as_bytes()).ok()?;
+        Some(id)
     }
 
     /// Format the GitHub issue body with feedback details
@@ -163,6 +319,21 @@ impl FeedbackService {
             type_emoji, type_label, feedback.description
         );
 
+        if let Some(ref logs) = feedback.logs {
+            // Fences inside logs would break out of the code block.
+            let safe = logs.replace("```", "'''");
+            let count = safe.lines().count();
+            body.push_str("<details>\n");
+            body.push_str(&format!(
+                "<summary>Recent app logs (redacted, {} line{})</summary>\n\n",
+                count,
+                if count == 1 { "" } else { "s" }
+            ));
+            body.push_str("```text\n");
+            body.push_str(&safe);
+            body.push_str("\n```\n\n</details>\n\n");
+        }
+
         if let Some(ref system_info) = feedback.system_info {
             body.push_str("---\n\n");
             body.push_str("### System Information\n\n");
@@ -174,7 +345,7 @@ impl FeedbackService {
             }
         }
 
-        body.push_str("\n---\n*Submitted via Grafyn Desktop App*");
+        body.push_str("\n---\n*Submitted via Grafyn Desktop App*\n<!-- grafyn-feedback: v1 -->");
 
         body
     }
@@ -232,6 +403,18 @@ impl FeedbackService {
 
         for mut item in pending {
             match self.submit_to_worker(&item.feedback).await {
+                Err(SubmitError::Rejected { status, message }) => {
+                    // A refused report will never succeed; drop it from the queue.
+                    let file_path = self.store_path.join(format!("{}.json", item.id));
+                    std::fs::remove_file(&file_path).ok();
+                    log::warn!(
+                        "Dropped queued feedback {} ({}): {}",
+                        item.id,
+                        status,
+                        message
+                    );
+                    results.push(FeedbackResponse::error(rejection_message(status, &message)));
+                }
                 Ok(response) => {
                     // Remove from queue on success
                     let file_path = self.store_path.join(format!("{}.json", item.id));
@@ -311,6 +494,8 @@ mod tests {
                 feedback_type: FeedbackType::Bug,
                 include_system_info: false,
                 system_info: None,
+                include_logs: false,
+                logs: None,
             })
             .expect("feedback should queue");
 
@@ -318,5 +503,85 @@ mod tests {
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].feedback.title, "Atomic feedback adoption");
         assert_no_tmp_siblings(dir.path());
+    }
+
+    fn bug(logs: Option<&str>) -> FeedbackCreate {
+        FeedbackCreate {
+            title: "Canvas crashes on send".to_string(),
+            description: "Clicking send in the canvas closes the app.".to_string(),
+            feedback_type: FeedbackType::Bug,
+            include_system_info: true,
+            system_info: None,
+            include_logs: logs.is_some(),
+            logs: logs.map(String::from),
+        }
+    }
+
+    #[test]
+    fn preview_redacts_supplied_logs_and_matches_body() {
+        let dir = tempdir().unwrap();
+        let service = FeedbackService::new(dir.path().to_path_buf());
+        let redactor = Redactor::new(
+            Some(std::path::Path::new("/home/alice/vault")),
+            None,
+            Some(std::path::Path::new("/home/alice")),
+        );
+        let preview = service
+            .preview(
+                bug(Some("ERROR grafyn: failed to read /home/alice/vault/Diary.md\nkey sk-or-v1-0123456789abcdefABCD ```")),
+                &redactor,
+            )
+            .unwrap();
+
+        let logs = preview.logs.clone().unwrap();
+        assert!(
+            !logs.contains("alice")
+                && !logs.contains("Diary")
+                && !logs.contains("0123456789abcdef")
+        );
+        assert!(preview.body.contains(&logs.replace("```", "\'\'\'")));
+        assert!(preview.body.contains("<details>"));
+        assert!(preview.body.contains("App Version:"));
+        assert!(preview.body.contains("<!-- grafyn-feedback: v1 -->"));
+        // Only the closing/opening fence of the log block itself.
+        assert_eq!(preview.body.matches("```").count(), 2);
+        assert_eq!(preview.labels, vec!["bug", "user-feedback"]);
+    }
+
+    #[test]
+    fn preview_omits_logs_and_system_info_when_opted_out() {
+        let dir = tempdir().unwrap();
+        let service = FeedbackService::new(dir.path().to_path_buf());
+        let mut feedback = bug(Some("should not appear"));
+        feedback.include_logs = false;
+        feedback.include_system_info = false;
+        let preview = service
+            .preview(feedback, &Redactor::patterns_only())
+            .unwrap();
+        assert!(preview.logs.is_none());
+        assert!(!preview.body.contains("should not appear"));
+        assert!(!preview.body.contains("System Information"));
+    }
+
+    #[test]
+    fn clamp_keeps_newest_lines_within_byte_cap() {
+        let text: Vec<String> = (0..1000)
+            .map(|i| format!("{i:04} {}", "x".repeat(200)))
+            .collect();
+        let out = clamp_logs(&text.join("\n"));
+        assert!(out.len() <= MAX_REPORT_LOG_BYTES);
+        assert!(out.ends_with(&text[999]));
+        assert!(out.lines().count() <= MAX_REPORT_LOG_LINES);
+    }
+
+    #[test]
+    fn install_id_is_stable_uuid() {
+        let dir = tempdir().unwrap();
+        let service = FeedbackService::new(dir.path().to_path_buf());
+        let first = service.install_id().unwrap();
+        assert!(uuid::Uuid::parse_str(&first).is_ok());
+        assert_eq!(service.install_id().unwrap(), first);
+        // The id file must not be mistaken for a queued report.
+        assert!(service.get_pending().unwrap().is_empty());
     }
 }

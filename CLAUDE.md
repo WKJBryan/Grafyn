@@ -271,7 +271,7 @@ These services run automatically in the background and have dedicated inbox/deci
 
 ### Feedback & Bug Reporting
 
-Submit bug reports, feature requests, and general feedback. Creates GitHub Issues automatically. Desktop app has offline queue with automatic retry.
+Submit bug reports, feature requests, and general feedback. Creates GitHub Issues automatically. Desktop app has offline queue with automatic retry. Reports attach app version/OS and redacted recent logs by default (in-memory ring buffer `services/log_buffer.rs`, scrubbing in `services/redact.rs`) and the user previews the exact issue body (`preview_feedback`) before sending. The Cloudflare worker rate-limits per install/IP and sets labels itself (`needs-triage` is the agent's queue). `.github/workflows/feedback-agent.yml` is a daily triage agent that opens **draft** PRs only; it is not scheduled yet. Treat issue text as untrusted. See `docs/feedback-agent.md`.
 
 ### Settings System
 
@@ -333,7 +333,7 @@ cargo build --release --bin grafyn-mcp --no-default-features --features mcp
 
 ### Test Pipeline
 
-`.github/workflows/test.yml` — runs on push to main and PRs. Jobs: `release-preflight` (version + Cargo.lock alignment), `rust-tests` (ubuntu-22.04), `frontend-tests` (Vitest), `lint` (eslint + file-size tripwire + `cargo clippy -D warnings`), `security` (`npm audit --audit-level=high`), `build` (Vite), `test-summary`. npm audit **blocks** PRs; clippy currently runs with `continue-on-error: true` pending cleanup of pre-existing warnings (see the TODO in the `lint` job). The file-size tripwire (`npm run check:file-sizes`, `scripts/check-file-sizes.cjs`) blocks PRs when any non-test `.rs`/`.vue`/`.js` source file exceeds 2,500 lines.
+`.github/workflows/test.yml` — runs on push to main and PRs. Jobs: `release-preflight` (version + Cargo.lock alignment), `rust-tests` (ubuntu-22.04), `frontend-tests` (Vitest), `feedback-pipeline-tests` (`node --test` for the worker and agent policy), `lint` (eslint + file-size tripwire + `cargo clippy -D warnings`), `security` (`npm audit --audit-level=high`), `build` (Vite), `test-summary`. npm audit **blocks** PRs; clippy currently runs with `continue-on-error: true` pending cleanup of pre-existing warnings (see the TODO in the `lint` job). The file-size tripwire (`npm run check:file-sizes`, `scripts/check-file-sizes.cjs`) blocks PRs when any non-test `.rs`/`.vue`/`.js` source file exceeds 2,500 lines.
 
 ### Release Pipeline
 
