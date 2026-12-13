@@ -48,14 +48,6 @@
               ⚙️
             </button>
             <button
-              class="btn btn-ghost"
-              title="Guide"
-              data-guide="help-btn"
-              @click="guide.togglePanel()"
-            >
-              ?
-            </button>
-            <button
               class="btn btn-primary"
               data-guide="new-note-btn"
               @click="handleNewNote"
@@ -147,10 +139,6 @@
         <aside class="sidebar-right">
           <div class="sidebar-section">
             <LinkSuggestionInbox @navigate="handleNoteSelect" />
-          </div>
-
-          <div class="sidebar-section">
-            <VaultOptimizerPanel />
           </div>
 
           <div class="sidebar-section">
@@ -263,7 +251,7 @@
 
 <script setup>
 import { ref, watch, onMounted, computed } from 'vue'
-import { notes as notesApi, memory, settings as settingsApi, isDesktopApp } from '../api/client'
+import { notes as notesApi, retrieval, settings as settingsApi, isDesktopApp } from '../api/client'
 import { useCanvasStore } from '../stores/canvas'
 import SearchBar from '../components/SearchBar.vue'
 import NoteEditor from '../components/NoteEditor.vue'
@@ -275,16 +263,13 @@ import MiniGraph from '../components/MiniGraph.vue'
 import OnThisPage from '../components/OnThisPage.vue'
 import GraphView from '../components/GraphView.vue'
 import LinkSuggestionInbox from '../components/LinkSuggestionInbox.vue'
-import VaultOptimizerPanel from '../components/VaultOptimizerPanel.vue'
 import TopicSelector from '../components/TopicSelector.vue'
 import FeedbackModal from '../components/FeedbackModal.vue'
 import SettingsModal from '../components/SettingsModal.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
 import { useToast } from '../composables/useToast'
-import { useGuide } from '../composables/useGuide'
 import grafynLogo from '../assets/grafyn-logo.png'
 
-const guide = useGuide()
 const canvasStore = useCanvasStore()
 const notes = ref([])
 const selectedNoteId = ref(null)
@@ -388,7 +373,7 @@ watch(selectedNoteId, (newId) => {
   if (newId) {
     contradictionTimer = setTimeout(async () => {
       try {
-        const data = await memory.contradictions(newId)
+        const data = await retrieval.contradictions(newId)
         const items = data.contradictions || data // unwrap Pydantic wrapper (web) or flat array (Tauri)
         contradictions.value = (Array.isArray(items) ? items : []).map(c => ({
           note_id: c.note_id,

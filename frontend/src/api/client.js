@@ -42,8 +42,6 @@ export const graph = {
   rebuild: () => invoke('rebuild_graph', {}),
 
   full: () => invoke('get_full_graph', {}),
-  perspectiveStates: () => invoke('list_perspective_states', {}),
-  recordPerspectiveState: (input) => invoke('record_perspective_state', { input }),
 
   unlinked: () => invoke('get_unlinked', {}),
 }
@@ -197,31 +195,6 @@ export const settings = {
   listOllamaModels: () => invoke('list_ollama_models', {}),
 }
 
-export const migration = {
-  preview: (vaultPath, request) => invoke('preview_markdown_migration', { vaultPath, request }),
-
-  apply: (previewId, request) => invoke('apply_markdown_migration', { previewId, request }),
-
-  status: (runId = null) => invoke('get_markdown_migration_status', { runId }),
-
-  rollback: (runId) => invoke('rollback_markdown_migration', { runId }),
-}
-
-export const optimizer = {
-  status: () => invoke('get_vault_optimizer_status', {}),
-
-  updateSettings: (update) => invoke('update_vault_optimizer_settings', { update }),
-
-  decisions: (limit = 20, cursor = null) =>
-    invoke('list_vault_optimizer_decisions', { limit, cursor }),
-
-  inbox: (status = null, limit = 20) =>
-    invoke('get_vault_optimizer_inbox', { status, limit }),
-
-  rollbackChange: (changeId) =>
-    invoke('rollback_vault_optimizer_change', { changeId }),
-}
-
 // MCP API
 export const mcp = {
   getStatus: () => invoke('get_mcp_status', {}),
@@ -229,30 +202,8 @@ export const mcp = {
   getConfigSnippet: () => invoke('get_mcp_config_snippet', {}),
 }
 
-// Priority Scoring API
-export const priority = {
-  get: () => invoke('get_priority_settings', {}),
-
-  update: (update) => invoke('update_priority_settings', { update }),
-
-  reset: () => invoke('reset_priority_settings', {}),
-}
-
-// Memory API
-export const memory = {
-  recall: (query, contextNoteIds = [], limit = 5) =>
-    invoke('recall_relevant', { request: { query, context_note_ids: contextNoteIds, limit } }),
-
-  contradictions: (noteId) => invoke('find_contradictions', { noteId }),
-
-  extract: (messages) => invoke('extract_claims', { request: { messages } }),
-}
-
 // Zettelkasten Link Discovery API
 export const zettelkasten = {
-  discoverLinks: (noteId, mode = 'suggested', maxLinks = 10) =>
-    invoke('discover_links', { noteId, mode, maxLinks }),
-
   applyLinks: (noteId, candidates) =>
     invoke('apply_links', {
       noteId,
@@ -261,11 +212,6 @@ export const zettelkasten = {
         candidates,
       },
     }),
-
-  createLink: (sourceId, targetId, linkType = 'related') =>
-    invoke('create_link', { sourceId, targetId, linkType }),
-
-  getLinkTypes: () => invoke('get_link_types', {}),
 
   listSuggestionQueue: (status = 'pending', limit = 25) =>
     invoke('list_link_suggestion_queue', { status, limit }),
@@ -280,6 +226,11 @@ export const zettelkasten = {
 export const retrieval = {
   retrieve: (query, limit = 10, contextNoteIds = []) =>
     invoke('retrieve_relevant', { query, limit, contextNoteIds }),
+
+  recall: (query, contextNoteIds = [], limit = 5) =>
+    invoke('recall_relevant', { request: { query, context_note_ids: contextNoteIds, limit } }),
+
+  contradictions: (noteId) => invoke('find_contradictions', { noteId }),
 
   getConfig: () => invoke('get_retrieval_config', {}),
 

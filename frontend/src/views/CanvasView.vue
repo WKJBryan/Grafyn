@@ -21,13 +21,6 @@
             <GIcon :name="themeStore.theme === 'dark' ? 'moon' : 'sun'" />
           </button>
           <button
-            class="btn btn-ghost btn-sm"
-            title="Guide"
-            @click="guide.togglePanel()"
-          >
-            <GIcon name="help-circle" />
-          </button>
-          <button
             class="btn btn-primary btn-sm"
             data-guide="canvas-new-btn"
             @click="createNewSession"
@@ -206,7 +199,6 @@ import CanvasContainer from '@/components/canvas/CanvasContainer.vue'
 import SettingsModal from '@/components/SettingsModal.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import GIcon from '@/components/ui/GIcon.vue'
-import { useGuide } from '@/composables/useGuide'
 import { useToast } from '@/composables/useToast'
 
 const route = useRoute()
@@ -223,7 +215,6 @@ const showSettingsModal = ref(false)
 const showDeleteConfirm = ref(false)
 const pendingDeleteSessionId = ref(null)
 const _isDesktop = isDesktopApp()
-const guide = useGuide()
 
 // Function to toggle theme
 async function handleThemeToggle() {

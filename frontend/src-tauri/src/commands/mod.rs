@@ -1,23 +1,3 @@
-//! Canonical lock order: `knowledge_store` before `vault_optimizer`, always.
-//!
-//! The background vault-optimizer worker (`main.rs::start_vault_optimizer_worker`)
-//! acquires both locks *twice per tick*, never holding either across LLM/network
-//! work: first `state.knowledge_store.read()` then `state.vault_optimizer.write()`
-//! around `VaultOptimizerService::prepare_next` (which resolves the common
-//! `sidecar_first` write path and every no-op/error/cap-deferred case using only
-//! read access to the vault), and — only when `prepare_next` returns a pending
-//! non-`sidecar_first` write — a second, narrower pass with
-//! `state.knowledge_store.write()` then `state.vault_optimizer.write()` around
-//! `VaultOptimizerService::apply_pending`. Every other call site that needs both
-//! locks (e.g. `commands::migration::rollback_vault_optimizer_change`) must
-//! acquire `knowledge_store` before `vault_optimizer` in the same way (read or
-//! write on `knowledge_store` doesn't matter for ordering — `vault_optimizer`
-//! must simply always come second). Acquiring them in reverse order risks an
-//! ABBA deadlock: the worker fires every 30s, so a caller that takes
-//! `vault_optimizer` first and blocks on `knowledge_store` can cross with the
-//! worker holding `knowledge_store` and blocking on `vault_optimizer`, wedging
-//! both locks (and every command that touches either) until the app restarts.
-
 pub mod boot;
 pub mod canvas;
 pub mod distill;
@@ -25,10 +5,7 @@ pub mod feedback;
 pub mod graph;
 pub mod import;
 pub mod mcp;
-pub mod memory;
-pub mod migration;
 pub mod notes;
-pub mod priority;
 pub mod retrieval;
 pub mod search;
 pub mod settings;
@@ -41,7 +18,7 @@ use crate::services::retrieval::RetrievalResult;
 use crate::AppState;
 use std::collections::HashSet;
 
-/// Shared retrieval helper — acquires the 4 retrieval-pipeline read locks, calls
+/// Shared retrieval helper — acquires the 3 retrieval-pipeline read locks, calls
 /// `retrieval.retrieve()`, and releases all locks before returning. Used by
 /// `retrieve_relevant`, `recall_relevant`, and the canvas context resolvers to
 /// avoid duplicating the same lock sequence in each caller.
@@ -53,9 +30,8 @@ pub(crate) async fn run_retrieval(
 ) -> Result<Vec<RetrievalResult>, String> {
     let search = state.search_service.read().await;
     let graph = state.graph_index.read().await;
-    let priority = state.priority_service.read().await;
     let retrieval = state.retrieval_service.read().await;
-    retrieval.retrieve(&search, &graph, &priority, query, limit, context_ids)
+    retrieval.retrieve(&search, &graph, query, limit, context_ids)
 }
 
 pub(crate) async fn sync_chunk_index_for_note(state: &AppState, note: &Note) {
@@ -91,16 +67,6 @@ pub(crate) async fn remove_note_chunks_from_index(state: &AppState, note_id: &st
 pub(crate) async fn rebuild_link_discovery(state: &AppState, notes: &[Note]) {
     let mut discovery = state.link_discovery.write().await;
     discovery.bootstrap(notes);
-}
-
-pub(crate) async fn bootstrap_vault_optimizer(state: &AppState, notes: &[Note]) {
-    let mut optimizer = state.vault_optimizer.write().await;
-    optimizer.bootstrap(notes);
-}
-
-pub(crate) async fn enqueue_vault_optimizer_note(state: &AppState, note_id: &str, reason: &str) {
-    let mut optimizer = state.vault_optimizer.write().await;
-    optimizer.enqueue_note(note_id, reason);
 }
 
 pub(crate) async fn remove_link_discovery_note(state: &AppState, note_id: &str) {
@@ -168,9 +134,7 @@ pub(crate) async fn sync_topic_hubs(state: &AppState) -> Result<Vec<Note>, Strin
         graph.sync_notes(&sync_result.all_notes);
     }
 
-    // Cheap for unchanged notes (content-hash skip). The optimizer is NOT
-    // bootstrapped here: on an empty queue that re-enqueued the whole vault on
-    // every save. Bulk paths (`rebuild_all_indexes`, boot) bootstrap it themselves.
+    // Cheap for unchanged notes (content-hash skip).
     rebuild_link_discovery(state, &sync_result.all_notes).await;
 
     Ok(sync_result.all_notes)
@@ -198,28 +162,25 @@ pub(crate) async fn rebuild_all_indexes(state: &AppState) -> Result<Vec<Note>, S
         }
     }
 
-    bootstrap_vault_optimizer(state, &notes).await;
     Ok(notes)
 }
 
 /// Single chokepoint for "a note was just created or edited on disk and needs to
 /// become visible everywhere else": the search index, the chunk index, topic hubs
-/// (which also rebuilds the graph + link-discovery bootstrap), and the vault
-/// optimizer queue.
+/// (which also rebuilds the graph + link-discovery bootstrap).
 ///
 /// Before this helper existed, five call sites (`notes::create_note`,
-/// `notes::update_note`, `zettelkasten::apply_links`, `zettelkasten::create_link`,
+/// `notes::update_note`, `zettelkasten::apply_links`, the old `create_link`,
 /// plus ad-hoc copies in `canvas::export_to_note`, `import.rs`, `distill.rs`)
 /// each hand-rolled a subset of this sequence. `notes.rs` and `zettelkasten.rs`
-/// called only `sync_topic_hubs` + `enqueue_vault_optimizer_note` — but
+/// called only `sync_topic_hubs` — but
 /// `sync_topic_hubs` only reindexes notes whose *hub* metadata changed, so a
 /// plain content edit was never reindexed into search or chunks until the next
 /// full rebuild (app restart). This was the reindex regression. The other three
-/// sites got search+chunk indexing right but never synced topic hubs or
-/// enqueued the vault optimizer.
+/// sites got search+chunk indexing right but never synced topic hubs.
 ///
-/// `reason` is forwarded to `enqueue_vault_optimizer_note` for its audit trail
-/// (e.g. `"note_created"`, `"links_applied"`).
+/// `reason` labels the write in debug logs (e.g. `"note_created"`,
+/// `"links_applied"`).
 ///
 /// Returns the full up-to-date note list from `sync_topic_hubs` (the same
 /// value `sync_topic_hubs` itself returns) so callers that need it — e.g.
@@ -256,6 +217,7 @@ pub(crate) async fn commit_note_writes(
     note_ids: &[String],
     reason: &str,
 ) -> Result<Vec<Note>, String> {
+    log::debug!("commit_note_writes ({}): {} note(s)", reason, note_ids.len());
     let mut notes = Vec::with_capacity(note_ids.len());
     {
         let store = state.knowledge_store.read().await;
@@ -289,13 +251,7 @@ pub(crate) async fn commit_note_writes(
     }
 
     sync_chunk_index_for_notes(state, &notes).await;
-    let all_notes = sync_topic_hubs(state).await?;
-
-    for note_id in note_ids {
-        enqueue_vault_optimizer_note(state, note_id, reason).await;
-    }
-
-    Ok(all_notes)
+    sync_topic_hubs(state).await
 }
 
 /// Debounce window for the background topic-hub sync scheduled by interactive saves.
@@ -315,7 +271,7 @@ static TOPIC_HUB_SYNC_GENERATION: std::sync::atomic::AtomicU64 =
 pub(crate) async fn commit_note_write_deferred(
     state: &AppState,
     note_id: &str,
-    reason: &str,
+    _reason: &str,
 ) -> Result<(), String> {
     let note = {
         let store = state.knowledge_store.read().await;
@@ -334,7 +290,6 @@ pub(crate) async fn commit_note_write_deferred(
     sync_chunk_index_for_note(state, &note).await;
     state.graph_index.write().await.update_note(&note);
     state.link_discovery.write().await.sync_note(&note);
-    enqueue_vault_optimizer_note(state, note_id, reason).await;
 
     schedule_topic_hub_sync(state);
     Ok(())
@@ -357,124 +312,9 @@ pub(crate) fn schedule_topic_hub_sync(state: &AppState) {
     });
 }
 
-/// Refreshes search + chunk + topic-hub/graph state for a note that the
-/// background vault optimizer worker (`main.rs::start_vault_optimizer_worker`)
-/// just wrote to disk directly — bypassing `commit_note_write`/
-/// `commit_note_writes` on purpose. See the design note below.
-///
-/// ## Why this exists (Part A of the 2026-07 optimizer-reindex fix)
-///
-/// The optimizer's two write paths — the `sidecar_first` overlay write
-/// inside `VaultOptimizerService::prepare_next`, and the `full_rewrite`
-/// `KnowledgeStore::update_note` inside `apply_pending` — change
-/// tags/aliases/properties. Those changes ARE visible through
-/// `KnowledgeStore::get_note` (overlays merge on read), and they DO matter to
-/// search ranking, chunk content, and topic-hub membership — but neither
-/// write path ever touched an index. The change was invisible to
-/// `search_notes`/`get_backlinks` until the next full `rebuild_all_indexes`
-/// (i.e. an app restart). That is the bug this function fixes.
-///
-/// ## Why a narrower helper instead of just calling `commit_note_write`
-///
-/// The obvious first idea is: call `commit_note_write(state, note_id, reason)`
-/// from the worker like every other write site does. That does not work
-/// cleanly, because `commit_note_write` unconditionally calls
-/// `enqueue_vault_optimizer_note` — which would re-enqueue the exact note the
-/// optimizer just finished processing (`finalize_applied_change` already
-/// removed it from the queue before this runs; `enqueue_note` has no memory
-/// of "we were the one who just wrote this").
-///
-/// That re-enqueue is NOT a runaway loop: on the next worker tick,
-/// `build_optimizer_proposal` computes its proposal from the note's CURRENT
-/// (already-updated) tags/aliases/properties, so the delta is empty,
-/// `prepare_next` takes its `proposal.is_empty()` branch, and
-/// `complete_noop_job` dequeues the job again. Critically, `complete_noop_job`
-/// does NOT call `record_daily_write` — only `finalize_applied_change` (a real
-/// write) does — so this extra pass costs nothing against
-/// `background_vault_optimizer_max_daily_writes`. It also cannot enqueue the
-/// rest of the vault: `sync_topic_hubs` (which this function still calls,
-/// see below) no longer bootstraps the optimizer queue at all.
-///
-/// So the loop is real but self-correcting and free. It was still rejected
-/// in favor of this narrower helper for two reasons: (1) it's a wasted extra
-/// 30-second worker tick per optimizer write for no benefit, and (2) it
-/// would record a spurious no-op "decision"-shaped pass through the pipeline
-/// that has no meaningful audit story (the note wasn't touched by that
-/// second pass; there's nothing to explain). Skipping the enqueue avoids
-/// both for the price of duplicating the search+chunk+topic-hub sequence
-/// here instead of getting it for free from `commit_note_write` — an
-/// acceptable tradeoff since the vault optimizer worker is the only caller
-/// of this pattern.
-///
-/// ## Lock ordering
-///
-/// Must be called only after the caller (`main.rs::start_vault_optimizer_worker`)
-/// has released BOTH `knowledge_store` and `vault_optimizer` — the locks it
-/// held to drive `prepare_next`/`apply_pending`. This function reacquires
-/// `knowledge_store` itself (a read, then — via `sync_topic_hubs` — a write),
-/// so calling it while either lock from the optimizer tick is still held
-/// would at best double-acquire `knowledge_store` (a real risk of deadlock
-/// depending on lock implementation) and at worst invert the canonical
-/// `knowledge_store`-before-`vault_optimizer` order documented at the top of
-/// this file. The worker enforces this structurally: the block that computes
-/// `tick`/`applied_note_id` ends (dropping its guards) before this function
-/// is ever called.
-///
-/// Errors reading/indexing the note are logged and swallowed (matching
-/// `commit_note_writes`'s precedent) rather than propagated, since a
-/// background worker has no caller to report an error to and the note is
-/// already durably written — a stale index self-heals on the next
-/// `rebuild_all_indexes`. `sync_topic_hubs` failures DO propagate, matching
-/// `commit_note_writes`.
-pub(crate) async fn commit_note_index_refresh(
-    state: &AppState,
-    note_id: &str,
-) -> Result<(), String> {
-    let note = {
-        let store = state.knowledge_store.read().await;
-        store.get_note(note_id)
-    };
-
-    match note {
-        Ok(note) => {
-            {
-                let mut search = state.search_service.write().await;
-                if let Err(error) = index_commit::index_note_for_search(&mut search, &note) {
-                    log::error!(
-                        "Failed to index optimizer-updated note '{}' into search: {}",
-                        note.id,
-                        error
-                    );
-                }
-                if let Err(error) = index_commit::commit_search(&mut search) {
-                    log::error!(
-                        "Failed to commit search index after optimizer update to '{}': {}",
-                        note.id,
-                        error
-                    );
-                }
-            }
-            sync_chunk_index_for_note(state, &note).await;
-        }
-        Err(error) => {
-            log::warn!(
-                "commit_note_index_refresh: note '{}' could not be read for indexing: {}",
-                note_id,
-                error
-            );
-        }
-    }
-
-    // Deliberately no `enqueue_vault_optimizer_note` call here — see the doc
-    // comment above.
-    sync_topic_hubs(state).await?;
-    Ok(())
-}
-
 /// Single chokepoint for "a note was just deleted from the vault and needs
 /// to disappear everywhere else": the search index, the chunk index, link
-/// discovery, topic hubs (which also rebuilds the graph), and the vault
-/// optimizer queue. Symmetric counterpart to [`commit_note_write`]/
+/// discovery, and topic hubs (which also rebuilds the graph). Symmetric counterpart to [`commit_note_write`]/
 /// [`commit_note_writes`] — those handle "a note was created or edited and
 /// needs to become visible"; this handles the opposite direction.
 ///
@@ -482,14 +322,7 @@ pub(crate) async fn commit_note_index_refresh(
 /// via `KnowledgeStore::delete_note`) before calling this — it only cleans
 /// up the derived indexes/queues, it does not touch the vault.
 ///
-/// `reason` is forwarded to `enqueue_vault_optimizer_note` for its audit
-/// trail (e.g. `"note_deleted"`), mirroring `commit_note_write`. This looks
-/// odd at first — why enqueue a note that no longer exists? — but it's
-/// harmless and matches the pre-existing behavior this function replaces
-/// (`notes::delete_note` already did this): `VaultOptimizerService::
-/// prepare_next` handles a missing note by logging a warning and dequeuing
-/// it again on the very next tick (see its `store.get_note` error branch),
-/// so this is a no-op fast-path, not a real optimizer run.
+/// `reason` labels the delete in debug logs (e.g. `"note_deleted"`).
 ///
 /// Error handling mirrors `commit_note_write`: search/chunk/link-discovery
 /// failures are logged and swallowed (the note is already gone from the
@@ -500,6 +333,7 @@ pub(crate) async fn commit_note_delete(
     note_id: &str,
     reason: &str,
 ) -> Result<(), String> {
+    log::debug!("commit_note_delete ({}): {}", reason, note_id);
     {
         let mut search = state.search_service.write().await;
         if let Err(error) = index_commit::remove_note_for_search(&mut search, note_id) {
@@ -521,8 +355,6 @@ pub(crate) async fn commit_note_delete(
     remove_note_chunks_from_index(state, note_id).await;
     remove_link_discovery_note(state, note_id).await;
     sync_topic_hubs(state).await?;
-    enqueue_vault_optimizer_note(state, note_id, reason).await;
-
     Ok(())
 }
 
@@ -531,24 +363,18 @@ mod commit_note_write_tests {
     use super::*;
     use crate::models::boot::BootStatus;
     use crate::models::note::{NoteCreate, NoteStatus, NoteUpdate};
-    use crate::models::settings::UserSettings;
     use crate::services::canvas_store::CanvasStore;
     use crate::services::chunk_index::ChunkIndex;
     use crate::services::feedback::FeedbackService;
     use crate::services::graph_index::GraphIndex;
     use crate::services::knowledge_store::KnowledgeStore;
     use crate::services::link_discovery::LinkDiscoveryService;
-    use crate::services::markdown_migration::MarkdownMigrationService;
-    use crate::services::memory::MemoryService;
     use crate::services::ollama::OllamaService;
     use crate::services::openrouter::OpenRouterService;
-    use crate::services::priority::PriorityScoringService;
     use crate::services::retrieval::RetrievalService;
     use crate::services::search::SearchService;
     use crate::services::settings::SettingsService;
-    use crate::services::topic_hub::normalize_topic_key;
     use crate::services::twin::TwinStore;
-    use crate::services::vault_optimizer::VaultOptimizerService;
     use crate::AppState;
     use std::sync::Arc;
     use tempfile::TempDir;
@@ -574,11 +400,6 @@ mod commit_note_write_tests {
         let state = AppState {
             knowledge_store: Arc::new(RwLock::new(knowledge_store)),
             graph_index: Arc::new(RwLock::new(GraphIndex::new())),
-            perspective_history: Arc::new(RwLock::new(
-                crate::services::perspective_history::PerspectiveHistory::new(
-                    data_path.join("perspectives").join("states"),
-                ),
-            )),
             search_service: Arc::new(RwLock::new(search_service)),
             canvas_store: Arc::new(RwLock::new(CanvasStore::new(data_path.join("canvas")))),
             openrouter: Arc::new(RwLock::new(OpenRouterService::new(String::new()))),
@@ -587,16 +408,10 @@ mod commit_note_write_tests {
                 data_path.join("feedback"),
             ))),
             settings_service: Arc::new(RwLock::new(SettingsService::load_defaults())),
-            priority_service: Arc::new(RwLock::new(PriorityScoringService::new(data_path.clone()))),
             retrieval_service: Arc::new(RwLock::new(RetrievalService::new(data_path.clone()))),
             chunk_index: Arc::new(RwLock::new(chunk_index)),
             link_discovery: Arc::new(RwLock::new(LinkDiscoveryService::new(data_path.clone()))),
-            markdown_migration: Arc::new(RwLock::new(MarkdownMigrationService::new(
-                data_path.clone(),
-            ))),
-            vault_optimizer: Arc::new(RwLock::new(VaultOptimizerService::new(data_path.clone()))),
             twin_store: Arc::new(RwLock::new(TwinStore::new(data_path.join("twin")))),
-            memory_service: Arc::new(MemoryService::new()),
             boot_state: Arc::new(RwLock::new(BootStatus::default())),
         };
 
@@ -815,181 +630,6 @@ mod commit_note_write_tests {
         }
     }
 
-    /// Regression coverage for the optimizer-reindex bug: the background
-    /// vault optimizer's `sidecar_first` write path (`VaultOptimizerService::
-    /// prepare_next`) changes a note's tags via an overlay file, and that
-    /// change IS visible through `KnowledgeStore::get_note` (which merges the
-    /// overlay), but the search index's STORED tags field is a snapshot
-    /// frozen at the last `index_note` call — it goes stale the moment the
-    /// optimizer writes, until some other code path happens to reindex the
-    /// note. Searching by the note's own (unchanged) title still matches via
-    /// the title field regardless of the tag staleness, so the returned
-    /// `SearchResult::note.tags` — reconstructed purely from the indexed
-    /// document, not from the vault — is a direct probe of whether a reindex
-    /// actually happened.
-    #[tokio::test]
-    async fn optimizer_sidecar_write_is_reindexed_into_search() {
-        let (state, _vault_dir, _data_dir) = build_test_state();
-
-        let created = {
-            let mut store = state.knowledge_store.write().await;
-            store
-                .create_note(NoteCreate {
-                    title: "Quokka Alpha Habitat".to_string(),
-                    content: "Quokkas are found on Rottnest Island.".to_string(),
-                    relative_path: None,
-                    aliases: Vec::new(),
-                    status: NoteStatus::Draft,
-                    tags: Vec::new(),
-                    schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
-                    migration_source: None,
-                    optimizer_managed: false,
-                    properties: Default::default(),
-                })
-                .expect("note should be created")
-        };
-        // Indexes the note once (empty tags) and enqueues it into the
-        // optimizer's queue, mirroring what actually happens on note
-        // creation in the running app.
-        commit_note_write(&state, &created.id, "test_note_created")
-            .await
-            .expect("commit_note_write should succeed");
-
-        let expected_tag = normalize_topic_key(&created.title).replace('-', "_");
-        let settings = UserSettings::default();
-        assert_eq!(
-            settings.background_vault_optimizer_edit_mode, "sidecar_first",
-            "this test exercises the sidecar_first path specifically"
-        );
-
-        // One worker tick, mirroring `main.rs::start_vault_optimizer_worker`
-        // exactly: `sidecar_first` applies the overlay write inline inside
-        // `prepare_next` (under a read lock on knowledge_store), which
-        // reports back which note needs reindexing.
-        let tick = {
-            let store = state.knowledge_store.read().await;
-            let mut optimizer = state.vault_optimizer.write().await;
-            optimizer
-                .prepare_next(&store, &settings)
-                .expect("prepare_next should not error")
-        };
-        let applied_note_id = match tick {
-            crate::services::vault_optimizer::OptimizerTick::Applied(note_id) => note_id,
-            other => panic!(
-                "expected sidecar_first mode to apply inline, got {:?}",
-                other
-            ),
-        };
-
-        // The locks taken above are released by now (the block ended) —
-        // `commit_note_index_refresh` is called exactly as the worker calls
-        // it, only after releasing every optimizer-tick lock.
-        commit_note_index_refresh(&state, &applied_note_id)
-            .await
-            .expect("commit_note_index_refresh should succeed");
-
-        let search = state.search_service.read().await;
-        let results = search
-            .search(&created.title, 10)
-            .expect("search should not error");
-        let found = results
-            .iter()
-            .find(|r| r.note.id == created.id)
-            .expect("note should still be findable by its unchanged title");
-        assert!(
-            found.note.tags.contains(&expected_tag),
-            "expected the optimizer's sidecar overlay tag '{}' to be visible in \
-             search results without any manual reindex, got tags: {:?}",
-            expected_tag,
-            found.note.tags
-        );
-    }
-
-    /// Same regression as `optimizer_sidecar_write_is_reindexed_into_search`,
-    /// but for the `full_rewrite` edit mode: `prepare_next` returns a
-    /// `PendingOptimizerWrite` that the caller applies via `apply_pending`
-    /// under a write lock (a real `KnowledgeStore::update_note`, not a
-    /// sidecar overlay). That write is also invisible to search until
-    /// something reindexes it.
-    #[tokio::test]
-    async fn optimizer_full_rewrite_write_is_reindexed_into_search() {
-        let (state, _vault_dir, _data_dir) = build_test_state();
-
-        let created = {
-            let mut store = state.knowledge_store.write().await;
-            store
-                .create_note(NoteCreate {
-                    title: "Narwhal Beta Colony".to_string(),
-                    content: "Narwhals gather near Baffin Island in summer.".to_string(),
-                    relative_path: None,
-                    aliases: Vec::new(),
-                    status: NoteStatus::Draft,
-                    tags: Vec::new(),
-                    schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
-                    migration_source: None,
-                    optimizer_managed: false,
-                    properties: Default::default(),
-                })
-                .expect("note should be created")
-        };
-        commit_note_write(&state, &created.id, "test_note_created")
-            .await
-            .expect("commit_note_write should succeed");
-
-        let expected_tag = normalize_topic_key(&created.title).replace('-', "_");
-        let settings = UserSettings {
-            background_vault_optimizer_edit_mode: "full_rewrite".to_string(),
-            ..UserSettings::default()
-        };
-
-        let tick = {
-            let store = state.knowledge_store.read().await;
-            let mut optimizer = state.vault_optimizer.write().await;
-            optimizer
-                .prepare_next(&store, &settings)
-                .expect("prepare_next should not error")
-        };
-        let pending = match tick {
-            crate::services::vault_optimizer::OptimizerTick::Pending(pending) => pending,
-            other => panic!(
-                "full_rewrite mode must return a pending write, got {:?}",
-                other
-            ),
-        };
-
-        let applied_note_id = {
-            let mut store = state.knowledge_store.write().await;
-            let mut optimizer = state.vault_optimizer.write().await;
-            optimizer
-                .apply_pending(&mut store, *pending)
-                .expect("apply_pending should not error")
-                .expect("full_rewrite apply should report the written note id")
-        };
-
-        // The locks taken above are released by now (the block ended) —
-        // `commit_note_index_refresh` is called exactly as the worker calls
-        // it, only after releasing every optimizer-tick lock.
-        commit_note_index_refresh(&state, &applied_note_id)
-            .await
-            .expect("commit_note_index_refresh should succeed");
-
-        let search = state.search_service.read().await;
-        let results = search
-            .search(&created.title, 10)
-            .expect("search should not error");
-        let found = results
-            .iter()
-            .find(|r| r.note.id == created.id)
-            .expect("note should still be findable by its unchanged title");
-        assert!(
-            found.note.tags.contains(&expected_tag),
-            "expected the optimizer's full_rewrite tag '{}' to be visible in \
-             search results without any manual reindex, got tags: {:?}",
-            expected_tag,
-            found.note.tags
-        );
-    }
-
     /// `commit_note_delete` is the symmetric counterpart to
     /// `commit_note_write`: a note removed from the vault must stop being
     /// findable via search immediately, without a manual reindex.
@@ -1080,16 +720,6 @@ mod commit_note_write_tests {
         commit_note_write(&state, "note-0", "warmup")
             .await
             .expect("warmup");
-        let queue_size = || async {
-            state
-                .vault_optimizer
-                .read()
-                .await
-                .status(&UserSettings::default())
-                .queue_size
-        };
-        // Per-save path enqueues only the written note (no whole-vault bootstrap).
-        assert_eq!(queue_size().await, 1);
         assert_eq!(
             state.graph_index.read().await.get_backlinks("note-1")[0].id,
             "note-0"

@@ -10,13 +10,6 @@ const api = vi.hoisted(() => ({
   importApi: {
     preview: vi.fn(),
     apply: vi.fn()
-  },
-  zettelkasten: {
-    discoverLinks: vi.fn(),
-    applyLinks: vi.fn()
-  },
-  notes: {
-    get: vi.fn()
   }
 }))
 

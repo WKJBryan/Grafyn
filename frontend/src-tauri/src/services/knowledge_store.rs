@@ -523,21 +523,6 @@ impl KnowledgeStore {
     }
 
     pub fn update_note(&mut self, id: &str, update: NoteUpdate) -> Result<Note> {
-        self.update_note_with_options(id, update, true)
-    }
-
-    /// Same as `update_note`, but when `bump_updated_at` is false the note's existing
-    /// `updated_at` is preserved instead of being stamped with `Utc::now()`. Used by
-    /// `update_note_preserving_timestamp` (below) for the boot-time schema backfill
-    /// (`markdown_migration::backfill_legacy_grafyn_notes`), so a purely administrative
-    /// write (schema_version/migration_source bookkeeping) doesn't skew recency-based
-    /// ranking on every app launch.
-    fn update_note_with_options(
-        &mut self,
-        id: &str,
-        update: NoteUpdate,
-        bump_updated_at: bool,
-    ) -> Result<Note> {
         Self::validate_note_id(id)?;
         let mut note = self.get_note(id)?;
         let old_path = self.note_path(id)?;
@@ -607,9 +592,7 @@ impl KnowledgeStore {
             note.frontmatter_raw_fallback = None;
         }
 
-        if bump_updated_at {
-            note.updated_at = Utc::now();
-        }
+        note.updated_at = Utc::now();
         note.wikilinks = self.extract_wikilinks(&note.content);
         note.parsed_links = self.extract_links(&note.content, &note.relative_path);
 
@@ -628,16 +611,6 @@ impl KnowledgeStore {
         self.get_note(&note.id)
     }
 
-    /// Administrative variant of `update_note` that preserves the note's existing
-    /// `updated_at` timestamp. See `backfill_legacy_grafyn_notes` for the motivating
-    /// case: schema/provenance bookkeeping writes should not bump recency ranking.
-    pub(crate) fn update_note_preserving_timestamp(
-        &mut self,
-        id: &str,
-        update: NoteUpdate,
-    ) -> Result<Note> {
-        self.update_note_with_options(id, update, false)
-    }
 
     pub fn delete_note(&mut self, id: &str) -> Result<()> {
         Self::validate_note_id(id)?;

@@ -21,8 +21,6 @@ use crate::mcp_tools::{GrafynMcpServer, GrafynMcpServerDeps};
 use crate::services::chunk_index::ChunkIndex;
 use crate::services::graph_index::GraphIndex;
 use crate::services::knowledge_store::KnowledgeStore;
-use crate::services::memory::MemoryService;
-use crate::services::priority::PriorityScoringService;
 use crate::services::retrieval::RetrievalService;
 use crate::services::search::SearchService;
 use crate::services::settings::SettingsService;
@@ -113,8 +111,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         graph_index.stats().total_links
     );
 
-    let memory_service = MemoryService::new();
-    let priority_service = PriorityScoringService::new(data_path.clone());
     let retrieval_service = RetrievalService::new(data_path.clone());
 
     // Try to open chunk index (read-only — Tauri app may hold the writer lock)
@@ -137,10 +133,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         knowledge_store: Arc::new(RwLock::new(knowledge_store)),
         search_service: Arc::new(RwLock::new(search_service)),
         graph_index: Arc::new(RwLock::new(graph_index)),
-        memory_service: Arc::new(RwLock::new(memory_service)),
         chunk_index,
         retrieval_service: Arc::new(RwLock::new(retrieval_service)),
-        priority_service: Arc::new(RwLock::new(priority_service)),
         vault_path,
     });
 
