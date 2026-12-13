@@ -9,9 +9,7 @@ use crate::services::graph_index::GraphIndex;
 use crate::services::import;
 use crate::services::index_commit;
 use crate::services::knowledge_store::KnowledgeStore;
-use crate::services::memory::MemoryService;
-use crate::services::priority::PriorityScoringService;
-use crate::services::retrieval::{retain_resolvable_chunks, RetrievalService};
+use crate::services::retrieval::{retain_resolvable_chunks, RecallResult, RetrievalService};
 use crate::services::search::SearchService;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
@@ -34,10 +32,8 @@ pub struct GrafynMcpServer {
     pub knowledge_store: Arc<RwLock<KnowledgeStore>>,
     pub search_service: Arc<RwLock<SearchService>>,
     pub graph_index: Arc<RwLock<GraphIndex>>,
-    pub memory_service: Arc<RwLock<MemoryService>>,
     pub chunk_index: Option<Arc<RwLock<ChunkIndex>>>,
     pub retrieval_service: Arc<RwLock<RetrievalService>>,
-    pub priority_service: Arc<RwLock<PriorityScoringService>>,
     vault_path: PathBuf,
     /// Latest vault mtime this process has loaded; another process writing
     /// the vault moves it and triggers a cache + graph refresh.
@@ -344,10 +340,8 @@ pub struct GrafynMcpServerDeps {
     pub knowledge_store: Arc<RwLock<KnowledgeStore>>,
     pub search_service: Arc<RwLock<SearchService>>,
     pub graph_index: Arc<RwLock<GraphIndex>>,
-    pub memory_service: Arc<RwLock<MemoryService>>,
     pub chunk_index: Option<Arc<RwLock<ChunkIndex>>>,
     pub retrieval_service: Arc<RwLock<RetrievalService>>,
-    pub priority_service: Arc<RwLock<PriorityScoringService>>,
     pub vault_path: PathBuf,
 }
 
@@ -358,10 +352,8 @@ impl GrafynMcpServer {
             knowledge_store,
             search_service,
             graph_index,
-            memory_service,
             chunk_index,
             retrieval_service,
-            priority_service,
             vault_path,
         } = deps;
         let vault_stamp = Arc::new(Mutex::new(latest_vault_mtime(&vault_path)));
@@ -369,10 +361,8 @@ impl GrafynMcpServer {
             knowledge_store,
             search_service,
             graph_index,
-            memory_service,
             chunk_index,
             retrieval_service,
-            priority_service,
             vault_path,
             vault_stamp,
             last_probe: Arc::new(Mutex::new(None)),
@@ -818,13 +808,11 @@ impl GrafynMcpServer {
         if let (Some(budget), Some(chunk_index)) = (params.token_budget, &self.chunk_index) {
             let chunk_index = chunk_index.read().await;
             let graph = self.graph_index.read().await;
-            let priority = self.priority_service.read().await;
             let retrieval = self.retrieval_service.read().await;
 
             match retrieval.retrieve_chunks(
                 &chunk_index,
                 &graph,
-                &priority,
                 &params.query,
                 budget,
                 &params.context_note_ids,
@@ -848,21 +836,22 @@ impl GrafynMcpServer {
                 Err(e) => err_result(format!("Chunk recall failed: {}", e)),
             }
         } else {
-            // Note-level recall (original behavior)
+            // Note-level recall: same retrieval pipeline as the app
             let search = self.search_service.read().await;
             let graph = self.graph_index.read().await;
-            let memory = self.memory_service.read().await;
+            let retrieval = self.retrieval_service.read().await;
 
-            match memory.recall_relevant(
+            match retrieval.retrieve(
                 &search,
                 &graph,
                 &params.query,
-                &params.context_note_ids,
                 params.limit.max(1),
+                &params.context_note_ids,
             ) {
                 Ok(results) => {
                     let response: Vec<serde_json::Value> = results
                         .into_iter()
+                        .map(RecallResult::from)
                         .map(|r| {
                             serde_json::json!({
                                 "note_id": r.note_id,
@@ -897,13 +886,11 @@ impl GrafynMcpServer {
 
         let chunk_index = chunk_index.read().await;
         let graph = self.graph_index.read().await;
-        let priority = self.priority_service.read().await;
         let retrieval = self.retrieval_service.read().await;
 
         match retrieval.retrieve_chunks(
             &chunk_index,
             &graph,
-            &priority,
             &params.query,
             params.token_budget,
             &params.context_note_ids,

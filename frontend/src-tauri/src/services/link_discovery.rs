@@ -1267,13 +1267,11 @@ pub async fn discover_for_note(
     let note_results = {
         let search = state.search_service.read().await;
         let graph = state.graph_index.read().await;
-        let priority = state.priority_service.read().await;
         let retrieval = state.retrieval_service.read().await;
         retrieval
             .retrieve(
                 &search,
                 &graph,
-                &priority,
                 &query,
                 MAX_LOCAL_CANDIDATES,
                 &[note_id.to_string()],
@@ -1284,13 +1282,11 @@ pub async fn discover_for_note(
     let chunk_results = {
         let chunks = state.chunk_index.read().await;
         let graph = state.graph_index.read().await;
-        let priority = state.priority_service.read().await;
         let retrieval = state.retrieval_service.read().await;
         retrieval
             .retrieve_chunks(
                 &chunks,
                 &graph,
-                &priority,
                 &query,
                 DEFAULT_CHUNK_LIMIT * 32,
                 &[note_id.to_string()],

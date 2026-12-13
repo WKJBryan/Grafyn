@@ -13,15 +13,6 @@
         <span class="stat-item">{{ stats.edges }} Edges</span>
       </div>
       <div class="toolbar-actions">
-        <button
-          v-if="showSettings"
-          class="btn btn-secondary btn-sm"
-          type="button"
-          :aria-pressed="showTimeline"
-          @click="toggleTimeline"
-        >
-          Time
-        </button>
         <div class="graph-legend">
           <span class="legend-item"><i class="legend-swatch explicit" />Explicit</span>
           <span class="legend-item"><i class="legend-swatch inferred" />Inferred</span>
@@ -48,20 +39,6 @@
       ref="canvas"
       class="graph-canvas"
     />
-    <PerspectiveTimeline
-      v-if="showTimeline"
-      :nodes="timelineNodes"
-      :source-note-id="focusedNodeId || ''"
-      @select-state="selectPerspectiveState"
-      @close="showTimeline = false; selectPerspectiveState(null)"
-    />
-    <p
-      v-if="hiddenPerspectiveSources"
-      class="graph-source-hint"
-      role="status"
-    >
-      {{ hiddenPerspectiveSources }} source note{{ hiddenPerspectiveSources === 1 ? '' : 's' }} unavailable in this view (filtered or deleted).
-    </p>
     
     <!-- Settings Panel -->
     <GraphSettings
@@ -117,7 +94,6 @@ import { drag as d3Drag } from 'd3-drag'
 import 'd3-transition'
 import { graph as graphApi } from '../api/client'
 import GraphSettings from './GraphSettings.vue'
-import PerspectiveTimeline from './PerspectiveTimeline.vue'
 import { useBootStore } from '@/stores/boot'
 
 const props = defineProps({
@@ -160,14 +136,6 @@ let canvasHeight = 600
 let currentZoomLevel = 1
 let lastDetailKey = ''
 let focusedNodeId = null
-const showTimeline = ref(false)
-const selectedPerspectiveState = ref(null)
-const timelineNodes = ref([])
-const hiddenPerspectiveSources = computed(() => {
-  const search = currentFilters.value.search.toLowerCase()
-  return selectedPerspectiveState.value?.source_note_ids
-    .filter(id => !timelineNodes.value.some(node => node.id === id && node.label.toLowerCase().includes(search))).length || 0
-})
 const savedPositions = new Map()
 
 // Graph data
@@ -274,7 +242,6 @@ function applyFilters() {
     
     return true
   }).map(d => ({ ...d }))
-  timelineNodes.value = nodes.filter(node => !isTopicHub(node))
   if (focusedNodeId && !nodes.some(node => node.id === focusedNodeId)) focusedNodeId = null
   
   // Filter links to only include visible nodes
@@ -423,16 +390,6 @@ function linkTouches(link, id) {
   return id && [link.source, link.target].some(end => (typeof end === 'object' ? end.id : end) === id)
 }
 
-function selectPerspectiveState(state) {
-  selectedPerspectiveState.value = state
-  updateGraphDetail()
-}
-
-function toggleTimeline() {
-  showTimeline.value = !showTimeline.value
-  if (!showTimeline.value) selectPerspectiveState(null)
-}
-
 function getNodeRadius(node) {
   const baseSize = currentDisplay.value.nodeSize
   const valFactor = Math.max(1, Math.min(3, (node.val || 1) * 0.5))
@@ -476,24 +433,21 @@ function updateGraphDetail() {
   if (!zoomGroup) return
   // Pan events do not change visibility. Avoid restyling the full SVG on pan.
   const detailKey = [currentZoomLevel.toFixed(2), currentDisplay.value.textFade,
-    focusedNodeId, selectedPerspectiveState.value?.id, currentFilters.value.search].join('|')
+    focusedNodeId, currentFilters.value.search].join('|')
   if (detailKey === lastDetailKey) return
   lastDetailKey = detailKey
   const start = 0.75 + currentDisplay.value.textFade / 100 * 0.7
   const detail = Math.max(0, Math.min(1, (currentZoomLevel - start) / 0.6))
-  const sources = new Set(selectedPerspectiveState.value?.source_note_ids || [])
   const isSearched = d => currentFilters.value.search &&
     d.label.toLowerCase().includes(currentFilters.value.search.toLowerCase())
   zoomGroup.selectAll('.graph-node-label')
-    .style('opacity', d => isTopicHub(d) || d.id === focusedNodeId || sources.has(d.id) || isSearched(d) ? 1 : detail)
-    .style('visibility', d => isTopicHub(d) || d.id === focusedNodeId || sources.has(d.id) || isSearched(d) || detail > 0 ? 'visible' : 'hidden')
-  zoomGroup.selectAll('.node-circle')
-    .style('opacity', d => sources.size && !sources.has(d.id) && !isTopicHub(d) ? 0.38 : 1)
+    .style('opacity', d => isTopicHub(d) || d.id === focusedNodeId || isSearched(d) ? 1 : detail)
+    .style('visibility', d => isTopicHub(d) || d.id === focusedNodeId || isSearched(d) || detail > 0 ? 'visible' : 'hidden')
   zoomGroup.selectAll('.links-group line')
-    .style('opacity', d => linkTouches(d, focusedNodeId) || [...sources].some(id => linkTouches(d, id)) ? 1 :
+    .style('opacity', d => linkTouches(d, focusedNodeId) ? 1 :
       d.edge_kind === 'topic_related' ? 0.8 : d.edge_kind === 'topic_membership' ? 0.12 + detail * 0.4 : detail * 0.6)
     .style('visibility', d => d.edge_kind === 'topic_related' || d.edge_kind === 'topic_membership' ||
-      linkTouches(d, focusedNodeId) || [...sources].some(id => linkTouches(d, id)) || detail > 0 ? 'visible' : 'hidden')
+      linkTouches(d, focusedNodeId) || detail > 0 ? 'visible' : 'hidden')
 }
 
 function updateDimensions() {
@@ -698,7 +652,6 @@ function resetZoom() {
   cursor: grabbing;
 }
 
-.graph-source-hint { position: absolute; bottom: 8px; left: 12px; z-index: 10; padding: 5px 8px; font-size: .75rem; color: var(--text-secondary); background: var(--bg-primary); border-radius: 4px; }
 
 .loading-overlay {
   position: absolute;

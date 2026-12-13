@@ -50,12 +50,6 @@ vi.mock('@/api/client', () => ({
   }
 }))
 
-vi.mock('@/composables/useGuide', () => ({
-  useGuide: () => ({
-    togglePanel: vi.fn()
-  })
-}))
-
 describe('CanvasView', () => {
   beforeEach(() => {
     vi.clearAllMocks()

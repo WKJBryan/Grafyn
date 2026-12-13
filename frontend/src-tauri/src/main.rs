@@ -13,17 +13,12 @@ use services::{
     graph_index::GraphIndex,
     knowledge_store::KnowledgeStore,
     link_discovery::LinkDiscoveryService,
-    markdown_migration::MarkdownMigrationService,
-    memory::MemoryService,
     ollama::OllamaService,
     openrouter::OpenRouterService,
-    priority::PriorityScoringService,
-    perspective_history::PerspectiveHistory,
     retrieval::RetrievalService,
     search::{is_writer_lock_busy, SearchService},
     settings::SettingsService,
     twin::TwinStore,
-    vault_optimizer::{OptimizerTick, VaultOptimizerService},
 };
 use std::sync::Arc;
 use std::time::Instant;
@@ -35,22 +30,16 @@ use tokio::sync::RwLock;
 pub struct AppState {
     pub knowledge_store: Arc<RwLock<KnowledgeStore>>,
     pub graph_index: Arc<RwLock<GraphIndex>>,
-    pub perspective_history: Arc<RwLock<PerspectiveHistory>>,
     pub search_service: Arc<RwLock<SearchService>>,
     pub canvas_store: Arc<RwLock<CanvasStore>>,
     pub openrouter: Arc<RwLock<OpenRouterService>>,
     pub ollama: Arc<RwLock<OllamaService>>,
     pub feedback_service: Arc<RwLock<FeedbackService>>,
     pub settings_service: Arc<RwLock<SettingsService>>,
-    pub priority_service: Arc<RwLock<PriorityScoringService>>,
     pub retrieval_service: Arc<RwLock<RetrievalService>>,
     pub chunk_index: Arc<RwLock<ChunkIndex>>,
     pub link_discovery: Arc<RwLock<LinkDiscoveryService>>,
-    pub markdown_migration: Arc<RwLock<MarkdownMigrationService>>,
-    pub vault_optimizer: Arc<RwLock<VaultOptimizerService>>,
     pub twin_store: Arc<RwLock<TwinStore>>,
-    /// MemoryService is stateless — no lock needed, just Arc for shared ownership
-    pub memory_service: Arc<MemoryService>,
     pub boot_state: Arc<RwLock<BootStatus>>,
 }
 
@@ -154,7 +143,6 @@ fn main() {
             // Initialize services
             let knowledge_store = KnowledgeStore::new(vault_path.clone(), data_path.clone());
             let graph_index = GraphIndex::new();
-            let perspective_history = PerspectiveHistory::new(data_path.join("perspectives").join("states"));
             let search_service = open_index(
                 "search index",
                 &data_path.join("search_index"),
@@ -181,39 +169,29 @@ fn main() {
             let openrouter = OpenRouterService::new(api_key);
             let ollama = OllamaService::new(settings_service.get().ollama_base_url.clone());
 
-            // Initialize priority scoring service
-            let priority_service = PriorityScoringService::new(data_path.clone());
-
             // Initialize retrieval service
             let retrieval_service = RetrievalService::new(data_path.clone());
             let link_discovery = LinkDiscoveryService::new(data_path.clone());
-            let markdown_migration = MarkdownMigrationService::new(data_path.clone());
-            let vault_optimizer = VaultOptimizerService::new(data_path.clone());
 
             // Initialize feedback service using runtime environment only.
             // Release builds must not embed repository credentials.
             let feedback_service = FeedbackService::new(data_path.join("feedback"));
             let boot_state = Arc::new(RwLock::new(BootStatus::default()));
 
-            // Create app state (MemoryService is stateless — no RwLock needed)
+            // Create app state
             let state = AppState {
                 knowledge_store: Arc::new(RwLock::new(knowledge_store)),
                 graph_index: Arc::new(RwLock::new(graph_index)),
-                perspective_history: Arc::new(RwLock::new(perspective_history)),
                 search_service: Arc::new(RwLock::new(search_service)),
                 canvas_store: Arc::new(RwLock::new(canvas_store)),
                 openrouter: Arc::new(RwLock::new(openrouter)),
                 ollama: Arc::new(RwLock::new(ollama)),
                 feedback_service: Arc::new(RwLock::new(feedback_service)),
                 settings_service: Arc::new(RwLock::new(settings_service)),
-                priority_service: Arc::new(RwLock::new(priority_service)),
                 retrieval_service: Arc::new(RwLock::new(retrieval_service)),
                 chunk_index: Arc::new(RwLock::new(chunk_index)),
                 link_discovery: Arc::new(RwLock::new(link_discovery)),
-                markdown_migration: Arc::new(RwLock::new(markdown_migration)),
-                vault_optimizer: Arc::new(RwLock::new(vault_optimizer)),
                 twin_store: Arc::new(RwLock::new(twin_store)),
-                memory_service: Arc::new(MemoryService::new()),
                 boot_state,
             };
 
@@ -225,7 +203,6 @@ fn main() {
                 match warm_start_services(app_handle.clone(), state.clone()).await {
                     Ok(()) => {
                         start_link_discovery_worker(state.clone());
-                        start_vault_optimizer_worker(state.clone());
                     }
                     Err(error) => {
                         publish_boot_status(
@@ -258,8 +235,6 @@ fn main() {
             commands::graph::get_neighbors,
             commands::graph::get_unlinked,
             commands::graph::get_full_graph,
-            commands::graph::list_perspective_states,
-            commands::graph::record_perspective_state,
             commands::graph::rebuild_graph,
             // Canvas commands
             commands::canvas::list_sessions,
@@ -327,35 +302,14 @@ fn main() {
             commands::settings::get_openrouter_status,
             commands::settings::get_ollama_status,
             commands::settings::list_ollama_models,
-            // Migration + optimizer commands
-            commands::migration::preview_markdown_migration,
-            commands::migration::apply_markdown_migration,
-            commands::migration::get_markdown_migration_status,
-            commands::migration::rollback_markdown_migration,
-            commands::migration::get_vault_optimizer_status,
-            commands::migration::update_vault_optimizer_settings,
-            commands::migration::list_vault_optimizer_decisions,
-            commands::migration::get_vault_optimizer_inbox,
-            commands::migration::rollback_vault_optimizer_change,
             // Distill commands
             commands::distill::distill_note,
             commands::distill::normalize_tags,
             // MCP commands
             commands::mcp::get_mcp_status,
             commands::mcp::get_mcp_config_snippet,
-            // Memory commands
-            commands::memory::recall_relevant,
-            commands::memory::find_contradictions,
-            commands::memory::extract_claims,
-            // Priority commands
-            commands::priority::get_priority_settings,
-            commands::priority::update_priority_settings,
-            commands::priority::reset_priority_settings,
             // Zettelkasten commands
-            commands::zettelkasten::discover_links,
             commands::zettelkasten::apply_links,
-            commands::zettelkasten::create_link,
-            commands::zettelkasten::get_link_types,
             commands::zettelkasten::list_link_suggestion_queue,
             commands::zettelkasten::dismiss_link_suggestion,
             commands::zettelkasten::get_link_discovery_status,
@@ -365,6 +319,8 @@ fn main() {
             commands::import::get_supported_formats,
             // Retrieval commands
             commands::retrieval::retrieve_relevant,
+            commands::retrieval::recall_relevant,
+            commands::retrieval::find_contradictions,
             commands::retrieval::get_retrieval_config,
             commands::retrieval::update_retrieval_config,
         ])
@@ -385,14 +341,6 @@ async fn warm_start_services(app_handle: tauri::AppHandle, state: AppState) -> R
         BootStatus::new("opening_store", "Loading notes from your vault"),
     )
     .await;
-
-    {
-        let migration = state.markdown_migration.read().await;
-        let mut store = state.knowledge_store.write().await;
-        migration
-            .backfill_legacy_grafyn_notes(&mut store)
-            .map_err(|error| error.to_string())?;
-    }
 
     let full_notes = crate::commands::sync_topic_hubs(&state).await?;
 
@@ -435,11 +383,6 @@ async fn warm_start_services(app_handle: tauri::AppHandle, state: AppState) -> R
         if let Err(e) = chunks.reindex_all(&full_notes) {
             log::error!("Failed to build chunk index: {}", e);
         }
-    }
-
-    {
-        let mut optimizer = state.vault_optimizer.write().await;
-        optimizer.bootstrap(&full_notes);
     }
 
     publish_boot_phase(
@@ -518,76 +461,6 @@ fn start_link_discovery_worker(state: AppState) {
                         error
                     );
                     discovery.complete_background_job(&job.note_id, Some("stale"));
-                }
-            }
-        }
-    });
-}
-
-fn start_vault_optimizer_worker(state: AppState) {
-    tauri::async_runtime::spawn(async move {
-        loop {
-            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-
-            let settings = {
-                let settings = state.settings_service.read().await;
-                settings.get().clone()
-            };
-
-            // Lock order: knowledge_store before vault_optimizer (see
-            // commands/mod.rs doc comment). `prepare_next` only needs *read*
-            // access to the vault — it resolves the sidecar_first write path
-            // (and every no-op/error/cap-deferred case) entirely under a read
-            // lock, so LLM/network work (once added) and disk I/O here never
-            // block other note/search/canvas commands that need
-            // `knowledge_store.write()`.
-            let tick = {
-                let store = state.knowledge_store.read().await;
-                let mut optimizer = state.vault_optimizer.write().await;
-                optimizer.prepare_next(&store, &settings)
-            };
-
-            // Whichever branch below reindexes a note, it does so only AFTER
-            // the block that produced `applied_note_id` has ended and its
-            // `knowledge_store`/`vault_optimizer` guards have dropped —
-            // `commit_note_index_refresh` reacquires `knowledge_store` itself
-            // (see its doc comment in `commands/mod.rs` for why this can't
-            // just be a call to `commit_note_write`).
-            let applied_note_id = match tick {
-                Ok(OptimizerTick::Idle) => None,
-                Ok(OptimizerTick::Applied(note_id)) => Some(note_id),
-                Ok(OptimizerTick::Pending(pending)) => {
-                    // Only non-`sidecar_first` edit modes reach here, and only
-                    // for the narrow `update_note` write itself — acquire the
-                    // write lock just for this, in the same canonical order.
-                    let result = {
-                        let mut store = state.knowledge_store.write().await;
-                        let mut optimizer = state.vault_optimizer.write().await;
-                        optimizer.apply_pending(&mut store, *pending)
-                    };
-                    match result {
-                        Ok(applied_note_id) => applied_note_id,
-                        Err(error) => {
-                            log::warn!("Background vault optimizer failed to apply: {}", error);
-                            None
-                        }
-                    }
-                }
-                Err(error) => {
-                    log::warn!("Background vault optimizer failed to prepare: {}", error);
-                    None
-                }
-            };
-
-            if let Some(note_id) = applied_note_id {
-                if let Err(error) =
-                    crate::commands::commit_note_index_refresh(&state, &note_id).await
-                {
-                    log::warn!(
-                        "Background vault optimizer failed to reindex note '{}': {}",
-                        note_id,
-                        error
-                    );
                 }
             }
         }

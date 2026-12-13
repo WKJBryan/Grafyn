@@ -71,33 +71,12 @@ pub struct UserSettings {
     #[serde(default)]
     pub background_link_discovery_llm_enabled: bool,
 
-    /// Whether the continuous vault optimizer is enabled
-    #[serde(default = "default_background_vault_optimizer_enabled")]
-    pub background_vault_optimizer_enabled: bool,
 
-    /// Whether the vault optimizer may use LLM refinement when budget allows
-    #[serde(default)]
-    pub background_vault_optimizer_llm_enabled: bool,
 
-    /// Soft monthly LLM budget for optimizer work, in USD whole dollars
-    #[serde(default = "default_background_vault_optimizer_budget_monthly")]
-    pub background_vault_optimizer_budget_monthly: u32,
 
-    /// Maximum number of optimizer-authored note writes per day
-    #[serde(default = "default_background_vault_optimizer_max_daily_writes")]
-    pub background_vault_optimizer_max_daily_writes: u32,
 
-    /// Write mode for optimizer-authored note edits
-    #[serde(default = "default_background_vault_optimizer_edit_mode")]
-    pub background_vault_optimizer_edit_mode: String,
 
-    /// Whether the vault-local program.md policy file is active
-    #[serde(default = "default_background_vault_optimizer_program_enabled")]
-    pub background_vault_optimizer_program_enabled: bool,
 
-    /// Path to the vault-local optimizer program file relative to the vault root
-    #[serde(default = "default_vault_optimizer_program_path")]
-    pub vault_optimizer_program_path: String,
 
     /// Saved model presets for canvas prompts
     #[serde(default = "default_canvas_model_presets")]
@@ -132,30 +111,6 @@ fn default_background_link_discovery_enabled() -> bool {
     true
 }
 
-fn default_background_vault_optimizer_enabled() -> bool {
-    true
-}
-
-fn default_background_vault_optimizer_budget_monthly() -> u32 {
-    0
-}
-
-fn default_background_vault_optimizer_max_daily_writes() -> u32 {
-    25
-}
-
-fn default_background_vault_optimizer_edit_mode() -> String {
-    "sidecar_first".to_string()
-}
-
-fn default_background_vault_optimizer_program_enabled() -> bool {
-    true
-}
-
-fn default_vault_optimizer_program_path() -> String {
-    "_grafyn/program.md".to_string()
-}
-
 fn default_canvas_compact_token_threshold() -> usize {
     32_000
 }
@@ -180,16 +135,6 @@ impl Default for UserSettings {
             twin_shadow_predictions_enabled: false,
             background_link_discovery_enabled: default_background_link_discovery_enabled(),
             background_link_discovery_llm_enabled: false,
-            background_vault_optimizer_enabled: default_background_vault_optimizer_enabled(),
-            background_vault_optimizer_llm_enabled: false,
-            background_vault_optimizer_budget_monthly:
-                default_background_vault_optimizer_budget_monthly(),
-            background_vault_optimizer_max_daily_writes:
-                default_background_vault_optimizer_max_daily_writes(),
-            background_vault_optimizer_edit_mode: default_background_vault_optimizer_edit_mode(),
-            background_vault_optimizer_program_enabled:
-                default_background_vault_optimizer_program_enabled(),
-            vault_optimizer_program_path: default_vault_optimizer_program_path(),
             canvas_model_presets: default_canvas_model_presets(),
             canvas_compact_token_threshold: default_canvas_compact_token_threshold(),
         }
@@ -270,13 +215,6 @@ pub struct SettingsUpdate {
     pub twin_shadow_predictions_enabled: Option<bool>,
     pub background_link_discovery_enabled: Option<bool>,
     pub background_link_discovery_llm_enabled: Option<bool>,
-    pub background_vault_optimizer_enabled: Option<bool>,
-    pub background_vault_optimizer_llm_enabled: Option<bool>,
-    pub background_vault_optimizer_budget_monthly: Option<u32>,
-    pub background_vault_optimizer_max_daily_writes: Option<u32>,
-    pub background_vault_optimizer_edit_mode: Option<String>,
-    pub background_vault_optimizer_program_enabled: Option<bool>,
-    pub vault_optimizer_program_path: Option<String>,
     pub canvas_model_presets: Option<Vec<CanvasModelPreset>>,
     pub canvas_compact_token_threshold: Option<usize>,
 }
@@ -298,13 +236,6 @@ pub struct SettingsStatus {
     pub twin_shadow_predictions_enabled: bool,
     pub background_link_discovery_enabled: bool,
     pub background_link_discovery_llm_enabled: bool,
-    pub background_vault_optimizer_enabled: bool,
-    pub background_vault_optimizer_llm_enabled: bool,
-    pub background_vault_optimizer_budget_monthly: u32,
-    pub background_vault_optimizer_max_daily_writes: u32,
-    pub background_vault_optimizer_edit_mode: String,
-    pub background_vault_optimizer_program_enabled: bool,
-    pub vault_optimizer_program_path: String,
     pub canvas_model_presets: Vec<CanvasModelPreset>,
     pub canvas_compact_token_threshold: usize,
 }
@@ -326,18 +257,6 @@ impl From<&UserSettings> for SettingsStatus {
             twin_shadow_predictions_enabled: settings.twin_shadow_predictions_enabled,
             background_link_discovery_enabled: settings.background_link_discovery_enabled,
             background_link_discovery_llm_enabled: settings.background_link_discovery_llm_enabled,
-            background_vault_optimizer_enabled: settings.background_vault_optimizer_enabled,
-            background_vault_optimizer_llm_enabled: settings.background_vault_optimizer_llm_enabled,
-            background_vault_optimizer_budget_monthly: settings
-                .background_vault_optimizer_budget_monthly,
-            background_vault_optimizer_max_daily_writes: settings
-                .background_vault_optimizer_max_daily_writes,
-            background_vault_optimizer_edit_mode: settings
-                .background_vault_optimizer_edit_mode
-                .clone(),
-            background_vault_optimizer_program_enabled: settings
-                .background_vault_optimizer_program_enabled,
-            vault_optimizer_program_path: settings.vault_optimizer_program_path.clone(),
             canvas_model_presets: settings.canvas_model_presets.clone(),
             canvas_compact_token_threshold: settings.canvas_compact_token_threshold,
         }
@@ -357,14 +276,6 @@ mod tests {
         assert!(settings.ollama_model.is_empty());
         assert!(settings.background_link_discovery_enabled);
         assert!(!settings.background_link_discovery_llm_enabled);
-        assert!(settings.background_vault_optimizer_enabled);
-        assert!(!settings.background_vault_optimizer_llm_enabled);
-        assert_eq!(settings.background_vault_optimizer_budget_monthly, 0);
-        assert_eq!(
-            settings.background_vault_optimizer_edit_mode,
-            "sidecar_first"
-        );
-        assert_eq!(settings.vault_optimizer_program_path, "_grafyn/program.md");
         assert_eq!(settings.canvas_compact_token_threshold, 32_000);
         assert!(!settings.twin_shadow_predictions_enabled);
     }
@@ -410,13 +321,24 @@ mod tests {
         assert_eq!(settings.llm_model, "openai/gpt-4o");
         assert!(settings.background_link_discovery_enabled);
         assert!(!settings.background_link_discovery_llm_enabled);
-        assert!(settings.background_vault_optimizer_enabled);
-        assert!(!settings.background_vault_optimizer_llm_enabled);
-        assert_eq!(settings.background_vault_optimizer_budget_monthly, 0);
         assert_eq!(settings.twin_llm_provider, "openrouter");
         assert_eq!(settings.ollama_base_url, "http://localhost:11434");
         assert!(settings.ollama_model.is_empty());
         assert!(!settings.twin_shadow_predictions_enabled);
+    }
+
+    #[test]
+    fn settings_with_removed_vault_optimizer_fields_still_deserialize() {
+        let json = r#"{
+            "vault_path": "C:\\Vault",
+            "setup_completed": true,
+            "background_vault_optimizer_enabled": true,
+            "background_vault_optimizer_edit_mode": "sidecar_first",
+            "vault_optimizer_program_path": "_grafyn/program.md"
+        }"#;
+        let settings: UserSettings =
+            serde_json::from_str(json).expect("legacy settings should deserialize");
+        assert_eq!(settings.vault_path.as_deref(), Some("C:\\Vault"));
     }
 
     #[test]

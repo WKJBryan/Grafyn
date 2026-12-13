@@ -11,21 +11,11 @@
         >
       </div>
       <div class="editor-actions">
-        <button
-          v-if="note.id"
-          class="btn btn-secondary"
-          data-guide="discover-links-btn"
-          :disabled="isDiscovering"
-          title="Discover potential links to other notes"
-          @click="handleDiscoverLinks"
-        >
-          {{ isDiscovering ? '⏳ Discovering...' : 'Discover Links' }}
-        </button>
         <select
           v-if="canDistill"
           v-model="distillMode"
           class="distill-mode-select"
-          title="Method for distill and link discovery"
+          title="Method for distill"
         >
           <option value="algorithm">
             Algorithm
@@ -125,23 +115,6 @@
       {{ distillMessage }}
     </div>
 
-    <!-- Link Candidate Modal -->
-    <LinkCandidateModal
-      v-if="showLinkModal"
-      :note-id="note.id"
-      :candidates="linkCandidates"
-      :exploratory-candidates="exploratoryLinkCandidates"
-      :topic-hub-candidates="topicHubCandidates"
-      :loading="isDiscovering"
-      :error="linkError"
-      :cached-at="linkCachedAt"
-      :is-stale="linkIsStale"
-      :source="linkSource"
-      @close="showLinkModal = false"
-      @retry="handleDiscoverLinks"
-      @applied="handleLinksApplied"
-      @dismissed="handleSuggestionDismissed"
-    />
   </div>
 </template>
 
@@ -149,9 +122,8 @@
 import { ref, computed, watch } from 'vue'
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
-import { notes, zettelkasten } from '@/api/client'
+import { notes } from '@/api/client'
 import { useToast } from '@/composables/useToast'
-import LinkCandidateModal from './LinkCandidateModal.vue'
 
 const props = defineProps({
   note: {
@@ -170,15 +142,6 @@ const tagsInput = ref(props.note.tags ? props.note.tags.join(', ') : '')
 const isDistilling = ref(false)
 const distillMessage = ref('')
 const distillMode = ref('algorithm')
-const showLinkModal = ref(false)
-const isDiscovering = ref(false)
-const linkCandidates = ref([])
-const exploratoryLinkCandidates = ref([])
-const topicHubCandidates = ref([])
-const linkError = ref(null)
-const linkCachedAt = ref(null)
-const linkIsStale = ref(false)
-const linkSource = ref('')
 
 // Computed: can distill if status is evidence, has canvas-export tag, or source is mcp
 const canDistill = computed(() => {
@@ -320,49 +283,6 @@ async function handleDistill() {
   } finally {
     isDistilling.value = false
   }
-}
-
-async function handleDiscoverLinks() {
-  if (isDiscovering.value || !props.note.id) return
-
-  isDiscovering.value = true
-  linkError.value = null
-  linkCandidates.value = []
-  exploratoryLinkCandidates.value = []
-  topicHubCandidates.value = []
-  showLinkModal.value = true
-
-  try {
-    const result = await zettelkasten.discoverLinks(props.note.id, distillMode.value)
-    linkCandidates.value = result.links || []
-    exploratoryLinkCandidates.value = result.exploratory_links || []
-    topicHubCandidates.value = result.topic_hubs || []
-    linkCachedAt.value = result.cached_at || null
-    linkIsStale.value = Boolean(result.is_stale)
-    linkSource.value = result.source || ''
-  } catch (e) {
-    console.error('Link discovery failed:', e)
-    linkError.value = e.response?.data?.detail || e.message || e.toString() || 'Link discovery failed'
-  } finally {
-    isDiscovering.value = false
-  }
-}
-
-function handleLinksApplied() {
-  showLinkModal.value = false
-  linkCandidates.value = []
-  exploratoryLinkCandidates.value = []
-  topicHubCandidates.value = []
-  linkCachedAt.value = null
-  linkIsStale.value = false
-  linkSource.value = ''
-}
-
-function handleSuggestionDismissed(targetId) {
-  linkCandidates.value = linkCandidates.value.filter(candidate => candidate.target_id !== targetId)
-  exploratoryLinkCandidates.value = exploratoryLinkCandidates.value.filter(
-    candidate => candidate.target_id !== targetId
-  )
 }
 </script>
 

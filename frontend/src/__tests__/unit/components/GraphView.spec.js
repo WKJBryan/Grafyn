@@ -342,7 +342,6 @@ describe('GraphView', () => {
     const overview = labelVisibility()
     expect(overview({ id: '2', node_kind: 'topic_hub' })).toBe('visible')
     expect(overview({ id: '1', node_kind: 'note' })).toBe('hidden')
-    expect(circleSelection.style).toHaveBeenCalled()
     const overviewEdges = linkSelection.style.mock.calls.filter(([key]) => key === 'visibility').at(-1)[1]
     expect(overviewEdges({ source: '1', target: '2', edge_kind: 'note_link' })).toBe('hidden')
 
@@ -350,50 +349,5 @@ describe('GraphView', () => {
     expect(labelVisibility()({ id: '1', node_kind: 'note' })).toBe('visible')
     const detailedEdges = linkSelection.style.mock.calls.filter(([key]) => key === 'visibility').at(-1)[1]
     expect(detailedEdges({ source: '1', target: '2', edge_kind: 'note_link' })).toBe('visible')
-  })
-
-  it('shows the sourced perspective lineage at the selected time slice', async () => {
-    const initial = { id: 's1', perspective_id: 'p1', title: 'Design', statement: 'Optimise first',
-      change_kind: 'initial', reason: 'Early view', source_note_ids: ['1'], previous_state_id: null,
-      effective_at: '2025-01-01T12:00:00Z' }
-    const revised = { ...initial, id: 's2', statement: 'Explore first', change_kind: 'revised',
-      previous_state_id: 's1', effective_at: '2026-01-01T12:00:00Z' }
-    vi.spyOn(apiClient.graph, 'perspectiveStates').mockResolvedValue([initial, revised])
-    wrapper = mount(GraphView)
-    await flushPromises()
-    await wrapper.find('button[aria-pressed="false"]').trigger('click')
-    await flushPromises()
-    expect(wrapper.find('.lineage').text()).toContain('Explore first')
-    expect(wrapper.find('.lineage').text()).toContain('Optimise first')
-    expect(wrapper.find('input[aria-label="Time slice"]').exists()).toBe(true)
-    await wrapper.find('input[aria-label="Time slice"]').setValue('0')
-    expect(wrapper.find('.lineage').text()).toContain('Optimise first')
-    expect(wrapper.find('.lineage').text()).not.toContain('Explore first')
-    const labelVisibility = labelSelection.style.mock.calls.filter(([key]) => key === 'visibility').at(-1)[1]
-    expect(labelVisibility({ id: '1', node_kind: 'note' })).toBe('visible')
-  })
-
-  it('records an explicit next state linked to its parent and selected source note', async () => {
-    const initial = { id: 's1', perspective_id: 'p1', title: 'Design', statement: 'Optimise first',
-      change_kind: 'initial', reason: 'Early view', source_note_ids: ['1'], previous_state_id: null,
-      effective_at: '2025-01-01T12:00:00Z' }
-    vi.spyOn(apiClient.graph, 'perspectiveStates').mockResolvedValue([initial])
-    const save = vi.spyOn(apiClient.graph, 'recordPerspectiveState').mockResolvedValue({
-      ...initial, id: 's2', statement: 'Explore first', previous_state_id: 's1', change_kind: 'revised',
-      effective_at: '2026-09-24T12:00:00Z'
-    })
-    wrapper = mount(GraphView)
-    await flushPromises()
-    await wrapper.find('button[aria-pressed="false"]').trigger('click')
-    await flushPromises()
-    await wrapper.find('select[required]').setValue('1')
-    await wrapper.find('textarea[required]').setValue('Explore first')
-    await wrapper.find('form').trigger('submit')
-    await flushPromises()
-    expect(save).toHaveBeenCalledWith(expect.objectContaining({
-      perspective_id: 'p1', previous_state_id: 's1', source_note_ids: ['1'],
-      statement: 'Explore first', change_kind: 'revised'
-    }))
-    expect(wrapper.find('.lineage').text()).toContain('Explore first')
   })
 })

@@ -15,8 +15,7 @@ pub async fn search_notes(
     let mut results = search.search(&query, limit).map_err(|e| e.to_string())?;
 
     // Apply priority scoring (recency, status, tag boosts)
-    let priority = state.priority_service.read().await;
-    priority.score_results(&mut results);
+    state.retrieval_service.read().await.score_results(&mut results);
 
     Ok(results)
 }
@@ -55,13 +54,11 @@ pub async fn find_similar(
     // Use retrieval pipeline with the source note as context
     let search = state.search_service.read().await;
     let graph = state.graph_index.read().await;
-    let priority = state.priority_service.read().await;
     let retrieval = state.retrieval_service.read().await;
 
     let results = retrieval.retrieve(
         &search,
         &graph,
-        &priority,
         &query_str,
         limit + 1,
         &[note_id.clone()],
