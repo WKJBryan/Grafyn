@@ -212,6 +212,86 @@ describe('Canvas Store', () => {
     }))
   })
 
+  it('tracks the speaker and moderator through a turn-taking debate', async () => {
+    let streamHandler
+    listenMock.mockImplementation(async (_eventName, handler) => {
+      streamHandler = handler
+      return unlistenMock
+    })
+    vi.spyOn(apiClient.canvas, 'get').mockResolvedValue({
+      id: 'session-1',
+      prompt_tiles: [],
+      debates: [{ id: 'debate-1', reasoning_effort: 'none', status: 'completed' }]
+    })
+    vi.spyOn(apiClient.canvas, 'startDebate').mockResolvedValue('debate-1')
+
+    const store = useCanvasStore()
+    store.currentSession = { id: 'session-1', prompt_tiles: [], debates: [] }
+    const emit = (payload) => streamHandler({ payload: { session_id: 'session-1', debate_id: 'debate-1', ...payload } })
+
+    const running = store.startDebate(['tile-1'], ['a/one', 'b/two'])
+    await flushPromises()
+
+    emit({ type: 'debate_created', debate: { id: 'debate-1', rounds: [], position: { x: 1, y: 2 } } })
+    emit({ type: 'debate_moderating', round_number: 0 })
+    expect(store.debateStreamingContent['debate-1'].moderating).toBe(true)
+
+    const stances = [
+      { model_id: 'a/one', model_name: 'one', stance: 'Move', opening_stance: 'Move', status: 'active' },
+      { model_id: 'b/two', model_name: 'two', stance: 'Stay', opening_stance: 'Stay', status: 'active' }
+    ]
+    emit({ type: 'debate_updated', debate: { id: 'debate-1', question: 'Move?', stances, rounds: [], position: { x: 9, y: 9 } } })
+    expect(store.debates[0].question).toBe('Move?')
+    // A drag in progress keeps its local position.
+    expect(store.debates[0].position).toEqual({ x: 1, y: 2 })
+
+    emit({ type: 'round_start', round_number: 1 })
+    emit({ type: 'debate_turn_start', model_id: 'b/two', round_number: 1 })
+    emit({ type: 'debate_chunk', model_id: 'b/two', round_number: 1, chunk: 'You said "rent is fine".' })
+    const live = store.debateStreamingContent['debate-1']
+    expect(live.speaking).toBe('b/two')
+    expect(live.moderating).toBe(false)
+    expect(live.models['b/two']).toContain('rent is fine')
+
+    emit({
+      type: 'debate_updated',
+      debate: {
+        id: 'debate-1',
+        stances,
+        rounds: [{ round_number: 1, responses: [{ model_id: 'b/two', content: 'You said "rent is fine".' }] }]
+      }
+    })
+    expect(store.debateStreamingContent['debate-1'].models).toEqual({})
+    expect(store.debates[0].rounds).toHaveLength(1)
+
+    emit({ type: 'debate_complete' })
+    await running
+    expect(store.debateStreamingContent['debate-1']).toBeUndefined()
+  })
+
+  it('recordDebateVerdict sends the pick and stores the returned debate', async () => {
+    const verdictSpy = vi.spyOn(apiClient.canvas, 'recordDebateVerdict').mockResolvedValue({
+      id: 'debate-1',
+      status: 'completed',
+      verdict: { winner_model_id: 'a/one', winner_stance: 'Move', rationale: 'Growth' }
+    })
+    const store = useCanvasStore()
+    store.currentSession = {
+      id: 'session-1',
+      prompt_tiles: [],
+      debates: [{ id: 'debate-1', status: 'completed', position: { x: 3, y: 4 } }]
+    }
+
+    await store.recordDebateVerdict('debate-1', 'a/one', '  Growth  ')
+
+    expect(verdictSpy).toHaveBeenCalledWith('session-1', 'debate-1', {
+      winner_model_id: 'a/one',
+      rationale: 'Growth'
+    })
+    expect(store.debates[0].verdict.winner_stance).toBe('Move')
+    expect(store.debates[0].position).toEqual({ x: 3, y: 4 })
+  })
+
   it('continueDebate reuses stored debate reasoning effort', async () => {
     let streamHandler
     listenMock.mockImplementation(async (_eventName, handler) => {

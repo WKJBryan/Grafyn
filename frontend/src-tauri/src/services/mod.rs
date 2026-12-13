@@ -1,5 +1,6 @@
 pub mod atomic_io;
 pub mod canvas_store;
+pub mod debate;
 pub mod chunk_index;
 pub mod feedback;
 pub mod graph_index;

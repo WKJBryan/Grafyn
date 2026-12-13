@@ -73,6 +73,7 @@ pub enum TraceEventType {
     ResponseRegenerated,
     DebateStarted,
     DebateContinued,
+    DebateVerdictRecorded,
     NoteExported,
     FeedbackRecorded,
     RankingRecorded,

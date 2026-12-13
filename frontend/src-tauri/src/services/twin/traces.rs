@@ -114,6 +114,12 @@ fn event_summary(
         TraceEventType::ModelsAdded => "Additional models added for comparison".to_string(),
         TraceEventType::DebateStarted => "Model debate started".to_string(),
         TraceEventType::DebateContinued => "Model debate continued".to_string(),
+        TraceEventType::DebateVerdictRecorded => {
+            match payload_string(&event.payload, &["winner_stance"]) {
+                Some(stance) => format!("Debate verdict: convinced by \"{}\"", stance),
+                None => "Debate verdict: no side convinced".to_string(),
+            }
+        }
         TraceEventType::NoteExported => {
             let title =
                 payload_string(&event.payload, &["title"]).unwrap_or_else(|| "note".to_string());

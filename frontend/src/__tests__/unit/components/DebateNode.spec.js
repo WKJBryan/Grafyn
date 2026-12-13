@@ -84,6 +84,133 @@ describe('DebateNode', () => {
     expect(wrapper.find('.response-cost').text()).toBe('< $0.0001')
   })
 
+  const stances = [
+    { model_id: 'openai/gpt-4o', model_name: 'gpt-4o', stance: 'Move, with a remote fallback', opening_stance: 'Move now', status: 'active' },
+    { model_id: 'anthropic/claude', model_name: 'claude', stance: 'Stay', opening_stance: 'Stay', status: 'conceded' }
+  ]
+  const finishedRound = {
+    round_number: 1,
+    topic: 'Round 1',
+    created_at: new Date().toISOString(),
+    moderator: { crux: 'Whether savings beat growth', question: 'claude, what does staying buy?' },
+    responses: [{
+      model_id: 'anthropic/claude',
+      model_name: 'claude',
+      content: 'You said "growth compounds". Fair.',
+      stance: 'Stay',
+      position: 'conceded'
+    }]
+  }
+
+  it('shows the question, each side, and the crux of a moderated debate', () => {
+    const wrapper = mountNode({
+      format: 'turns',
+      status: 'completed',
+      stop_reason: 'concession',
+      question: 'Should Ana move to Berlin?',
+      crux: 'Whether savings beat growth',
+      participating_models: ['openai/gpt-4o', 'anthropic/claude'],
+      stances,
+      rounds: [finishedRound]
+    })
+
+    const text = wrapper.text()
+    expect(text).toContain('Should Ana move to Berlin?')
+    expect(text).toContain('Move, with a remote fallback')
+    expect(text).toContain('moved')
+    expect(text).toContain('conceded')
+    expect(text).toContain('Whether savings beat growth')
+    expect(text).toContain('One side was left standing')
+    expect(wrapper.find('.mode-badge').text()).toBe('moderated')
+  })
+
+  it('shows moderator notes and stances in the expanded fight', () => {
+    const wrapper = mount(DebateNode, {
+      props: {
+        isExpanded: true,
+        debate: {
+          id: 'debate-1',
+          format: 'turns',
+          status: 'completed',
+          participating_models: ['openai/gpt-4o', 'anthropic/claude'],
+          position: { x: 0, y: 0, width: 320, height: 240 },
+          stances,
+          rounds: [finishedRound]
+        }
+      },
+      global: { stubs: { GIcon: { template: '<span />' } } }
+    })
+    const note = wrapper.find('.moderator-note').text()
+    expect(note).toContain('Whether savings beat growth')
+    expect(note).toContain('claude, what does staying buy?')
+    expect(wrapper.find('.response-stance').text()).toBe('Stay')
+  })
+
+  it('lets the user pick the side that convinced them', async () => {
+    const wrapper = mountNode({
+      format: 'turns',
+      status: 'completed',
+      participating_models: ['openai/gpt-4o', 'anthropic/claude'],
+      stances,
+      rounds: [finishedRound]
+    })
+    const options = wrapper.findAll('.verdict-option')
+    expect(options.map(o => o.text())).toEqual(['gpt-4o', 'claude', 'Neither'])
+
+    await options[0].trigger('click')
+    await wrapper.find('.verdict-rationale').setValue('  Growth compounds  ')
+    await wrapper.find('.verdict-submit').trigger('click')
+
+    expect(wrapper.emitted('verdict')[0]).toEqual(['debate-1', 'openai/gpt-4o', 'Growth compounds'])
+  })
+
+  it('records "neither" as no winner', async () => {
+    const wrapper = mountNode({ status: 'completed', stances, rounds: [finishedRound] })
+    const options = wrapper.findAll('.verdict-option')
+    await options[options.length - 1].trigger('click')
+    await wrapper.find('.verdict-submit').trigger('click')
+    expect(wrapper.emitted('verdict')[0]).toEqual(['debate-1', null, ''])
+  })
+
+  it('shows the saved verdict instead of the picker', () => {
+    const wrapper = mountNode({
+      status: 'completed',
+      stances,
+      rounds: [finishedRound],
+      verdict: { winner_model_id: 'anthropic/claude', winner_stance: 'Stay', recorded_at: new Date().toISOString() }
+    })
+    expect(wrapper.find('.verdict-picker').exists()).toBe(false)
+    expect(wrapper.find('.verdict-done').text()).toContain('You sided with claude: Stay')
+  })
+
+  it('names who has the floor and hides the POSITION line while streaming', () => {
+    const wrapper = mount(DebateNode, {
+      props: {
+        isExpanded: true,
+        debate: {
+          id: 'debate-1',
+          format: 'turns',
+          status: 'active',
+          participating_models: ['openai/gpt-4o', 'anthropic/claude'],
+          position: { x: 0, y: 0, width: 320, height: 240 },
+          stances,
+          rounds: []
+        },
+        streamingContent: {
+          currentRound: 1,
+          speaking: 'openai/gpt-4o',
+          moderating: false,
+          completedRounds: [],
+          models: { 'openai/gpt-4o': 'You said "stay". No.\nPOSITION: held' }
+        }
+      },
+      global: { stubs: { GIcon: { template: '<span />' } } }
+    })
+    expect(wrapper.find('.live-status').text()).toBe('gpt-4o has the floor')
+    expect(wrapper.find('.round-card.streaming').text()).not.toContain('POSITION')
+    expect(wrapper.find('.verdict-picker').exists()).toBe(false)
+  })
+
   it('removes resize listeners on unmount if a resize is in progress', async () => {
     const addSpy = vi.spyOn(document, 'addEventListener')
     const removeSpy = vi.spyOn(document, 'removeEventListener')

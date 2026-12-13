@@ -152,7 +152,8 @@ pub(super) fn evidence_note(event: &TraceEvent) -> Option<String> {
         TraceEventType::NoteExported => payload_string(&event.payload, &["title"]),
         TraceEventType::FeedbackRecorded
         | TraceEventType::RankingRecorded
-        | TraceEventType::InsightCaptured => payload_string(&event.payload, &["rationale"]),
+        | TraceEventType::InsightCaptured
+        | TraceEventType::DebateVerdictRecorded => payload_string(&event.payload, &["rationale"]),
         _ => None,
     }
 }
