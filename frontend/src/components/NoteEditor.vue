@@ -114,7 +114,6 @@
     >
       {{ distillMessage }}
     </div>
-
   </div>
 </template>
 

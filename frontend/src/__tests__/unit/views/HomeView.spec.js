@@ -2,7 +2,7 @@
  * Unit tests for HomeView
  *
  * Tests cover:
- * - 3-column layout rendering (TreeNav, Main, MiniGraph)
+ * - 3-column layout rendering (TreeNav, Main, right sidebar)
  * - Navigation interactions
  * - Graph (always visible) with editor overlay
  * - Search integration
@@ -84,22 +84,6 @@ vi.mock('@/components/BacklinksPanel.vue', () => ({
   },
 }))
 
-vi.mock('@/components/MiniGraph.vue', () => ({
-  default: {
-    name: 'MiniGraph',
-    template: '<div class="mini-graph-stub" @click="$emit(\'navigate\', \'note-4\')"></div>',
-    emits: ['navigate'],
-  },
-}))
-
-vi.mock('@/components/OnThisPage.vue', () => ({
-  default: {
-    name: 'OnThisPage',
-    template: '<div class="on-this-page-stub"></div>',
-    props: ['content'],
-  },
-}))
-
 vi.mock('@/components/GraphView.vue', () => ({
   default: {
     name: 'GraphView',
@@ -131,15 +115,6 @@ vi.mock('@/components/UnlinkedMentions.vue', () => ({
     template: '<div class="unlinked-mentions-stub"></div>',
     props: ['noteId', 'noteTitle'],
     emits: ['navigate', 'link-created'],
-  },
-}))
-
-vi.mock('@/components/TopicSelector.vue', () => ({
-  default: {
-    name: 'TopicSelector',
-    template: '<div class="topic-selector-stub"></div>',
-    props: ['existingTopics'],
-    emits: ['create', 'close'],
   },
 }))
 
@@ -217,15 +192,6 @@ describe('HomeView', () => {
       expect(wrapper.find('.sidebar-left .tree-nav-stub').exists()).toBe(true)
     })
 
-    it('renders MiniGraph in right sidebar', async () => {
-      vi.spyOn(apiClient.notes, 'list').mockResolvedValue([])
-
-      wrapper = mount(HomeView)
-      await flushPromises()
-
-      expect(wrapper.find('.sidebar-right .mini-graph-stub').exists()).toBe(true)
-    })
-
     it('renders the link inbox in the right sidebar', async () => {
       vi.spyOn(apiClient.notes, 'list').mockResolvedValue([])
 
@@ -274,22 +240,6 @@ describe('HomeView', () => {
       expect(wrapper.find('.note-editor-stub').exists()).toBe(true)
     })
 
-    it('loads note when MiniGraph emits navigate', async () => {
-      vi.spyOn(apiClient.notes, 'list').mockResolvedValue([])
-      const getSpy = vi.spyOn(apiClient.notes, 'get').mockResolvedValue({
-        id: 'note-4',
-        title: 'Graph Note',
-      })
-
-      wrapper = mount(HomeView)
-      await flushPromises()
-
-      await wrapper.find('.mini-graph-stub').trigger('click')
-      await flushPromises()
-
-      expect(getSpy).toHaveBeenCalledWith('note-4')
-    })
-
     it('loads note when SearchBar emits select', async () => {
       vi.spyOn(apiClient.notes, 'list').mockResolvedValue([])
       const getSpy = vi.spyOn(apiClient.notes, 'get').mockResolvedValue({
@@ -315,7 +265,7 @@ describe('HomeView', () => {
         if (id === 'note-2') {
           return new Promise((resolve) => { resolveFirst = resolve })
         }
-        if (id === 'note-4') {
+        if (id === 'note-5') {
           return new Promise((resolve) => { resolveSecond = resolve })
         }
         return Promise.resolve({ id, title: id })
@@ -325,9 +275,9 @@ describe('HomeView', () => {
       await flushPromises()
 
       await wrapper.find('.tree-nav-stub').trigger('click')
-      await wrapper.find('.mini-graph-stub').trigger('click')
+      await wrapper.find('.full-graph-stub').trigger('click')
 
-      resolveSecond({ id: 'note-4', title: 'Newest Note' })
+      resolveSecond({ id: 'note-5', title: 'Newest Note' })
       await flushPromises()
       resolveFirst({ id: 'note-2', title: 'Older Note' })
       await flushPromises()

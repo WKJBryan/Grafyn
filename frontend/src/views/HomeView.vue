@@ -37,7 +37,7 @@
               class="btn btn-secondary"
               title="Review inferred twin records"
             >
-              Twin Review
+              Twin
             </router-link>
             <button
               class="btn btn-ghost"
@@ -99,9 +99,6 @@
             class="full-graph-container"
             data-guide="graph-view"
           >
-            <div class="graph-header">
-              <h2>Knowledge Graph</h2>
-            </div>
             <GraphView
               :refresh-key="graphRefreshKey"
               @node-click="handleGraphNodeClick"
@@ -137,27 +134,14 @@
 
         <!-- Right Sidebar: Info, Graph, Backlinks & Mentions -->
         <aside class="sidebar-right">
-          <div class="sidebar-section">
+          <div
+            v-if="!selectedNoteId"
+            class="sidebar-section"
+          >
             <LinkSuggestionInbox @navigate="handleNoteSelect" />
           </div>
 
-          <div class="sidebar-section">
-            <div class="section-title">
-              Interactive Graph
-            </div>
-            <MiniGraph
-              :refresh-key="graphRefreshKey"
-              @navigate="handleNoteSelect"
-            />
-          </div>
-          
-          <div
-            v-if="selectedNote"
-            class="sidebar-section"
-          >
-            <OnThisPage :content="selectedNote.content" />
-          </div>
-          
+
           <div
             v-if="selectedNoteId"
             class="sidebar-section"
@@ -211,14 +195,6 @@
       </div>
     </div>
 
-    <!-- Topic Selector Modal -->
-    <TopicSelector
-      v-if="showTopicSelector"
-      :existing-topics="existingTopics"
-      @create="handleTopicSelected"
-      @close="showTopicSelector = false"
-    />
-
     <!-- Feedback Modal -->
     <FeedbackModal
       v-if="showFeedbackModal"
@@ -259,11 +235,8 @@ import BacklinksPanel from '../components/BacklinksPanel.vue'
 import TreeNav from '../components/TreeNav.vue'
 import TagTree from '../components/TagTree.vue'
 import UnlinkedMentions from '../components/UnlinkedMentions.vue'
-import MiniGraph from '../components/MiniGraph.vue'
-import OnThisPage from '../components/OnThisPage.vue'
 import GraphView from '../components/GraphView.vue'
 import LinkSuggestionInbox from '../components/LinkSuggestionInbox.vue'
-import TopicSelector from '../components/TopicSelector.vue'
 import FeedbackModal from '../components/FeedbackModal.vue'
 import SettingsModal from '../components/SettingsModal.vue'
 import ConfirmDialog from '../components/ConfirmDialog.vue'
@@ -278,7 +251,6 @@ const toast = useToast()
 const selectedTags = ref([])
 const showDeleteConfirm = ref(false)
 const pendingDeleteId = ref(null)
-const showTopicSelector = ref(false)
 const showFeedbackModal = ref(false)
 const showSettingsModal = ref(false)
 const isSetupMode = ref(false)
@@ -299,19 +271,6 @@ const allTags = computed(() => {
 })
 
 // Extract unique root topics (first part of tags before /)
-const existingTopics = computed(() => {
-  const topics = new Set()
-  notes.value.forEach(note => {
-    if (note.tags && Array.isArray(note.tags)) {
-      note.tags.forEach(tag => {
-        const rootTopic = tag.split('/')[0]
-        topics.add(rootTopic)
-      })
-    }
-  })
-  return Array.from(topics).sort()
-})
-
 // Filter notes based on selected tags
 const filteredNotes = computed(() => {
   if (selectedTags.value.length === 0) return notes.value
@@ -470,23 +429,14 @@ async function loadSelectedNote(noteId = selectedNoteId.value) {
 }
 
 function handleNewNote() {
-  // Show topic selector for manual note creation
-  showTopicSelector.value = true
-}
-
-function handleTopicSelected({ note_type, topic }) {
-  // Close the selector
-  showTopicSelector.value = false
-  
-  // Create new note with selected type and topic
+  // Open a blank draft straight away; tags can be added in the editor.
   selectedNoteId.value = null
   selectedNote.value = {
     id: '',
     title: '',
     content: '',
     status: 'draft',
-    note_type: note_type,
-    tags: topic ? [topic] : []
+    tags: []
   }
 }
 
@@ -722,19 +672,6 @@ function handleSetupComplete() {
   flex-direction: column;
   padding: var(--spacing-md);
   height: 100%;
-}
-
-.graph-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-bottom: var(--spacing-md);
-}
-
-.graph-header h2 {
-  margin: 0;
-  font-size: 1.25rem;
-  color: var(--text-primary);
 }
 
 /* Editor Panel Overlay */
