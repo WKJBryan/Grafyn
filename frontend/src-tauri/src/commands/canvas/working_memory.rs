@@ -6,6 +6,7 @@
 //! when estimated conversation tokens are below the compact threshold, and
 //! compact on demand into a dreamed document once the chain is at/over it.
 
+use tauri::Emitter;
 use crate::models::canvas::{
     CanvasSession, CanvasStreamEvent, CanvasWorkingMemory, ContextMode, ModelPosition, PromptRequest,
 };

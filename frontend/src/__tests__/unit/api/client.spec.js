@@ -19,7 +19,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 
 // vi.hoisted ensures mockInvoke is declared before vi.mock's hoisted factory runs
 const { mockInvoke } = vi.hoisted(() => ({ mockInvoke: vi.fn() }))
-vi.mock('@tauri-apps/api/tauri', () => ({
+vi.mock('@tauri-apps/api/core', () => ({
   invoke: mockInvoke,
 }))
 
@@ -45,10 +45,10 @@ describe('API Client (Tauri)', () => {
 
   describe('isDesktopApp', () => {
     it('detects the Tauri IPC bridge', () => {
-      delete window.__TAURI_IPC__
+      delete window.__TAURI_INTERNALS__
       expect(isDesktopApp()).toBe(false)
 
-      window.__TAURI_IPC__ = vi.fn()
+      window.__TAURI_INTERNALS__ = {}
       expect(isDesktopApp()).toBe(true)
     })
   })

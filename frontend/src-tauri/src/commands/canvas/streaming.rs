@@ -1,3 +1,4 @@
+use tauri::Emitter;
 use super::context::{resolve_prompt_context, run_sealed_twin_prediction, TWIN_CONTEXT_VERSION};
 use super::shared::{
     append_canvas_trace, effective_model_ids, resolve_model_route, ModelProviderRoute,

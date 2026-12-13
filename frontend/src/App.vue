@@ -30,7 +30,7 @@ function handleExternalLinkClick(event) {
   const href = el.getAttribute('href')
   if (href && (href.startsWith('http://') || href.startsWith('https://'))) {
     event.preventDefault()
-    import('@tauri-apps/api/shell').then(({ open }) => open(href))
+    import('@tauri-apps/plugin-shell').then(({ open }) => open(href))
   }
 }
 
@@ -38,7 +38,7 @@ onMounted(() => {
   window.dispatchEvent(new Event('grafyn-app-mounted'))
   boot.initialize()
 
-  if (window.__TAURI__) {
+  if ('__TAURI_INTERNALS__' in window) {
     document.addEventListener('click', handleExternalLinkClick)
   }
 })

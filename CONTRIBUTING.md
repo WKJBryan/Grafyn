@@ -20,7 +20,7 @@ Prerequisites:
 
 - Node.js 20+
 - Rust via [rustup](https://rustup.rs/)
-- [Tauri v1 dependencies](https://v1.tauri.app/v1/guides/getting-started/prerequisites)
+- [Tauri v2 prerequisites](https://v2.tauri.app/start/prerequisites/)
 
 ```bash
 cd frontend

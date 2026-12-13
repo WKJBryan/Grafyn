@@ -38,10 +38,10 @@ const files = [
     rel: 'src-tauri/tauri.conf.json',
     update(content) {
       const json = JSON.parse(content);
-      const old = json.package.version;
-      json.package.version = version;
+      const old = json.version;
+      json.version = version;
       // Also update the window title which includes the version
-      for (const win of json.tauri?.windows || []) {
+      for (const win of json.app?.windows || []) {
         if (win.title && /^Grafyn v\d/.test(win.title)) {
           win.title = `Grafyn v${version}`;
         }

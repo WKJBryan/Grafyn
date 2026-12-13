@@ -17,6 +17,7 @@
 //! Prompts, parsing, and the stopping rule live in `services::debate` so they
 //! can be tested without a model.
 
+use tauri::Emitter;
 use super::shared::{
     append_canvas_trace, effective_model_ids, resolve_model_route, source_tile_context_provider,
     ModelProviderRoute,

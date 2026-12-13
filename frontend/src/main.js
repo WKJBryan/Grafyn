@@ -20,12 +20,12 @@ window.addEventListener('grafyn-app-mounted', () => {
   if (appShellShown) return
   appShellShown = true
 
-  requestAnimationFrame(() => {
-    if (window.__TAURI__) {
-      import('@tauri-apps/api/window').then(({ appWindow }) => appWindow.show())
-    }
-    removeBootstrapSplash()
-  })
+  // Show the window directly: a hidden WebKitGTK webview may never fire
+  // requestAnimationFrame, which would leave the window hidden forever.
+  if ('__TAURI_INTERNALS__' in window) {
+    import('@tauri-apps/api/window').then(({ getCurrentWindow }) => getCurrentWindow().show())
+  }
+  requestAnimationFrame(removeBootstrapSplash)
 }, { once: true })
 
 const pinia = createPinia()

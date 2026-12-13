@@ -5,7 +5,7 @@ The product ships as a Tauri desktop app: Vue 3 + Vite in a WebView with a Rust 
 ## Prerequisites
 - Rust toolchain (`rustup`)
 - Node.js 18+ and npm
-- Tauri v1 prerequisites for your OS (see tauri.app)
+- Tauri v2 prerequisites for your OS (see https://v2.tauri.app/start/prerequisites/)
 
 ## Develop the Desktop App
 ```bash
@@ -19,7 +19,7 @@ npm run tauri:dev    # Tauri + Vite with hot reload
 cd frontend
 npm run tauri:build  # builds the bundled MCP sidecar, then packages installers under src-tauri/target/release/bundle/
 ```
-If `TAURI_PRIVATE_KEY` is unset, the local build skips the signed updater bundle automatically and still produces normal installer artifacts.
+If `TAURI_SIGNING_PRIVATE_KEY` is unset, the local build skips the signed updater bundle automatically and still produces normal installer artifacts.
 
 ## Frontend-Only Tasks (no backend)
 ```bash

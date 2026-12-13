@@ -63,3 +63,4 @@ error_output.txt
 
 # Session tooling and local worktrees
 .claude/
+frontend/src-tauri/gen/

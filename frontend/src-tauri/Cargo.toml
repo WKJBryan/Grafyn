@@ -19,20 +19,14 @@ path = "src/mcp.rs"
 required-features = ["mcp"]
 
 [build-dependencies]
-tauri-build = { version = "1.5", features = [], optional = true }
+tauri-build = { version = "2", features = [], optional = true }
 
 [dependencies]
 # Tauri core (optional — only needed for the desktop app binary)
-tauri = { version = "1.8", optional = true, features = [
-    "dialog-all",
-    "fs-all",
-    "path-all",
-    "process-all",
-    "protocol-all",
-    "shell-open",
-    "updater",
-    "window-all"
-] }
+tauri = { version = "2", optional = true, features = [] }
+tauri-plugin-dialog = { version = "2", optional = true }
+tauri-plugin-process = { version = "2", optional = true }
+tauri-plugin-shell = { version = "2", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
@@ -87,7 +81,14 @@ clap = { version = "4", features = ["derive"], optional = true }
 
 [features]
 default = ["tauri-app", "custom-protocol"]
-tauri-app = ["dep:tauri", "dep:tauri-build"]
+tauri-app = [
+    "dep:tauri",
+    "dep:tauri-build",
+    "dep:tauri-plugin-dialog",
+    "dep:tauri-plugin-process",
+    "dep:tauri-plugin-shell",
+    "dep:tauri-plugin-updater",
+]
 custom-protocol = ["tauri-app", "tauri/custom-protocol"]
 mcp = ["dep:rmcp", "dep:schemars", "dep:clap"]
 
@@ -99,3 +100,6 @@ lto = true
 codegen-units = 1
 strip = true
 opt-level = "s"
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-updater = { version = "2", optional = true }
