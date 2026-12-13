@@ -86,6 +86,9 @@ export const canvas = {
   continueDebate: (sessionId, debateId, request) =>
     invoke('continue_debate', { sessionId, debateId, request }),
 
+  recordDebateVerdict: (sessionId, debateId, request) =>
+    invoke('record_debate_verdict', { sessionId, debateId, request }),
+
   addModelsToTile: (sessionId, tileId, request) =>
     invoke('add_models_to_tile', { sessionId, tileId, request }),
 
@@ -160,6 +163,9 @@ export const twin = {
 // Feedback API
 export const feedback = {
   submit: (data) => invoke('submit_feedback', { feedback: data }),
+
+  // Exactly what submit would post (issue body with redacted logs), for review
+  preview: (data) => invoke('preview_feedback', { feedback: data }),
 
   status: () => invoke('feedback_status', {}),
 

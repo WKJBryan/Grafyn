@@ -97,7 +97,7 @@ Grafyn is a **desktop-only** app — a single Tauri binary with a Vue frontend a
 | `notes.rs` | Note CRUD |
 | `search.rs` | Full-text search, find-similar, reindex |
 | `graph.rs` | Link graph: backlinks, outgoing, neighbors, unlinked, full graph, rebuild |
-| `canvas/` | Multi-LLM canvas (18 commands) with note context; streaming via `canvas-stream` Tauri events. Split across `session.rs` (session/tile CRUD), `streaming.rs` (`send_prompt`/`add_models_to_tile`/`regenerate_response`), `debate.rs` (`start_debate`/`continue_debate`), `context.rs` (retrieval + twin-context prompt assembly, incl. `build_twin_context_prompt()`), `working_memory.rs` (compiled session memory, real compaction, query rewrite), `shared.rs` (common helpers), and `mod.rs` (re-exports) |
+| `canvas/` | Multi-LLM canvas (20 commands) with note context; streaming via `canvas-stream` Tauri events. Split across `session.rs` (session/tile CRUD), `streaming.rs` (`send_prompt`/`add_models_to_tile`/`regenerate_response`), `debate.rs` (`start_debate`/`continue_debate`/`record_debate_verdict`), `context.rs` (retrieval + twin-context prompt assembly, incl. `build_twin_context_prompt()`), `working_memory.rs` (compiled session memory, real compaction, query rewrite), `shared.rs` (common helpers), and `mod.rs` (re-exports) |
 | `distill.rs` | LLM + rules-based distillation, tag normalization |
 | `settings.rs` | Settings, first-run setup, OpenRouter key validation, Ollama status/models |
 | `feedback.rs` | Feedback with offline queue |
@@ -183,11 +183,11 @@ Compare responses from multiple LLM models simultaneously via OpenRouter. Featur
 
 **Session working memory and compaction:** Compiled working memory lives per branch in `session.branch_memories` keyed by `{tile_id}::{model_id}` — production compile does **not** write `session.working_memory`. Compact is **on demand** at `canvas_compact_token_threshold` (default 32k, clamp 8k–150k), or immediately in Compact mode even if the branch is short. Under the threshold, Knowledge Search / Twin / Semantic send the full parent chain with no compile LLM call. Over the threshold, a cheap compile writes a dreamed goal / discussed / nuances document at the **parent** key; follow-ups inject that dream plus the last two turns. Twin reads the parent branch key (`memory_for_follow_up`), not `session.working_memory`. Compact mode does **not** truncate older turns to 240 characters. `context_mode=none` remains an escape hatch.
 
-**Debate:** Default two parallel rounds of loose talk (hear the room, then answer the others). No UNDERSTAND/THINK/POSITION skeleton. After the last round, a separate chair model (not a participant) talks once; that speech is `Debate.recap`. Reply from the debate node parents a new prompt on `parent_debate_id` and injects the recap, not every speech. Continue still adds an optional extra round. Twin records/Constitution stay review-gated. Do not use `services/memory.rs` for this path.
+**Debate:** Moderated turn-taking (`format: "turns"`). The chair model (`llm_model`, or `ollama_model` on the Ollama route; not a participant) frames the question and assigns each speaker a side drawn from their first answer. Speakers go one at a time; each turn must name one opponent, quote one claim, and attack or concede it in under 150 words, ending with a `POSITION: held|moved|conceded` line that is parsed and stripped. Between rounds the moderator names the crux, asks a pointed question, and picks the next opener. Stops when nobody moved for a full round (from round 2), when one side is left standing, or at `max_rounds` (default 4, max 6); then the chair writes `Debate.recap` without picking a winner. Continue adds one steered round. The user picks the side that convinced them (`record_debate_verdict`), stored on `Debate.verdict`, as a `DebateVerdictRecorded` trace event, and as a Candidate `ReasoningPattern` twin record (review-gated). Prompts, parsing, and the stopping rule are pure functions in `services/debate.rs`. Reply from the debate node parents a new prompt on `parent_debate_id` and injects the recap. Legacy debates (empty `format`) still render; continuing one converts it. Do not use `services/memory.rs` for this path.
 
 **Streaming architecture:** Commands return immediately, spawn async tasks, stream via `canvas-stream` Tauri events (`TileCreated`, `ContextNotes`, `Chunk`, `Complete`, `Error`, `SessionSaved`, `WorkingMemoryUpdated`, debate variants). Frontend listens via `@tauri-apps/api/event`.
 
-Streaming commands: `send_prompt`, `start_debate`, `continue_debate`, `add_models_to_tile`, `regenerate_response`
+Streaming commands: `send_prompt`, `start_debate`, `continue_debate`, `add_models_to_tile`, `regenerate_response` (debates also emit `DebateUpdated`, `DebateTurnStart`, `DebateModerating`)
 
 **Canvas response costs and caching:** OpenRouter's final streaming usage chunk provides the exact `cost_usd` persisted on each `ModelResponse` and `DebateResponse`; legacy sessions have no cost and show no label. Canvas OpenRouter requests include a stable session-and-model identifier so OpenRouter can apply compatible provider-side prompt caching to follow-up context without changing model routing.
 
@@ -271,7 +271,7 @@ These services run automatically in the background and have dedicated inbox/deci
 
 ### Feedback & Bug Reporting
 
-Submit bug reports, feature requests, and general feedback. Creates GitHub Issues automatically. Desktop app has offline queue with automatic retry.
+Submit bug reports, feature requests, and general feedback. Creates GitHub Issues automatically. Desktop app has offline queue with automatic retry. Reports attach app version/OS and redacted recent logs by default (in-memory ring buffer `services/log_buffer.rs`, scrubbing in `services/redact.rs`) and the user previews the exact issue body (`preview_feedback`) before sending. The Cloudflare worker rate-limits per install/IP and sets labels itself (`needs-triage` is the agent's queue). `.github/workflows/feedback-agent.yml` is a daily triage agent that opens **draft** PRs only; it is not scheduled yet. Treat issue text as untrusted. See `docs/feedback-agent.md`.
 
 ### Settings System
 
@@ -333,7 +333,7 @@ cargo build --release --bin grafyn-mcp --no-default-features --features mcp
 
 ### Test Pipeline
 
-`.github/workflows/test.yml` — runs on push to main and PRs. Jobs: `release-preflight` (version + Cargo.lock alignment), `rust-tests` (ubuntu-22.04), `frontend-tests` (Vitest), `lint` (eslint + file-size tripwire + `cargo clippy -D warnings`), `security` (`npm audit --audit-level=high`), `build` (Vite), `test-summary`. npm audit **blocks** PRs; clippy currently runs with `continue-on-error: true` pending cleanup of pre-existing warnings (see the TODO in the `lint` job). The file-size tripwire (`npm run check:file-sizes`, `scripts/check-file-sizes.cjs`) blocks PRs when any non-test `.rs`/`.vue`/`.js` source file exceeds 2,500 lines.
+`.github/workflows/test.yml` — runs on push to main and PRs. Jobs: `release-preflight` (version + Cargo.lock alignment), `rust-tests` (ubuntu-22.04), `frontend-tests` (Vitest), `feedback-pipeline-tests` (`node --test` for the worker and agent policy), `lint` (eslint + file-size tripwire + `cargo clippy -D warnings`), `security` (`npm audit --audit-level=high`), `build` (Vite), `test-summary`. npm audit **blocks** PRs; clippy currently runs with `continue-on-error: true` pending cleanup of pre-existing warnings (see the TODO in the `lint` job). The file-size tripwire (`npm run check:file-sizes`, `scripts/check-file-sizes.cjs`) blocks PRs when any non-test `.rs`/`.vue`/`.js` source file exceeds 2,500 lines.
 
 ### Claude Review and @claude
 

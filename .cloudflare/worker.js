@@ -16,7 +16,30 @@
  *
  * Env vars (set in wrangler.toml):
  *   FEEDBACK_REPO          — GitHub repo in "owner/repo" format
+ *
+ * Bindings (wrangler.toml):
+ *   FEEDBACK_RATE          — KV namespace for per-install / per-IP rate limits.
+ *                            Without it, feedback is accepted unthrottled.
+ *
+ * The app's X-Feedback-Key ships in a public binary, so it only stops casual
+ * abuse. Real spam control is the rate limit below. Everything in an issue is
+ * untrusted input: the worker sets labels itself and neutralises @mentions,
+ * and the triage agent treats issue text as data, never instructions.
  */
+
+/** Daily caps. A fresh install id gets a new bucket, so the IP cap backs it up. */
+export const LIMITS = {
+  perInstallPerDay: 5,
+  perIpPerDay: 20,
+};
+
+/** Labels a client may request. Anything else is dropped. */
+const CLIENT_LABELS = new Set(['bug', 'enhancement', 'feedback']);
+/** Labels the worker always adds. `needs-triage` is the agent's work queue. */
+const SERVER_LABELS = ['user-feedback', 'needs-triage'];
+
+const MAX_TITLE = 200;
+const MAX_BODY = 60000;
 
 export default {
   async fetch(request, env) {
@@ -77,9 +100,9 @@ export default {
 };
 
 /**
- * Handle POST /feedback — validate, authenticate, proxy to GitHub Issues API.
+ * Handle POST /feedback — validate, rate-limit, sanitise, proxy to GitHub Issues.
  */
-async function handleFeedback(request, env) {
+export async function handleFeedback(request, env) {
   // Check anti-abuse key
   const feedbackKey = request.headers.get('X-Feedback-Key');
   if (!feedbackKey || feedbackKey !== env.FEEDBACK_KEY) {
@@ -108,6 +131,24 @@ async function handleFeedback(request, env) {
   if (body.labels && !Array.isArray(body.labels)) {
     return jsonResponse({ error: 'labels must be an array' }, 400);
   }
+  if (body.title.length > MAX_TITLE) {
+    return jsonResponse({ error: `title must be at most ${MAX_TITLE} characters` }, 400);
+  }
+  if (body.body.length > MAX_BODY) {
+    return jsonResponse({ error: `body must be at most ${MAX_BODY} characters` }, 400);
+  }
+
+  const installHash = await hashInstallId(request.headers.get('X-Grafyn-Install'));
+  const limited = await checkRateLimit(env, installHash, clientIp(request));
+  if (limited) {
+    return jsonResponse(
+      { error: 'Too many reports today. Please try again tomorrow.' },
+      429,
+      { 'Retry-After': String(limited.retryAfter) },
+    );
+  }
+
+  const issue = buildIssue(body, installHash);
 
   // Forward to GitHub Issues API
   const githubUrl = `https://api.github.com/repos/${env.FEEDBACK_REPO}/issues`;
@@ -121,11 +162,7 @@ async function handleFeedback(request, env) {
       'X-GitHub-Api-Version': '2022-11-28',
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({
-      title: body.title,
-      body: body.body,
-      labels: body.labels || [],
-    }),
+    body: JSON.stringify(issue),
   });
 
   const githubData = await githubResponse.json();
@@ -141,6 +178,75 @@ async function handleFeedback(request, env) {
     number: githubData.number,
     html_url: githubData.html_url,
   });
+}
+
+/**
+ * Build the GitHub issue payload. Labels come from an allowlist plus the
+ * worker's own triage labels, so a reporter can never pre-apply a label the
+ * triage agent or a human relies on. @mentions are broken with a zero-width
+ * space so reports cannot ping people.
+ */
+export function buildIssue(body, installHash) {
+  const requested = Array.isArray(body.labels) ? body.labels : [];
+  const labels = [
+    ...new Set([
+      ...requested.filter((l) => typeof l === 'string' && CLIENT_LABELS.has(l)),
+      ...SERVER_LABELS,
+    ]),
+  ];
+  const marker = installHash
+    ? `\n<!-- grafyn-worker: install=${installHash.slice(0, 12)} -->`
+    : '\n<!-- grafyn-worker: install=unknown -->';
+  return {
+    title: neutraliseMentions(body.title.trim()),
+    body: neutraliseMentions(body.body) + marker,
+    labels,
+  };
+}
+
+export function neutraliseMentions(text) {
+  return text.replace(/(^|[^\w`])@([A-Za-z0-9][A-Za-z0-9-]*)/g, '$1@\u200B$2');
+}
+
+/** SHA-256 of the install id, hex. The raw id is never stored. */
+export async function hashInstallId(installId) {
+  if (!installId || typeof installId !== 'string' || installId.length > 100) return null;
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(installId));
+  return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function clientIp(request) {
+  return request.headers.get('CF-Connecting-IP') || null;
+}
+
+/**
+ * Fixed-window daily counters in KV. KV is eventually consistent, so a burst
+ * can slip a few reports past the cap; that is acceptable for spam control.
+ * Returns null when allowed, or { retryAfter } seconds when over a limit.
+ */
+export async function checkRateLimit(env, installHash, ip, now = Date.now()) {
+  const kv = env.FEEDBACK_RATE;
+  if (!kv) {
+    console.warn('FEEDBACK_RATE KV binding missing; feedback is not rate-limited');
+    return null;
+  }
+  const day = new Date(now).toISOString().slice(0, 10);
+  const retryAfter = Math.max(60, Math.ceil((Date.parse(`${day}T00:00:00Z`) + 86400000 - now) / 1000));
+
+  const buckets = [];
+  if (installHash) buckets.push([`rl:install:${installHash}:${day}`, LIMITS.perInstallPerDay]);
+  if (ip) buckets.push([`rl:ip:${ip}:${day}`, LIMITS.perIpPerDay]);
+
+  const counts = await Promise.all(buckets.map(([key]) => kv.get(key)));
+  for (let i = 0; i < buckets.length; i += 1) {
+    if (Number(counts[i] || 0) >= buckets[i][1]) return { retryAfter };
+  }
+  await Promise.all(
+    buckets.map(([key], i) =>
+      kv.put(key, String(Number(counts[i] || 0) + 1), { expirationTtl: 2 * 86400 }),
+    ),
+  );
+  return null;
 }
 
 async function serveObject(env, key, headers) {
@@ -159,12 +265,13 @@ async function serveObject(env, key, headers) {
   });
 }
 
-function jsonResponse(data, status = 200) {
+function jsonResponse(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       'Content-Type': 'application/json',
       ...corsHeaders(),
+      ...extraHeaders,
     },
   });
 }
@@ -173,6 +280,6 @@ function corsHeaders() {
   return {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, X-Feedback-Key',
+    'Access-Control-Allow-Headers': 'Content-Type, X-Feedback-Key, X-Grafyn-Install',
   };
 }

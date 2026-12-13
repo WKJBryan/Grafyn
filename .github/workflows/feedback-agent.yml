@@ -1,0 +1,171 @@
+name: Feedback Agent
+
+# Daily triage of in-app feedback issues. NOT ENABLED: there is no schedule
+# trigger yet, and the manual run defaults to a dry run. See
+# docs/feedback-agent.md for the setup and the switch-on checklist.
+#
+# Two jobs, so the model never holds a GitHub write token:
+#   agent   - read-only token, untrusted issue text in, result JSON + diff out.
+#             Network egress is blocked except for model/package endpoints.
+#   publish - trusted scripts from the default branch check the agent's output
+#             against policy.mjs, then label, comment, and open DRAFT PRs.
+#             Nothing here merges, approves, closes issues, or deploys.
+
+on:
+  # schedule:
+  #   - cron: '0 2 * * *'   # daily, 02:00 UTC. Uncomment only after the checklist.
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Dry run: run the agent but only print what publish would do'
+        type: boolean
+        default: true
+      max_issues:
+        description: 'Most issues to work on in this run (1-10)'
+        default: '3'
+      issue_numbers:
+        description: 'Optional comma-separated issue numbers to (re)run'
+        default: ''
+
+permissions: {}
+
+concurrency:
+  group: feedback-agent
+  cancel-in-progress: false
+
+env:
+  CLAUDE_CODE_VERSION: latest   # pin to an exact version once the first runs look good
+
+jobs:
+  agent:
+    name: Triage and draft fixes (read-only)
+    runs-on: ubuntu-22.04   # Tauri v1 needs webkit2gtk-4.0 (not on 24.04)
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      count: ${{ steps.collect.outputs.count }}
+    steps:
+      - name: Restrict network egress
+        uses: step-security/harden-runner@v2
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.anthropic.com:443
+            api.github.com:443
+            github.com:443
+            codeload.github.com:443
+            objects.githubusercontent.com:443
+            release-assets.githubusercontent.com:443
+            *.actions.githubusercontent.com:443
+            *.blob.core.windows.net:443
+            static.rust-lang.org:443
+            index.crates.io:443
+            static.crates.io:443
+            registry.npmjs.org:443
+            archive.ubuntu.com:80
+            azure.archive.ubuntu.com:80
+            security.ubuntu.com:80
+            esm.ubuntu.com:443
+            ppa.launchpadcontent.net:443
+            packages.microsoft.com:443
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false   # no token left in .git/config for the agent
+
+      - name: Collect feedback issues (untrusted data)
+        id: collect
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          ISSUE_NUMBERS: ${{ inputs.issue_numbers }}
+          MAX_ISSUES: ${{ inputs.max_issues || '3' }}
+        run: node .github/feedback-agent/collect.mjs "$RUNNER_TEMP/agent-in" "$MAX_ISSUES"
+
+      - name: Set up Node.js
+        if: steps.collect.outputs.count != '0'
+        uses: actions/setup-node@v6
+        with:
+          node-version: '20'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@1.93.1
+        if: steps.collect.outputs.count != '0'
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.collect.outputs.count != '0'
+        with:
+          workspaces: frontend/src-tauri
+          key: feedback-agent-${{ hashFiles('frontend/src-tauri/Cargo.lock') }}
+
+      - name: Install system dependencies
+        if: steps.collect.outputs.count != '0'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.0-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev
+
+      - name: Prepare dependencies and warm the build
+        if: steps.collect.outputs.count != '0'
+        run: |
+          mkdir -p frontend/dist && echo '<html></html>' > frontend/dist/index.html
+          cd frontend
+          npm ci
+          node scripts/prepare-sidecar.cjs
+          cd src-tauri && cargo test --no-run --quiet
+
+      - name: Install Claude Code
+        if: steps.collect.outputs.count != '0'
+        run: npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+
+      - name: Run the agent per issue
+        if: steps.collect.outputs.count != '0'
+        env:
+          # Dedicated key for this workflow only, with a low spend limit.
+          ANTHROPIC_API_KEY: ${{ secrets.FEEDBACK_AGENT_ANTHROPIC_API_KEY }}
+          FEEDBACK_AGENT_MODEL: ${{ vars.FEEDBACK_AGENT_MODEL || 'claude-sonnet-5-5' }}
+          DISABLE_TELEMETRY: '1'
+          DISABLE_ERROR_REPORTING: '1'
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1'
+        run: bash .github/feedback-agent/run-agent.sh "$RUNNER_TEMP/agent-in" "$RUNNER_TEMP/agent-out"
+
+      - name: Upload agent output
+        if: steps.collect.outputs.count != '0'
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-out
+          path: ${{ runner.temp }}/agent-out
+          retention-days: 7
+
+  publish:
+    name: Check policy, label, open draft PRs
+    needs: agent
+    if: needs.agent.outputs.count != '0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          # PRs opened with the default token do not trigger CI. A fine-grained
+          # token limited to this repo (contents, pull requests, issues: write)
+          # makes CI run on agent PRs. Branch protection must still block main.
+          token: ${{ secrets.FEEDBACK_AGENT_PR_TOKEN || github.token }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: agent-out
+          path: ${{ runner.temp }}/agent-out
+
+      - name: Publish (policy-checked)
+        env:
+          GITHUB_TOKEN: ${{ secrets.FEEDBACK_AGENT_PR_TOKEN || github.token }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
+          DRY_RUN: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run) && '1' || '0' }}
+        run: node .github/feedback-agent/publish.mjs "$RUNNER_TEMP/agent-out"

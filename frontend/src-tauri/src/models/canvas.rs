@@ -367,7 +367,75 @@ pub struct Debate {
     pub recap: Option<String>,
     #[serde(default)]
     pub recap_updated_at: Option<DateTime<Utc>>,
+    /// `"turns"` for moderated turn-taking debates. Empty for legacy debates
+    /// where every model spoke at once each round.
+    #[serde(default)]
+    pub format: String,
+    /// The question the moderator framed for the debate.
+    #[serde(default)]
+    pub question: Option<String>,
+    /// The side each participant defends. Updated when a speaker moves or concedes.
+    #[serde(default)]
+    pub stances: Vec<DebateStance>,
+    /// Latest crux named by the moderator.
+    #[serde(default)]
+    pub crux: Option<String>,
+    /// Why the debate stopped: `settled`, `concession`, or `round_limit`.
+    #[serde(default)]
+    pub stop_reason: Option<String>,
+    #[serde(default)]
+    pub max_rounds: u32,
+    /// The side the user said convinced them.
+    #[serde(default)]
+    pub verdict: Option<DebateVerdict>,
     pub created_at: DateTime<Utc>,
+}
+
+/// The side one participant defends in a turn-taking debate.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DebateStance {
+    pub model_id: String,
+    pub model_name: String,
+    /// Current side, in a few words.
+    pub stance: String,
+    /// The side assigned at the start, kept so moves are visible.
+    #[serde(default)]
+    pub opening_stance: String,
+    /// `active` or `conceded`. Conceded speakers sit out later rounds.
+    #[serde(default = "default_stance_status")]
+    pub status: String,
+}
+
+fn default_stance_status() -> String {
+    "active".to_string()
+}
+
+/// The moderator's note after a round.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct DebateModeratorNote {
+    #[serde(default)]
+    pub crux: Option<String>,
+    #[serde(default)]
+    pub question: Option<String>,
+    #[serde(default)]
+    pub next_speaker: Option<String>,
+}
+
+/// Which side convinced the user, captured as twin evidence.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DebateVerdict {
+    /// `None` when the user said no side convinced them.
+    #[serde(default)]
+    pub winner_model_id: Option<String>,
+    #[serde(default)]
+    pub winner_stance: Option<String>,
+    #[serde(default)]
+    pub rationale: Option<String>,
+    pub recorded_at: DateTime<Utc>,
+    #[serde(default)]
+    pub trace_event_id: Option<String>,
+    #[serde(default)]
+    pub record_id: Option<String>,
 }
 
 fn default_debate_status() -> String {
@@ -387,6 +455,13 @@ impl Default for Debate {
             reasoning_effort: default_reasoning_effort(),
             recap: None,
             recap_updated_at: None,
+            format: String::new(),
+            question: None,
+            stances: Vec::new(),
+            crux: None,
+            stop_reason: None,
+            max_rounds: 0,
+            verdict: None,
             created_at: Utc::now(),
         }
     }
@@ -398,6 +473,9 @@ pub struct DebateRound {
     pub round_number: u32,
     pub topic: String,
     pub responses: Vec<DebateResponse>,
+    /// Moderator's crux and question after this round (turn-taking debates).
+    #[serde(default)]
+    pub moderator: Option<DebateModeratorNote>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -410,6 +488,9 @@ pub struct DebateResponse {
     pub stance: Option<String>,
     #[serde(default)]
     pub cost_usd: Option<f64>,
+    /// What the speaker reported at the end of the turn: `held`, `moved`, or `conceded`.
+    #[serde(default)]
+    pub position: Option<String>,
 }
 
 /// Request to create a new session
@@ -760,6 +841,25 @@ pub enum CanvasStreamEvent {
         debate_id: String,
         recap: String,
     },
+    /// Full debate state after stances are set and after each round.
+    DebateUpdated {
+        session_id: String,
+        debate_id: String,
+        debate: Debate,
+    },
+    /// One speaker takes the floor in a turn-taking debate.
+    DebateTurnStart {
+        session_id: String,
+        debate_id: String,
+        model_id: String,
+        round_number: u32,
+    },
+    /// The moderator is framing the debate or reading a round.
+    DebateModerating {
+        session_id: String,
+        debate_id: String,
+        round_number: u32,
+    },
 }
 
 /// Request to start a debate
@@ -780,7 +880,7 @@ fn default_debate_mode() -> String {
 }
 
 fn default_max_rounds() -> u32 {
-    2
+    crate::services::debate::DEFAULT_MAX_ROUNDS
 }
 
 /// Request to continue a debate
@@ -789,6 +889,16 @@ pub struct DebateContinueRequest {
     pub prompt: String,
     #[serde(default = "default_reasoning_effort")]
     pub reasoning_effort: String,
+}
+
+/// The user's pick of the side that convinced them
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DebateVerdictRequest {
+    /// `None` means no side convinced them.
+    #[serde(default)]
+    pub winner_model_id: Option<String>,
+    #[serde(default)]
+    pub rationale: Option<String>,
 }
 
 /// Request to add models to an existing tile

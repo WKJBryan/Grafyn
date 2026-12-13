@@ -130,7 +130,7 @@ export const guideCategories = [
       {
         id: 'canvas-debate',
         title: 'Model Debate',
-        content: 'Start a debate to have models critique and respond to each other\'s answers, deepening the analysis.',
+        content: 'Select two or more answers and start a debate. A moderator gives each model a side, then they take turns: each turn quotes one opponent\'s claim and attacks or concedes it. The moderator names the crux between rounds, and the debate stops once no one changes position. Afterwards, pick the side that convinced you and say why; that pick is saved for your twin to review.',
         anchor: null,
         sinceVersion: '0.1.0',
       },

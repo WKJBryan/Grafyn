@@ -222,6 +222,7 @@ impl TwinStore {
                             TraceEventType::FeedbackRecorded
                                 | TraceEventType::RankingRecorded
                                 | TraceEventType::InsightCaptured
+                                | TraceEventType::DebateVerdictRecorded
                         ) && !excluded_event_ids.contains(&event.id)
                     })
                     .map(move |event| {

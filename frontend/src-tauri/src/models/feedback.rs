@@ -77,6 +77,14 @@ pub struct FeedbackCreate {
     /// System information (populated if include_system_info is true)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system_info: Option<SystemInfo>,
+    /// Whether to attach recent, redacted app logs
+    #[serde(default)]
+    pub include_logs: bool,
+    /// The redacted log excerpt the user saw in the preview. When absent and
+    /// `include_logs` is true, the service captures and redacts logs itself.
+    /// Whatever arrives here is redacted again before sending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logs: Option<String>,
 }
 
 impl FeedbackCreate {
@@ -179,6 +187,20 @@ impl PendingFeedback {
             retry_count: 0,
         }
     }
+}
+
+/// Exactly what a submission would send, for the preview in the feedback form
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeedbackPreview {
+    /// Issue title
+    pub title: String,
+    /// Full issue body as it will appear on GitHub (public)
+    pub body: String,
+    /// Labels the app requests (the worker may add triage labels)
+    pub labels: Vec<String>,
+    /// The redacted log excerpt included in `body`, if any
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub logs: Option<String>,
 }
 
 /// Status of the feedback service

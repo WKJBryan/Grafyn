@@ -189,7 +189,9 @@ fn infer_behavioral_records(traces: &[SessionTrace]) -> Vec<InferredRecordDraft>
                 TraceEventType::ModelsAdded => {
                     add_signal(&mut signals, "reasoning.model_comparison", trace, event);
                 }
-                TraceEventType::DebateStarted | TraceEventType::DebateContinued => {
+                TraceEventType::DebateStarted
+                | TraceEventType::DebateContinued
+                | TraceEventType::DebateVerdictRecorded => {
                     add_signal(&mut signals, "reasoning.model_comparison", trace, event);
                     add_signal(&mut signals, "reasoning.uses_debate", trace, event);
                 }

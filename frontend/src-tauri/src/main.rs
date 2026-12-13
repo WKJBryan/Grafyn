@@ -116,7 +116,7 @@ fn open_index<T>(
 }
 
 fn main() {
-    env_logger::init();
+    services::log_buffer::init();
 
     tauri::Builder::default()
         .setup(|app| {
@@ -278,6 +278,7 @@ fn main() {
             commands::canvas::export_to_note,
             commands::canvas::start_debate,
             commands::canvas::continue_debate,
+            commands::canvas::record_debate_verdict,
             commands::canvas::add_models_to_tile,
             commands::canvas::regenerate_response,
             // Twin collector commands
@@ -310,6 +311,7 @@ fn main() {
             commands::twin::run_constitution_inference,
             // Feedback commands
             commands::feedback::submit_feedback,
+            commands::feedback::preview_feedback,
             commands::feedback::get_system_info,
             commands::feedback::feedback_status,
             commands::feedback::get_pending_feedback,

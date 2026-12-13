@@ -118,6 +118,20 @@ jobs:
       - name: Run unit tests
         run: npm run test:run
 
+  feedback-pipeline-tests:
+    name: Feedback Pipeline Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '20'
+
+      - name: Worker and agent policy tests
+        run: node --test .cloudflare/worker.test.mjs .github/feedback-agent/policy.test.mjs
+
   # linux-desktop-build removed — release-smoke.yml covers Linux builds on every PR/push
 
   lint:
@@ -202,7 +216,7 @@ jobs:
   test-summary:
     name: Test Summary
     runs-on: ubuntu-latest
-    needs: [release-preflight, rust-tests, mcp-live-verification, frontend-tests, lint, security, build]
+    needs: [release-preflight, rust-tests, mcp-live-verification, frontend-tests, feedback-pipeline-tests, lint, security, build]
     if: always()
 
     steps:
@@ -216,6 +230,7 @@ jobs:
           echo "| Rust Tests | ${{ needs.rust-tests.result }} |" >> $GITHUB_STEP_SUMMARY
           echo "| MCP Live Verification | ${{ needs.mcp-live-verification.result }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Frontend Tests | ${{ needs.frontend-tests.result }} |" >> $GITHUB_STEP_SUMMARY
+          echo "| Feedback Pipeline Tests | ${{ needs.feedback-pipeline-tests.result }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Lint | ${{ needs.lint.result }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Security | ${{ needs.security.result }} |" >> $GITHUB_STEP_SUMMARY
           echo "| Build | ${{ needs.build.result }} |" >> $GITHUB_STEP_SUMMARY
