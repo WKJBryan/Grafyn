@@ -298,6 +298,65 @@ pub(crate) async fn commit_note_writes(
     Ok(all_notes)
 }
 
+/// Debounce window for the background topic-hub sync scheduled by interactive saves.
+const TOPIC_HUB_SYNC_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(750);
+
+/// Bumped by every scheduled hub sync; a pending sync only runs if no newer one was
+/// scheduled during its debounce window, so a burst of saves costs one sync.
+static TOPIC_HUB_SYNC_GENERATION: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Interactive form of [`commit_note_write`] for the editor's save path. The note is
+/// indexed into search, chunks, the link graph and link discovery before this returns,
+/// so it is searchable and linkable immediately. The full-vault topic-hub sync (which
+/// only rewrites hub notes and hub-membership properties, never fields the editor
+/// sends) runs in a debounced background task instead of on every keystroke-save:
+/// at 5,000 notes it costs ~300 ms with the store's write lock held.
+pub(crate) async fn commit_note_write_deferred(
+    state: &AppState,
+    note_id: &str,
+    reason: &str,
+) -> Result<(), String> {
+    let note = {
+        let store = state.knowledge_store.read().await;
+        store.get_note(note_id).map_err(|error| error.to_string())?
+    };
+
+    {
+        let mut search = state.search_service.write().await;
+        if let Err(error) = index_commit::index_note_for_search(&mut search, &note) {
+            log::error!("Failed to index note '{}': {}", note.id, error);
+        }
+        if let Err(error) = index_commit::commit_search(&mut search) {
+            log::error!("Failed to commit search index after note write: {}", error);
+        }
+    }
+    sync_chunk_index_for_note(state, &note).await;
+    state.graph_index.write().await.update_note(&note);
+    state.link_discovery.write().await.sync_note(&note);
+    enqueue_vault_optimizer_note(state, note_id, reason).await;
+
+    schedule_topic_hub_sync(state);
+    Ok(())
+}
+
+/// Runs [`sync_topic_hubs`] in the background after [`TOPIC_HUB_SYNC_DEBOUNCE`],
+/// coalescing bursts of calls into one sync.
+pub(crate) fn schedule_topic_hub_sync(state: &AppState) {
+    use std::sync::atomic::Ordering;
+    let generation = TOPIC_HUB_SYNC_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let state = state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(TOPIC_HUB_SYNC_DEBOUNCE).await;
+        if TOPIC_HUB_SYNC_GENERATION.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        if let Err(error) = sync_topic_hubs(&state).await {
+            log::error!("Background topic hub sync failed: {}", error);
+        }
+    });
+}
+
 /// Refreshes search + chunk + topic-hub/graph state for a note that the
 /// background vault optimizer worker (`main.rs::start_vault_optimizer_worker`)
 /// just wrote to disk directly — bypassing `commit_note_write`/
@@ -675,6 +734,42 @@ mod commit_note_write_tests {
                 .map(|r| &r.parent_note_id)
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[tokio::test]
+    async fn deferred_commit_makes_a_saved_note_searchable_and_linked_immediately() {
+        let (state, _vault_dir, _data_dir) = build_test_state();
+        let id = {
+            let mut store = state.knowledge_store.write().await;
+            store
+                .create_note(NoteCreate {
+                    title: "Deferred Note".to_string(),
+                    content: "Marker deferredmarker42 and a link to [[Elsewhere]].".to_string(),
+                    relative_path: None,
+                    aliases: Vec::new(),
+                    status: NoteStatus::Draft,
+                    tags: Vec::new(),
+                    schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
+                    migration_source: None,
+                    optimizer_managed: false,
+                    properties: Default::default(),
+                })
+                .expect("note should be created")
+                .id
+        };
+
+        commit_note_write_deferred(&state, &id, "test_saved")
+            .await
+            .expect("deferred commit should succeed");
+
+        let results = state
+            .search_service
+            .read()
+            .await
+            .search("deferredmarker42", 10)
+            .expect("search should not error");
+        assert!(results.iter().any(|result| result.note.id == id));
+        assert!(state.graph_index.read().await.get_note_meta(&id).is_some());
     }
 
     #[tokio::test]
