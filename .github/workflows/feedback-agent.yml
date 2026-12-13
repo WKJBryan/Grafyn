@@ -91,7 +91,7 @@ jobs:
           cache: 'npm'
           cache-dependency-path: frontend/package-lock.json
 
-      - uses: dtolnay/rust-toolchain@1.93.1
+      - uses: dtolnay/rust-toolchain@1.97.0
         if: steps.collect.outputs.count != '0'
 
       - uses: Swatinem/rust-cache@v2

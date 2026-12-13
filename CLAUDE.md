@@ -345,7 +345,7 @@ prepare-release → build (4-platform matrix: MCP binary + tauri-action) → ver
 
 ### Weekly Dependency Check
 
-`.github/workflows/latest-deps.yml` — runs Mondays 4am UTC + manual trigger. Tests `cargo update` + full build + tests with both pinned Rust 1.93.1 and stable toolchains to detect breaking dependency changes early. Uses `continue-on-error` so failures are informational.
+`.github/workflows/latest-deps.yml` — runs Mondays 4am UTC + manual trigger. Tests `cargo update` + full build + tests with both pinned Rust 1.97.0 and stable toolchains to detect breaking dependency changes early. Uses `continue-on-error` so failures are informational.
 
 ### Dependabot
 

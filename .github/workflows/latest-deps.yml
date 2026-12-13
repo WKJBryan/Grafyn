@@ -21,7 +21,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - rust: '1.93.1'
+          - rust: '1.97.0'
             label: pinned
           - rust: stable
             label: stable
@@ -82,4 +82,4 @@ jobs:
           echo "|----------------|---------|" >> $GITHUB_STEP_SUMMARY
           echo "| Overall | ${{ needs.latest-cargo-deps.result }} |" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
-          echo "Pinned (1.93.1) failures = real problems. Stable failures = forward-compatibility signal (Rust 1.94+ breaks wry 0.24.x)." >> $GITHUB_STEP_SUMMARY
+          echo "Pinned (1.97.0) failures = real problems. Stable failures = forward-compatibility signal." >> $GITHUB_STEP_SUMMARY
