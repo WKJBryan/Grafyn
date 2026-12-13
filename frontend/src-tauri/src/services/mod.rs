@@ -1,5 +1,6 @@
 pub mod atomic_io;
 pub mod canvas_store;
+pub mod debate;
 pub mod chunk_index;
 pub mod feedback;
 pub mod graph_index;
@@ -24,4 +25,6 @@ pub mod topic_hub;
 pub mod twin;
 pub mod utf8_chunk;
 pub mod vault_optimizer;
+#[cfg(test)]
+mod vault_perf_tests;
 pub mod yake;

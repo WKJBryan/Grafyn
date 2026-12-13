@@ -12,7 +12,7 @@
         class="node-icon"
       />
       <span class="node-type">Debate</span>
-      <span class="mode-badge">{{ debate.debate_mode }}</span>
+      <span class="mode-badge">{{ isTurnDebate ? 'moderated' : debate.debate_mode }}</span>
       <div class="node-actions">
         <button
           class="delete-btn"
@@ -37,25 +37,75 @@
         <span class="stat-divider">•</span>
         <span class="stat">{{ debate.participating_models.length }} models</span>
       </div>
-      
-      <div class="model-list">
-        <span 
-          v-for="model in debate.participating_models" 
-          :key="model" 
+
+      <div
+        v-if="debate.question"
+        class="debate-question"
+      >
+        {{ debate.question }}
+      </div>
+
+      <ul
+        v-if="sides.length"
+        class="side-list"
+      >
+        <li
+          v-for="side in sides"
+          :key="side.model_id"
+          class="side"
+          :class="{ conceded: side.status === 'conceded', speaking: liveSpeaker === side.model_id }"
+        >
+          <span class="side-name">{{ side.model_name }}</span>
+          <span class="side-stance">{{ side.stance }}</span>
+          <span
+            v-if="side.status === 'conceded'"
+            class="side-tag conceded"
+          >conceded</span>
+          <span
+            v-else-if="side.opening_stance && side.opening_stance !== side.stance"
+            class="side-tag moved"
+          >moved</span>
+        </li>
+      </ul>
+      <div
+        v-else
+        class="model-list"
+      >
+        <span
+          v-for="model in debate.participating_models"
+          :key="model"
           class="model-tag"
         >
           {{ getModelName(model) }}
         </span>
       </div>
-      
+
+      <div
+        v-if="liveStatus"
+        class="live-status"
+      >
+        {{ liveStatus }}
+      </div>
+
       <div class="status-row">
         <span
           class="status-badge"
           :class="debate.status"
         >{{ debate.status }}</span>
+        <span
+          v-if="stopReasonLabel"
+          class="stop-reason"
+        >{{ stopReasonLabel }}</span>
       </div>
     </div>
-    
+
+    <div
+      v-if="debate.crux && !isExpanded"
+      class="crux-preview"
+    >
+      <span class="crux-label">Crux</span> {{ debate.crux }}
+    </div>
+
     <div
       v-if="recapPreview && !isExpanded"
       class="conclusion-preview"
@@ -64,7 +114,63 @@
         {{ recapPreview }}
       </div>
     </div>
-    
+
+    <!-- The person picks the side that convinced them; saved as twin evidence. -->
+    <div
+      v-if="debate.verdict"
+      class="verdict-done"
+    >
+      <template v-if="debate.verdict.winner_model_id">
+        You sided with <strong>{{ getSideName(debate.verdict.winner_model_id) }}</strong><span v-if="debate.verdict.winner_stance">: {{ debate.verdict.winner_stance }}</span>
+      </template>
+      <template v-else>
+        No side convinced you.
+      </template>
+    </div>
+    <div
+      v-else-if="canPickVerdict"
+      class="verdict-picker"
+      @click.stop
+      @mousedown.stop
+    >
+      <div class="verdict-title">
+        Which side convinced you?
+      </div>
+      <div class="verdict-options">
+        <button
+          v-for="side in verdictOptions"
+          :key="side.model_id"
+          class="verdict-option"
+          :class="{ selected: verdictChoice === side.model_id }"
+          :title="side.stance"
+          @click.stop="verdictChoice = side.model_id"
+        >
+          {{ side.model_name }}
+        </button>
+        <button
+          class="verdict-option"
+          :class="{ selected: verdictChoice === NO_WINNER }"
+          @click.stop="verdictChoice = NO_WINNER"
+        >
+          Neither
+        </button>
+      </div>
+      <template v-if="verdictChoice">
+        <textarea
+          v-model="verdictRationale"
+          class="verdict-rationale"
+          rows="2"
+          placeholder="Why? One line helps your twin learn what persuades you."
+        />
+        <button
+          class="continue-prompt-submit verdict-submit"
+          @click.stop="submitVerdict"
+        >
+          Save my pick
+        </button>
+      </template>
+    </div>
+
     <div class="node-footer">
       <button
         class="expand-btn"
@@ -84,8 +190,9 @@
         </template>
       </button>
       <button
-        v-if="debate.status !== 'completed'"
+        v-if="!isDebateStreaming"
         class="continue-btn"
+        title="Add one more round, steered by you"
         @click.stop="toggleContinuePrompt"
       >
         Continue
@@ -111,7 +218,7 @@
       <textarea
         v-model="continuePromptText"
         class="continue-prompt-input"
-        placeholder="What should the models address next?"
+        placeholder="What should they argue about next?"
         rows="3"
         @keydown.enter.exact.prevent="submitContinuePrompt"
       />
@@ -139,7 +246,7 @@
       class="resize-handle"
       @mousedown.stop="startResize"
     />
-    
+
     <!-- Expanded view overlay -->
     <div
       v-if="isExpanded"
@@ -172,23 +279,49 @@
           class="round-card"
         >
           <div class="round-header">
-            Round {{ index + 1 }}
+            Round {{ round.round_number || index + 1 }}
+            <span
+              v-if="isSteeredRound(round)"
+              class="round-topic"
+            >· {{ round.topic }}</span>
           </div>
           <div class="round-responses">
             <div
-              v-for="(response, modelId) in getRoundResponses(round)"
-              :key="modelId"
+              v-for="(response, turnIndex) in getRoundTurns(round)"
+              :key="`${response.model_id}-${turnIndex}`"
               class="round-response"
             >
-              <span class="response-model">{{ getModelName(modelId) }}</span>
+              <span class="response-model">
+                {{ response.model_name || getModelName(response.model_id) }}
+                <span
+                  v-if="response.stance"
+                  class="response-stance"
+                >{{ response.stance }}</span>
+                <span
+                  v-if="response.position && response.position !== 'held'"
+                  class="side-tag"
+                  :class="response.position"
+                >{{ response.position }}</span>
+              </span>
               <div
                 class="response-content"
-                v-html="renderContent(response.content || response)"
+                v-html="renderContent(response.content)"
               />
               <span
                 v-if="formatCost(response.cost_usd)"
                 class="response-cost"
               >{{ formatCost(response.cost_usd) }}</span>
+            </div>
+          </div>
+          <div
+            v-if="round.moderator && (round.moderator.crux || round.moderator.question)"
+            class="moderator-note"
+          >
+            <div v-if="round.moderator.crux">
+              <span class="crux-label">Crux</span> {{ round.moderator.crux }}
+            </div>
+            <div v-if="round.moderator.question">
+              <span class="crux-label">Moderator asks</span> {{ round.moderator.question }}
             </div>
           </div>
         </div>
@@ -206,11 +339,12 @@
               v-for="(content, modelId) in currentStreamingModels"
               :key="modelId"
               class="round-response"
+              :class="{ speaking: liveSpeaker === modelId }"
             >
-              <span class="response-model">{{ getModelName(modelId) }}</span>
+              <span class="response-model">{{ getSideName(modelId) }}</span>
               <div
                 class="response-content"
-                v-html="renderContent(content)"
+                v-html="renderContent(stripPositionLine(content), true)"
               />
             </div>
           </div>
@@ -249,7 +383,15 @@ const props = defineProps({
   }
 })
 
-const emit = defineEmits(['drag', 'delete', 'expand', 'collapse', 'continue', 'reply'])
+const emit = defineEmits(['drag', 'delete', 'expand', 'collapse', 'continue', 'reply', 'verdict'])
+
+const NO_WINNER = '__none__'
+const STOP_REASON_LABELS = {
+  settled: 'No one moved for a full round',
+  concession: 'One side was left standing',
+  round_limit: 'Hit the round limit',
+  error: 'Stopped: the models failed to answer'
+}
 
 // Dragging state
 const isDragging = ref(false)
@@ -260,8 +402,45 @@ const dragStart = ref({ x: 0, y: 0, nodeX: 0, nodeY: 0 })
 const showContinuePrompt = ref(false)
 const continuePromptText = ref('')
 
+// Verdict state
+const verdictChoice = ref(null)
+const verdictRationale = ref('')
+
 // Computed
 const isActive = computed(() => props.debate.status === 'active')
+const isTurnDebate = computed(() => props.debate.format === 'turns')
+const sides = computed(() => props.debate.stances || [])
+const liveSpeaker = computed(() => props.streamingContent?.speaking || null)
+
+const liveStatus = computed(() => {
+  const live = props.streamingContent
+  if (!live) return null
+  if (live.moderating) {
+    return live.currentRound ? 'The moderator is reading the round…' : 'The moderator is framing the debate…'
+  }
+  if (live.speaking) return `${getSideName(live.speaking)} has the floor`
+  return null
+})
+
+const stopReasonLabel = computed(() => {
+  if (props.debate.status !== 'completed') return null
+  return STOP_REASON_LABELS[props.debate.stop_reason] || null
+})
+
+const verdictOptions = computed(() => {
+  if (sides.value.length) return sides.value
+  return (props.debate.participating_models || []).map(modelId => ({
+    model_id: modelId,
+    model_name: getModelName(modelId),
+    stance: ''
+  }))
+})
+
+const canPickVerdict = computed(() =>
+  props.debate.status === 'completed' &&
+  !isDebateStreaming.value &&
+  (props.debate.rounds || []).length > 0
+)
 
 // Whether this debate is currently streaming
 const isDebateStreaming = computed(() => props.streamingContent != null)
@@ -338,31 +517,46 @@ function submitContinuePrompt() {
   closeContinuePrompt()
 }
 
+function submitVerdict() {
+  if (!verdictChoice.value) return
+  const winner = verdictChoice.value === NO_WINNER ? null : verdictChoice.value
+  emit('verdict', props.debate.id, winner, verdictRationale.value.trim())
+}
+
+function getSideName(modelId) {
+  const side = sides.value.find(s => s.model_id === modelId)
+  return side?.model_name || getModelName(modelId)
+}
+
+function isSteeredRound(round) {
+  return Boolean(round?.topic) && !/^Round \d+$/.test(round.topic)
+}
+
+// Each turn ends with a "POSITION: held|moved|conceded" line for the backend;
+// hide it while the turn is still streaming.
+function stripPositionLine(content) {
+  if (typeof content !== 'string') return content
+  return content.replace(/\n?[\s*_>`]*position\s*:[^\n]*\s*$/i, '').trimEnd()
+}
+
 function getModelName(modelId) {
   if (!modelId || typeof modelId !== 'string') return 'Unknown'
   return modelId.split('/').pop() || modelId
 }
 
-// Helper to normalize round data structure
-function getRoundResponses(round) {
-  if (!round) return {}
-  // Handle Rust DebateRound: { round_number, topic, responses: Vec<DebateResponse>, created_at }
-  if (round.responses && Array.isArray(round.responses)) {
-    const result = {}
-    for (const resp of round.responses) {
-      result[resp.model_id] = resp
-    }
-    return result
+// Turns of a round, in speaking order.
+function getRoundTurns(round) {
+  if (!round) return []
+  if (Array.isArray(round.responses)) return round.responses
+  // Legacy fallback: a { model_id: content } map (old web backend)
+  if (typeof round === 'object' && !('round_number' in round)) {
+    return Object.entries(round).map(([modelId, content]) => ({ model_id: modelId, content }))
   }
-  // Legacy fallback: already a { model_id: content } map (web backend)
-  if (typeof round === 'object' && !Array.isArray(round) && !('round_number' in round)) {
-    return round
-  }
-  return {}
+  return []
 }
 
-function renderContent(content) {
-  if (!content) return '<em>No content</em>'
+function renderContent(content, streaming = false) {
+  if (!content) return streaming ? '<em>…</em>' : '<em>No content</em>'
   if (typeof content !== 'string') {
     content = JSON.stringify(content)
   }
@@ -409,10 +603,10 @@ function startDrag(e) {
 
 function onDrag(e) {
   if (!isDragging.value) return
-  
+
   const deltaX = e.clientX - dragStart.value.x
   const deltaY = e.clientY - dragStart.value.y
-  
+
   emit('drag', props.debate.id, {
     x: dragStart.value.nodeX + deltaX,
     y: dragStart.value.nodeY + deltaY,
@@ -1043,5 +1237,182 @@ onBeforeUnmount(() => {
 .round-card.streaming {
   border: 1px solid color-mix(in srgb, var(--accent-green) 40%, transparent);
   box-shadow: 0 0 8px color-mix(in srgb, var(--accent-green) 15%, transparent);
+}
+/* Turn-taking debate: question, sides, moderator, verdict */
+.debate-question {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  line-height: 1.35;
+}
+
+.side-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.side {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 0.6875rem;
+  padding: 2px 4px;
+  border-radius: var(--radius-sm);
+  border-left: 2px solid transparent;
+}
+
+.side.speaking {
+  border-left-color: var(--accent-green);
+  background: color-mix(in srgb, var(--accent-green) 10%, transparent);
+}
+
+.side.conceded {
+  opacity: 0.6;
+}
+
+.side-name {
+  font-weight: 600;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.side-stance {
+  color: var(--text-primary);
+  flex: 1;
+}
+
+.side-tag {
+  font-size: 0.5625rem;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  padding: 1px 5px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-tertiary);
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.side-tag.moved {
+  color: var(--accent-yellow);
+}
+
+.side-tag.conceded {
+  color: var(--accent-red);
+}
+
+.live-status {
+  font-size: 0.6875rem;
+  color: var(--accent-green);
+  font-style: italic;
+}
+
+.stop-reason {
+  margin-left: 6px;
+  font-size: 0.625rem;
+  color: var(--text-muted);
+}
+
+.crux-preview,
+.moderator-note {
+  font-size: 0.6875rem;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.crux-preview {
+  padding: 0 var(--spacing-sm) var(--spacing-xs);
+}
+
+.moderator-note {
+  margin-top: var(--spacing-xs);
+  padding: var(--spacing-xs) var(--spacing-sm);
+  border-left: 2px solid var(--accent-cyan);
+  background: color-mix(in srgb, var(--accent-cyan) 8%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.crux-label {
+  font-size: 0.5625rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.4px;
+  color: var(--accent-cyan);
+  margin-right: 4px;
+}
+
+.response-stance {
+  font-weight: 400;
+  color: var(--text-muted);
+  margin-left: 6px;
+}
+
+.round-topic {
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.round-response.speaking {
+  border-left: 2px solid var(--accent-green);
+}
+
+.verdict-picker,
+.verdict-done {
+  margin: 0 var(--spacing-sm) var(--spacing-xs);
+  padding: var(--spacing-xs) var(--spacing-sm);
+  border-radius: var(--radius-sm);
+  background: var(--bg-tertiary);
+  font-size: 0.6875rem;
+  color: var(--text-secondary);
+  cursor: default;
+}
+
+.verdict-title {
+  font-weight: 600;
+  color: var(--text-primary);
+  margin-bottom: 4px;
+}
+
+.verdict-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.verdict-option {
+  font-size: 0.6875rem;
+  padding: 3px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--bg-secondary);
+  background: var(--bg-secondary);
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.verdict-option.selected {
+  border-color: var(--accent-cyan);
+  color: var(--accent-cyan);
+}
+
+.verdict-rationale {
+  width: 100%;
+  margin-top: 6px;
+  font-size: 0.6875rem;
+  resize: vertical;
+  box-sizing: border-box;
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  border: 1px solid var(--bg-tertiary);
+  border-radius: var(--radius-sm);
+  padding: 4px 6px;
+}
+
+.verdict-submit {
+  margin-top: 4px;
 }
 </style>

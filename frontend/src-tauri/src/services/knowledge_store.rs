@@ -32,6 +32,16 @@ lazy_static! {
     static ref INLINE_CODE_REGEX: Regex = Regex::new(r"`[^`]+`").unwrap();
 }
 
+/// Inserts `key -> id` unless a note with a smaller id already owns the key.
+fn insert_first_wins(index: &mut HashMap<String, String>, key: String, id: &str) {
+    match index.get(&key) {
+        Some(existing) if existing.as_str() <= id => {}
+        _ => {
+            index.insert(key, id.to_string());
+        }
+    }
+}
+
 /// Removes fenced and inline code so link syntax inside code samples creates no graph edges.
 fn strip_code(content: &str) -> String {
     let without_fences = FENCED_CODE_REGEX.replace_all(content, " ");
@@ -234,6 +244,168 @@ impl KnowledgeStore {
         self.meta_cache = notes;
     }
 
+    /// Applies this process's own write (or delete, when `new_path` is `None`) of note
+    /// `id` to the cache without walking the vault. A full `refresh_cache` on every
+    /// write made each save O(vault) and every batch of writes (import, first topic-hub
+    /// sync) O(vault^2). Falls back to the full refresh for the rare cases the
+    /// incremental path doesn't model: duplicate note ids, or an unreadable file.
+    fn apply_own_write(&mut self, id: &str, new_path: Option<&Path>) {
+        let old_paths = self
+            .note_cache
+            .iter()
+            .filter(|(_, cached)| cached.note.id == id)
+            .map(|(path, _)| path.clone())
+            .collect::<Vec<_>>();
+        if old_paths.len() > 1 {
+            self.evict_cached_note(id);
+            self.refresh_cache();
+            return;
+        }
+
+        let new_entry = match new_path {
+            Some(path) => match self.read_cached_note(path) {
+                Some(cached) if cached.note.id == id => Some((path.to_path_buf(), cached)),
+                _ => {
+                    self.evict_cached_note(id);
+                    self.refresh_cache();
+                    return;
+                }
+            },
+            None => None,
+        };
+        // Another file already carrying this id would make it a duplicate: let the
+        // full rebuild apply the first-wins rule.
+        if let Some((path, _)) = &new_entry {
+            if let Some(existing) = self.note_cache.get(path) {
+                if existing.note.id != id {
+                    self.evict_cached_note(id);
+                    self.refresh_cache();
+                    return;
+                }
+            }
+        }
+
+        let old_entry = old_paths
+            .into_iter()
+            .next()
+            .and_then(|path| self.note_cache.remove(&path).map(|cached| (path, cached)));
+        if let Some((path, cached)) = &new_entry {
+            self.note_cache.insert(path.clone(), cached.clone());
+        }
+
+        self.update_lookups(
+            id,
+            old_entry.as_ref().map(|(_, cached)| &cached.note),
+            new_entry
+                .as_ref()
+                .map(|(path, cached)| (path, &cached.note)),
+        );
+    }
+
+    /// Reads one note file plus its stamps, as `refresh_cache` would cache it.
+    fn read_cached_note(&self, path: &Path) -> Option<CachedNote> {
+        let meta = std::fs::metadata(path).ok()?;
+        let stamp = (meta.modified().ok(), meta.len());
+        let note = self.read_note_file(path).ok()?;
+        let overlay_stamp = std::fs::metadata(self.overlay_path(&note.id))
+            .ok()
+            .map(|meta| (meta.modified().ok(), meta.len()));
+        Some(CachedNote {
+            note,
+            stamp,
+            overlay_stamp,
+        })
+    }
+
+    /// Incremental form of `rebuild_lookups` for one note changing from `old` to `new`.
+    /// Keeps the same first-wins-by-id rule for duplicate titles and aliases.
+    fn update_lookups(&mut self, id: &str, old: Option<&Note>, new: Option<(&PathBuf, &Note)>) {
+        if old.is_some() {
+            self.path_index.remove(id);
+            self.meta_cache.retain(|meta| meta.id != id);
+        }
+        if let Some(old) = old {
+            let key = normalize_lookup_key(&old.relative_path);
+            if self.relative_path_index.get(&key).map(String::as_str) == Some(id) {
+                self.relative_path_index.remove(&key);
+            }
+        }
+
+        let old_title = old.map(|note| normalize_lookup_key(&note.title));
+        let new_title = new.map(|(_, note)| normalize_lookup_key(&note.title));
+        let old_aliases = old
+            .map(|note| {
+                note.aliases
+                    .iter()
+                    .map(|a| normalize_lookup_key(a))
+                    .collect::<HashSet<_>>()
+            })
+            .unwrap_or_default();
+        let new_aliases = new
+            .map(|(_, note)| {
+                note.aliases
+                    .iter()
+                    .map(|a| normalize_lookup_key(a))
+                    .collect::<HashSet<_>>()
+            })
+            .unwrap_or_default();
+
+        if old_title != new_title {
+            if let Some(key) = old_title {
+                if self.title_index.get(&key).map(String::as_str) == Some(id) {
+                    self.title_index.remove(&key);
+                    if let Some(winner) =
+                        self.min_id_where(|note| normalize_lookup_key(&note.title) == key)
+                    {
+                        self.title_index.insert(key, winner);
+                    }
+                }
+            }
+        }
+        for key in old_aliases.difference(&new_aliases) {
+            if self.alias_index.get(key).map(String::as_str) == Some(id) {
+                self.alias_index.remove(key);
+                if let Some(winner) = self.min_id_where(|note| {
+                    note.aliases
+                        .iter()
+                        .any(|alias| normalize_lookup_key(alias) == *key)
+                }) {
+                    self.alias_index.insert(key.clone(), winner);
+                }
+            }
+        }
+
+        let Some((path, note)) = new else {
+            return;
+        };
+        self.path_index.insert(id.to_string(), path.clone());
+        self.relative_path_index
+            .insert(normalize_lookup_key(&note.relative_path), id.to_string());
+        if let Some(key) = new_title {
+            insert_first_wins(&mut self.title_index, key, id);
+        }
+        for key in new_aliases {
+            insert_first_wins(&mut self.alias_index, key, id);
+        }
+
+        let meta = NoteMeta::from(note);
+        let position = self.meta_cache.partition_point(|existing| {
+            existing.updated_at > meta.updated_at
+                || (existing.updated_at == meta.updated_at && existing.id < meta.id)
+        });
+        self.meta_cache.insert(position, meta);
+    }
+
+    /// Smallest note id (the first-wins winner) among cached notes matching `predicate`.
+    fn min_id_where(&self, predicate: impl Fn(&Note) -> bool) -> Option<String> {
+        self.note_cache
+            .values()
+            .filter(|cached| predicate(&cached.note))
+            .map(|cached| cached.note.id.as_str())
+            .min()
+            .map(str::to_string)
+    }
+
     /// Overlay sidecar stamps by note id (overlays are written under a read lock,
     /// so they cannot evict the cache themselves).
     fn overlay_stamps(&self) -> HashMap<String, FileStamp> {
@@ -345,8 +517,8 @@ impl KnowledgeStore {
         note.parsed_links = self.extract_links(&note.content, &note.relative_path);
 
         self.write_note_file(&note)?;
-        self.evict_cached_note(&note.id);
-        self.refresh_cache();
+        let path = self.resolve_vault_relative_path(&note.relative_path)?;
+        self.apply_own_write(&note.id, Some(&path));
         self.get_note(&note.id)
     }
 
@@ -452,8 +624,7 @@ impl KnowledgeStore {
             })?;
         }
 
-        self.evict_cached_note(&note.id);
-        self.refresh_cache();
+        self.apply_own_write(&note.id, Some(&new_path));
         self.get_note(&note.id)
     }
 
@@ -476,7 +647,7 @@ impl KnowledgeStore {
         if overlay_path.exists() {
             let _ = std::fs::remove_file(&overlay_path);
         }
-        self.refresh_cache();
+        self.apply_own_write(id, None);
         Ok(())
     }
 
@@ -1774,5 +1945,106 @@ mod tests {
         );
         assert_eq!(links[0].target_title, "Real");
         assert_eq!(links[0].relation, RelationType::Supports);
+    }
+
+    type LookupSnapshot = (
+        Vec<String>,
+        Vec<(String, PathBuf)>,
+        Vec<(String, String)>,
+        Vec<(String, String)>,
+        Vec<(String, String)>,
+    );
+
+    /// Snapshot of every lookup, for comparing the incremental path to a full rebuild.
+    fn lookup_snapshot(store: &KnowledgeStore) -> LookupSnapshot {
+        let sorted = |index: &HashMap<String, String>| {
+            let mut entries = index.clone().into_iter().collect::<Vec<_>>();
+            entries.sort();
+            entries
+        };
+        let mut paths = store.path_index.clone().into_iter().collect::<Vec<_>>();
+        paths.sort();
+        (
+            store
+                .meta_cache
+                .iter()
+                .map(|meta| meta.id.clone())
+                .collect(),
+            paths,
+            sorted(&store.title_index),
+            sorted(&store.alias_index),
+            sorted(&store.relative_path_index),
+        )
+    }
+
+    #[test]
+    fn incremental_writes_keep_lookups_identical_to_a_full_rebuild() {
+        let vault_dir = tempdir().expect("vault tempdir");
+        let data_dir = tempdir().expect("data tempdir");
+        let mut store = KnowledgeStore::new(
+            vault_dir.path().to_path_buf(),
+            data_dir.path().to_path_buf(),
+        );
+
+        let mut ids = Vec::new();
+        for index in 0..12 {
+            let mut create = simple_create(&format!("Shared {}", index % 4), "body");
+            create.aliases = vec![format!("alias {}", index % 3)];
+            ids.push(store.create_note(create).unwrap().id);
+        }
+        store
+            .update_note(
+                &ids[0],
+                NoteUpdate {
+                    title: Some("Renamed".to_string()),
+                    aliases: Some(vec!["alias 9".to_string()]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store
+            .update_note(
+                &ids[1],
+                NoteUpdate {
+                    relative_path: Some("moved/elsewhere.md".to_string()),
+                    content: Some("changed".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store.delete_note(&ids[4]).unwrap();
+        store.delete_note(&ids[5]).unwrap();
+
+        let incremental = lookup_snapshot(&store);
+        store.rebuild_lookups();
+        assert_eq!(incremental, lookup_snapshot(&store));
+
+        let mut fresh = KnowledgeStore::new(
+            vault_dir.path().to_path_buf(),
+            data_dir.path().to_path_buf(),
+        );
+        fresh.refresh_cache();
+        assert_eq!(incremental.1.len(), lookup_snapshot(&fresh).1.len());
+    }
+
+    #[test]
+    fn a_write_does_not_reparse_other_notes() {
+        let vault_dir = tempdir().expect("vault tempdir");
+        let data_dir = tempdir().expect("data tempdir");
+        let mut store = KnowledgeStore::new(
+            vault_dir.path().to_path_buf(),
+            data_dir.path().to_path_buf(),
+        );
+        for index in 0..20 {
+            store
+                .create_note(simple_create(&format!("Note {}", index), "body"))
+                .unwrap();
+        }
+        NOTE_READS.with(|reads| reads.set(0));
+        store
+            .create_note(simple_create("One more", "body"))
+            .unwrap();
+        // One read to cache the new file, one for `get_note`'s return value.
+        assert!(NOTE_READS.with(|reads| reads.get()) <= 2);
     }
 }

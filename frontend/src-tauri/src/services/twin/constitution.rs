@@ -75,6 +75,7 @@ fn behavior_event_for_constitution(event_type: &TraceEventType) -> bool {
             | TraceEventType::InsightCaptured
             | TraceEventType::DebateStarted
             | TraceEventType::DebateContinued
+            | TraceEventType::DebateVerdictRecorded
             | TraceEventType::NoteExported
             | TraceEventType::NoteCanonicalPromoted
             | TraceEventType::DecisionEpisodeCreated
