@@ -323,6 +323,10 @@ cargo build --release --bin grafyn-mcp --no-default-features --features mcp
 
 `.github/workflows/test.yml` — runs on push to main and PRs. Jobs: `release-preflight` (version + Cargo.lock alignment), `rust-tests` (ubuntu-22.04), `frontend-tests` (Vitest), `feedback-pipeline-tests` (`node --test` for the worker and agent policy), `lint` (eslint + file-size tripwire + `cargo clippy -D warnings`), `security` (`npm audit --audit-level=high`), `build` (Vite), `test-summary`. npm audit **blocks** PRs; clippy currently runs with `continue-on-error: true` pending cleanup of pre-existing warnings (see the TODO in the `lint` job). The file-size tripwire (`npm run check:file-sizes`, `scripts/check-file-sizes.cjs`) blocks PRs when any non-test `.rs`/`.vue`/`.js` source file exceeds 2,500 lines.
 
+### Claude Review and @claude
+
+`.github/workflows/claude-review.yml` runs the `code-review` plugin on every same-repo, non-draft PR and posts inline comments (comment-only, never approves or merges). `.github/workflows/claude.yml` answers `@claude` mentions from users with write access. Both use `anthropics/claude-code-action@v1` and need the `ANTHROPIC_API_KEY` secret plus the Claude GitHub App; the review job skips itself when the secret is missing. Neither is a required check.
+
 ### Release Pipeline
 
 `.github/workflows/release.yml` — triggered by `v*` tags. Also supports `workflow_dispatch` with `dry_run` for debugging builds without publishing.
