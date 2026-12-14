@@ -17,6 +17,8 @@ use crate::services::index_commit;
 use crate::services::retrieval::RetrievalResult;
 use crate::AppState;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use tokio::sync::Notify;
 
 /// Shared retrieval helper — acquires the 3 retrieval-pipeline read locks, calls
 /// `retrieval.retrieve()`, and releases all locks before returning. Used by
@@ -64,17 +66,26 @@ pub(crate) async fn remove_note_chunks_from_index(state: &AppState, note_id: &st
     }
 }
 
-pub(crate) async fn rebuild_link_discovery(state: &AppState, notes: &[Note]) {
-    let mut discovery = state.link_discovery.write().await;
-    discovery.bootstrap(notes);
-}
-
 pub(crate) async fn remove_link_discovery_note(state: &AppState, note_id: &str) {
     let mut discovery = state.link_discovery.write().await;
     discovery.remove_note(note_id);
 }
 
+fn topic_hub_epoch_is_current(state: &AppState, epoch: u64) -> bool {
+    state.topic_hub_sync.generation.load(Ordering::SeqCst) == epoch
+}
+
 pub(crate) async fn sync_topic_hubs(state: &AppState) -> Result<Vec<Note>, String> {
+    // A foreground sync supersedes any deferred snapshot that has not applied yet.
+    let epoch = state
+        .topic_hub_sync
+        .generation
+        .fetch_add(1, Ordering::SeqCst)
+        + 1;
+    apply_topic_hub_sync(state, epoch).await
+}
+
+async fn apply_topic_hub_sync(state: &AppState, epoch: u64) -> Result<Vec<Note>, String> {
     let sync_result = {
         let mut store = state.knowledge_store.write().await;
         crate::services::topic_hub::sync_topic_hubs(&mut store)
@@ -93,49 +104,105 @@ pub(crate) async fn sync_topic_hubs(state: &AppState) -> Result<Vec<Note>, Strin
         .cloned()
         .collect::<Vec<_>>();
 
-    for removed_note_id in &sync_result.removed_note_ids {
-        remove_note_chunks_from_index(state, removed_note_id).await;
-        remove_link_discovery_note(state, removed_note_id).await;
+    if topic_hub_epoch_is_current(state, epoch) {
+        for removed_note_id in &sync_result.removed_note_ids {
+            if !topic_hub_epoch_is_current(state, epoch) {
+                break;
+            }
+            remove_note_chunks_from_index(state, removed_note_id).await;
+            remove_link_discovery_note(state, removed_note_id).await;
 
-        let mut search = state.search_service.write().await;
-        if let Err(error) = index_commit::remove_note_for_search(&mut search, removed_note_id) {
-            log::error!(
-                "Failed to remove topic-hub note '{}' from search index: {}",
-                removed_note_id,
-                error
-            );
-        }
-        if let Err(error) = index_commit::commit_search(&mut search) {
-            log::error!(
-                "Failed to commit search index after topic-hub removal: {}",
-                error
-            );
-        }
-    }
-
-    if !changed_notes.is_empty() {
-        {
             let mut search = state.search_service.write().await;
-            for note in &changed_notes {
-                if let Err(error) = index_commit::index_note_for_search(&mut search, note) {
-                    log::error!("Failed to index topic-hub note '{}': {}", note.id, error);
-                }
+            if !topic_hub_epoch_is_current(state, epoch) {
+                break;
+            }
+            if let Err(error) = index_commit::remove_note_for_search(&mut search, removed_note_id) {
+                log::error!(
+                    "Failed to remove topic-hub note '{}' from search index: {}",
+                    removed_note_id,
+                    error
+                );
             }
             if let Err(error) = index_commit::commit_search(&mut search) {
-                log::error!("Failed to commit search index after topic sync: {}", error);
+                log::error!(
+                    "Failed to commit search index after topic-hub removal: {}",
+                    error
+                );
+            }
+        }
+    }
+
+    if !changed_notes.is_empty() && topic_hub_epoch_is_current(state, epoch) {
+        {
+            let mut search = state.search_service.write().await;
+            if topic_hub_epoch_is_current(state, epoch) {
+                for note in &changed_notes {
+                    if let Err(error) = index_commit::index_note_for_search(&mut search, note) {
+                        log::error!("Failed to index topic-hub note '{}': {}", note.id, error);
+                    }
+                }
+                if let Err(error) = index_commit::commit_search(&mut search) {
+                    log::error!("Failed to commit search index after topic sync: {}", error);
+                }
             }
         }
 
-        sync_chunk_index_for_notes(state, &changed_notes).await;
+        {
+            let mut chunks = state.chunk_index.write().await;
+            if topic_hub_epoch_is_current(state, epoch) {
+                for note in &changed_notes {
+                    if let Err(error) = chunks.index_note_chunks(note) {
+                        log::error!("Failed to index chunks for note '{}': {}", note.id, error);
+                    }
+                }
+                if let Err(error) = chunks.commit() {
+                    log::error!("Failed to commit chunk index: {}", error);
+                }
+            }
+        }
     }
 
+    // The snapshot in `sync_result` was taken under the store lock above, then
+    // that lock was released. Tests can hold the older sync here so a newer one
+    // runs to completion before this snapshot is written into the graph.
+    #[cfg(test)]
+    if state
+        .topic_hub_sync
+        .apply_gate_armed
+        .swap(false, Ordering::SeqCst)
     {
-        let mut graph = state.graph_index.write().await;
-        graph.sync_notes(&sync_result.all_notes);
+        let release = state.topic_hub_sync.apply_gate_release.notified();
+        tokio::pin!(release);
+        state
+            .topic_hub_sync
+            .apply_gate_reached
+            .store(true, Ordering::SeqCst);
+        release.await;
     }
 
-    // Cheap for unchanged notes (content-hash skip).
-    rebuild_link_discovery(state, &sync_result.all_notes).await;
+    let applied = {
+        let mut graph = state.graph_index.write().await;
+        if topic_hub_epoch_is_current(state, epoch) {
+            graph.sync_notes(&sync_result.all_notes);
+            true
+        } else {
+            false
+        }
+    };
+    if !applied {
+        log::debug!("Dropped stale topic hub snapshot {epoch}; a newer sync owns the graph");
+        let store = state.knowledge_store.read().await;
+        return Ok(store.cached_full_notes());
+    }
+
+    // Cheap for unchanged notes (content-hash skip). Held with the discovery
+    // lock so a newer snapshot cannot be overwritten by this one.
+    {
+        let mut discovery = state.link_discovery.write().await;
+        if topic_hub_epoch_is_current(state, epoch) {
+            discovery.bootstrap(&sync_result.all_notes);
+        }
+    }
 
     Ok(sync_result.all_notes)
 }
@@ -217,7 +284,11 @@ pub(crate) async fn commit_note_writes(
     note_ids: &[String],
     reason: &str,
 ) -> Result<Vec<Note>, String> {
-    log::debug!("commit_note_writes ({}): {} note(s)", reason, note_ids.len());
+    log::debug!(
+        "commit_note_writes ({}): {} note(s)",
+        reason,
+        note_ids.len()
+    );
     let mut notes = Vec::with_capacity(note_ids.len());
     {
         let store = state.knowledge_store.read().await;
@@ -257,10 +328,74 @@ pub(crate) async fn commit_note_writes(
 /// Debounce window for the background topic-hub sync scheduled by interactive saves.
 const TOPIC_HUB_SYNC_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(750);
 
-/// Bumped by every scheduled hub sync; a pending sync only runs if no newer one was
-/// scheduled during its debounce window, so a burst of saves costs one sync.
-static TOPIC_HUB_SYNC_GENERATION: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+/// Per-app debounce state for [`schedule_topic_hub_sync`]. Kept on [`AppState`]
+/// so two vaults (or two tests) cannot cancel each other's sync.
+pub(crate) struct TopicHubSyncControl {
+    /// Bumped by every scheduled hub sync and by every foreground
+    /// [`sync_topic_hubs`]. A deferred snapshot may be applied only while this
+    /// still matches the generation captured when that sync was scheduled.
+    generation: AtomicU64,
+    /// Scheduled tasks that have not finished waiting or syncing.
+    pending: AtomicU64,
+    /// Set by [`flush_topic_hub_sync`] so a task that has not armed its waiter
+    /// yet still skips the debounce.
+    flush_requested: AtomicBool,
+    flush: Notify,
+    settled: Notify,
+    /// How many scheduled syncs passed the debounce check and called into the
+    /// hub sync. Tests use this to see coalescing without sleeping on a clock.
+    #[cfg(test)]
+    applies: AtomicU64,
+    /// One-shot pause after the vault snapshot and before `graph.sync_notes`.
+    /// Tests arm it so an older sync can be held while a newer one finishes.
+    #[cfg(test)]
+    apply_gate_armed: AtomicBool,
+    #[cfg(test)]
+    apply_gate_reached: AtomicBool,
+    #[cfg(test)]
+    apply_gate_release: Notify,
+}
+
+impl TopicHubSyncControl {
+    pub(crate) fn new() -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            pending: AtomicU64::new(0),
+            flush_requested: AtomicBool::new(false),
+            flush: Notify::new(),
+            settled: Notify::new(),
+            #[cfg(test)]
+            applies: AtomicU64::new(0),
+            #[cfg(test)]
+            apply_gate_armed: AtomicBool::new(false),
+            #[cfg(test)]
+            apply_gate_reached: AtomicBool::new(false),
+            #[cfg(test)]
+            apply_gate_release: Notify::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn applies(&self) -> u64 {
+        self.applies.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn arm_apply_gate(&self) {
+        self.apply_gate_reached.store(false, Ordering::SeqCst);
+        self.apply_gate_armed.store(true, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_gate_reached(&self) -> bool {
+        self.apply_gate_reached.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn release_apply_gate(&self) {
+        self.apply_gate_release.notify_waiters();
+    }
+}
 
 /// Interactive form of [`commit_note_write`] for the editor's save path. The note is
 /// indexed into search, chunks, the link graph and link discovery before this returns,
@@ -295,21 +430,88 @@ pub(crate) async fn commit_note_write_deferred(
     Ok(())
 }
 
-/// Runs [`sync_topic_hubs`] in the background after [`TOPIC_HUB_SYNC_DEBOUNCE`],
+/// Decrements the pending count when a scheduled task ends, including on panic,
+/// so [`flush_topic_hub_sync`] cannot wait on a task that will never report in.
+struct FinishPendingHubSync {
+    state: AppState,
+}
+
+impl Drop for FinishPendingHubSync {
+    fn drop(&mut self) {
+        if self
+            .state
+            .topic_hub_sync
+            .pending
+            .fetch_sub(1, Ordering::SeqCst)
+            == 1
+        {
+            self.state.topic_hub_sync.settled.notify_waiters();
+        }
+    }
+}
+
+/// Runs [`apply_topic_hub_sync`] in the background after [`TOPIC_HUB_SYNC_DEBOUNCE`],
 /// coalescing bursts of calls into one sync.
 pub(crate) fn schedule_topic_hub_sync(state: &AppState) {
-    use std::sync::atomic::Ordering;
-    let generation = TOPIC_HUB_SYNC_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+    let generation = state
+        .topic_hub_sync
+        .generation
+        .fetch_add(1, Ordering::SeqCst)
+        + 1;
+    state.topic_hub_sync.pending.fetch_add(1, Ordering::SeqCst);
     let state = state.clone();
     tokio::spawn(async move {
-        tokio::time::sleep(TOPIC_HUB_SYNC_DEBOUNCE).await;
-        if TOPIC_HUB_SYNC_GENERATION.load(Ordering::SeqCst) != generation {
-            return;
+        let _finish = FinishPendingHubSync {
+            state: state.clone(),
+        };
+        // Arm the waiter before reading the flag so a flush that arrives in
+        // between cannot be missed (`notify_waiters` does not store a permit).
+        let flush = state.topic_hub_sync.flush.notified();
+        tokio::pin!(flush);
+        flush.as_mut().enable();
+        if !state.topic_hub_sync.flush_requested.load(Ordering::SeqCst) {
+            tokio::select! {
+                _ = tokio::time::sleep(TOPIC_HUB_SYNC_DEBOUNCE) => {}
+                _ = &mut flush => {}
+            }
         }
-        if let Err(error) = sync_topic_hubs(&state).await {
-            log::error!("Background topic hub sync failed: {}", error);
+        if topic_hub_epoch_is_current(&state, generation) {
+            #[cfg(test)]
+            state.topic_hub_sync.applies.fetch_add(1, Ordering::SeqCst);
+            if let Err(error) = apply_topic_hub_sync(&state, generation).await {
+                log::error!("Background topic hub sync failed: {}", error);
+            }
         }
     });
+}
+
+/// Runs a topic-hub sync that is still inside [`TOPIC_HUB_SYNC_DEBOUNCE`].
+/// Called when the app is exiting so a pending sync is not dropped with the runtime.
+pub(crate) async fn flush_topic_hub_sync(state: &AppState) {
+    loop {
+        if state.topic_hub_sync.pending.load(Ordering::SeqCst) == 0 {
+            state
+                .topic_hub_sync
+                .flush_requested
+                .store(false, Ordering::SeqCst);
+            if state.topic_hub_sync.pending.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            continue;
+        }
+        state
+            .topic_hub_sync
+            .flush_requested
+            .store(true, Ordering::SeqCst);
+        state.topic_hub_sync.flush.notify_waiters();
+        let settled = state.topic_hub_sync.settled.notified();
+        tokio::pin!(settled);
+        settled.as_mut().enable();
+        if state.topic_hub_sync.pending.load(Ordering::SeqCst) == 0 {
+            continue;
+        }
+        settled.await;
+    }
 }
 
 /// Single chokepoint for "a note was just deleted from the vault and needs
@@ -377,6 +579,7 @@ mod commit_note_write_tests {
     use crate::services::twin::TwinStore;
     use crate::AppState;
     use std::sync::Arc;
+    use std::time::Duration;
     use tempfile::TempDir;
     use tokio::sync::RwLock;
 
@@ -413,6 +616,7 @@ mod commit_note_write_tests {
             link_discovery: Arc::new(RwLock::new(LinkDiscoveryService::new(data_path.clone()))),
             twin_store: Arc::new(RwLock::new(TwinStore::new(data_path.join("twin")))),
             boot_state: Arc::new(RwLock::new(BootStatus::default())),
+            topic_hub_sync: Arc::new(TopicHubSyncControl::new()),
         };
 
         (state, vault_dir, data_dir)
@@ -760,5 +964,217 @@ mod commit_note_write_tests {
             .collect::<Vec<_>>();
         assert!(backlinks.contains(&"note-0".to_string()), "{backlinks:?}");
         assert!(backlinks.contains(&"note-1".to_string()), "{backlinks:?}");
+    }
+
+    fn draft_note(title: &str, content: &str, tags: &[&str]) -> NoteCreate {
+        NoteCreate {
+            title: title.to_string(),
+            content: content.to_string(),
+            relative_path: None,
+            aliases: Vec::new(),
+            status: NoteStatus::Draft,
+            tags: tags.iter().map(|tag| (*tag).to_string()).collect(),
+            schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
+            migration_source: None,
+            optimizer_managed: false,
+            properties: Default::default(),
+        }
+    }
+
+    async fn topic_hub_count(state: &AppState) -> usize {
+        let store = state.knowledge_store.read().await;
+        store
+            .cached_full_notes()
+            .iter()
+            .filter(|note| note.is_topic_hub())
+            .count()
+    }
+
+    /// Let spawned debounce tasks register their timers before paused time moves.
+    async fn arm_scheduled_syncs() {
+        tokio::task::yield_now().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_of_schedules_runs_one_hub_sync_after_the_debounce() {
+        let (state, _vault_dir, _data_dir) = build_test_state();
+        {
+            let mut store = state.knowledge_store.write().await;
+            store
+                .create_note(draft_note(
+                    "Marsupial Field Notes",
+                    "Stable opening sentence about marsupials.\n\nLater detail.",
+                    &["marsupials"],
+                ))
+                .expect("note should be created");
+        }
+
+        for _ in 0..5 {
+            schedule_topic_hub_sync(&state);
+        }
+        arm_scheduled_syncs().await;
+
+        tokio::time::sleep(TOPIC_HUB_SYNC_DEBOUNCE - Duration::from_millis(1)).await;
+        assert_eq!(
+            state.topic_hub_sync.applies(),
+            0,
+            "debounce should still be holding the burst"
+        );
+        assert_eq!(topic_hub_count(&state).await, 0);
+
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        for _ in 0..40 {
+            if state.topic_hub_sync.applies() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            state.topic_hub_sync.applies(),
+            1,
+            "five schedules inside one window should run one hub sync"
+        );
+        assert_eq!(topic_hub_count(&state).await, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_hub_sync_is_applied_on_shutdown_flush() {
+        let (state, _vault_dir, _data_dir) = build_test_state();
+        {
+            let mut store = state.knowledge_store.write().await;
+            store
+                .create_note(draft_note(
+                    "Quokka Range",
+                    "Stable opening sentence about quokkas.\n\nLater detail.",
+                    &["quokkas"],
+                ))
+                .expect("note should be created");
+        }
+
+        schedule_topic_hub_sync(&state);
+        arm_scheduled_syncs().await;
+        assert_eq!(state.topic_hub_sync.applies(), 0);
+        let started = tokio::time::Instant::now();
+
+        flush_topic_hub_sync(&state).await;
+
+        assert_eq!(
+            state.topic_hub_sync.applies(),
+            1,
+            "shutdown flush should run the pending hub sync without waiting out the debounce"
+        );
+        assert_eq!(topic_hub_count(&state).await, 1);
+        assert_eq!(
+            started.elapsed(),
+            Duration::ZERO,
+            "flush should not advance the debounce clock"
+        );
+    }
+
+    async fn outgoing_to(state: &AppState, note_id: &str) -> Vec<String> {
+        state
+            .graph_index
+            .read()
+            .await
+            .get_outgoing(note_id)
+            .into_iter()
+            .map(|meta| meta.title)
+            .collect()
+    }
+
+    /// The older sync is held after it has snapshotted the vault and before
+    /// `graph.sync_notes`. A newer sync finishes, then the older one is released.
+    /// The graph must keep the newer wikilink.
+    #[tokio::test(start_paused = true)]
+    async fn older_deferred_sync_does_not_clobber_a_newer_graph() {
+        let (state, _vault_dir, _data_dir) = build_test_state();
+        let source_id = {
+            let mut store = state.knowledge_store.write().await;
+            let source_id = store
+                .create_note(draft_note(
+                    "Source Note",
+                    "Stable opening sentence about marsupials.\n\nLater detail.",
+                    &["marsupials"],
+                ))
+                .expect("source note should be created")
+                .id;
+            store
+                .create_note(draft_note(
+                    "Harbor Note",
+                    "The harbor colony is the link target.",
+                    &[],
+                ))
+                .expect("harbor note should be created");
+            source_id
+        };
+
+        state.topic_hub_sync.arm_apply_gate();
+        schedule_topic_hub_sync(&state);
+        arm_scheduled_syncs().await;
+        tokio::time::sleep(TOPIC_HUB_SYNC_DEBOUNCE).await;
+        for _ in 0..40 {
+            if state.topic_hub_sync.apply_gate_reached() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            state.topic_hub_sync.apply_gate_reached(),
+            "older sync should be waiting to apply its snapshot"
+        );
+        assert!(
+            state
+                .graph_index
+                .read()
+                .await
+                .get_note_meta(&source_id)
+                .is_none(),
+            "older sync should not have written the graph yet"
+        );
+
+        {
+            let mut store = state.knowledge_store.write().await;
+            store
+                .update_note(
+                    &source_id,
+                    NoteUpdate {
+                        content: Some(
+                            "Stable opening sentence about marsupials.\n\nSee [[Harbor Note]] for the colony."
+                                .to_string(),
+                        ),
+                        ..Default::default()
+                    },
+                )
+                .expect("source note should gain a wikilink");
+        }
+        schedule_topic_hub_sync(&state);
+        arm_scheduled_syncs().await;
+        tokio::time::sleep(TOPIC_HUB_SYNC_DEBOUNCE).await;
+        let mut newer_applied = false;
+        for _ in 0..40 {
+            newer_applied = outgoing_to(&state, &source_id)
+                .await
+                .iter()
+                .any(|title| title == "Harbor Note");
+            if newer_applied {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            newer_applied,
+            "newer sync should apply the wikilink while the older snapshot is still held"
+        );
+
+        state.topic_hub_sync.release_apply_gate();
+        for _ in 0..40 {
+            tokio::task::yield_now().await;
+        }
+
+        let outgoing = outgoing_to(&state, &source_id).await;
+        assert!(
+            outgoing.iter().any(|title| title == "Harbor Note"),
+            "older deferred sync overwrote the newer graph with its stale snapshot; outgoing={outgoing:?}"
+        );
     }
 }
