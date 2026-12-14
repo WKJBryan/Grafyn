@@ -34,6 +34,10 @@ lazy_static! {
     static ref WIKILINK_RE: Regex = Regex::new(r"\[\[.+?\]\]").unwrap();
     static ref FENCED_CODE_RE: Regex = Regex::new(r"(?s)```.*?```").unwrap();
     static ref INLINE_CODE_RE: Regex = Regex::new(r"`[^`]+`").unwrap();
+}
+
+#[cfg(test)]
+lazy_static! {
     static ref JSON_ARRAY_RE: Regex = Regex::new(r"(?s)\[.*\]").unwrap();
 }
 
@@ -178,6 +182,7 @@ pub struct RankedLinkCandidate {
     pub snippet: String,
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq)]
 pub struct LlmCandidateUpdate {
     pub target_id: String,
@@ -978,6 +983,7 @@ pub fn sample_exploratory_candidates(
         .collect()
 }
 
+#[cfg(test)]
 pub fn parse_llm_rerank_response(response: &str) -> Vec<LlmCandidateUpdate> {
     let json_slice = match JSON_ARRAY_RE.find(response) {
         Some(matched) => matched.as_str(),

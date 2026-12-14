@@ -53,7 +53,8 @@ enum CompactDecision {
     Skip,
     /// Some((parent_key, memory)) when the reused dream was seeded from the
     /// previous turn and must be copied to the parent key.
-    Reuse(Option<(String, CanvasWorkingMemory)>),
+    /// Boxed so the enum stays small; the memory document is the large field.
+    Reuse(Box<Option<(String, CanvasWorkingMemory)>>),
     Compile(Box<CompactCompile>),
 }
 
@@ -103,6 +104,7 @@ pub(super) fn conversation_tokens(turns: &[ConversationTurn]) -> usize {
         .sum()
 }
 
+#[cfg(test)]
 pub(super) fn build_canvas_messages(
     session: &CanvasSession,
     request: &PromptRequest,
@@ -465,11 +467,10 @@ fn merge_working_memory(
 
 fn extract_memory_json(raw: &str) -> Option<CanvasWorkingMemory> {
     let trimmed = raw.trim();
-    let json_slice = if let Some(start) = trimmed.find('{') {
+    let json_slice = {
+        let start = trimmed.find('{')?;
         let end = trimmed.rfind('}')?;
         &trimmed[start..=end]
-    } else {
-        return None;
     };
     serde_json::from_str::<Value>(json_slice)
         .ok()
@@ -621,6 +622,7 @@ model_positions is an array of {model_id, stance}. retrieval_cues is an array of
 needs_vault is true/false/null. Keep discussed under 120 words. Do not invent facts. \
 Do not write constitution or identity claims.";
 
+#[cfg(test)]
 pub(super) fn compact_branch_memory(
     session: &mut CanvasSession,
     request: &PromptRequest,
@@ -630,7 +632,7 @@ pub(super) fn compact_branch_memory(
     match prepare_branch_compact(session, request, threshold) {
         CompactDecision::Skip => CompactAction::Skipped,
         CompactDecision::Reuse(seeded) => {
-            if let Some((key, memory)) = seeded {
+            if let Some((key, memory)) = *seeded {
                 session.branch_memories.insert(key, memory);
             }
             CompactAction::Reused
@@ -693,7 +695,7 @@ pub(super) async fn compact_branch_memory_live(
     match prepare_branch_compact(session, request, threshold) {
         CompactDecision::Skip => CompactAction::Skipped,
         CompactDecision::Reuse(seeded) => {
-            if let Some((key, memory)) = seeded {
+            if let Some((key, memory)) = *seeded {
                 session.branch_memories.insert(key.clone(), memory.clone());
                 persist_branch_memory(state, window, session, &key, &memory).await;
             }
@@ -784,7 +786,7 @@ fn prepare_branch_compact(
         },
     };
     if covering_dream_reusable(&previous, &chain, threshold) {
-        return CompactDecision::Reuse(seeded.then(|| (branch_key, previous)));
+        return CompactDecision::Reuse(Box::new(seeded.then_some((branch_key, previous))));
     }
     CompactDecision::Compile(Box::new(CompactCompile {
         user_prompt: build_compact_user_prompt(&previous, &chain),

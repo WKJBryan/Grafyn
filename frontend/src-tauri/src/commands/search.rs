@@ -61,7 +61,7 @@ pub async fn find_similar(
         &graph,
         &query_str,
         limit + 1,
-        &[note_id.clone()],
+        std::slice::from_ref(&note_id),
     )?;
 
     // Convert RetrievalResult → SearchResult, filtering out the source note

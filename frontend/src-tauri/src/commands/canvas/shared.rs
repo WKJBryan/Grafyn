@@ -117,9 +117,11 @@ mod tests {
 
     #[test]
     fn model_route_uses_ollama_for_all_vault_context_when_configured() {
-        let mut settings = crate::models::settings::UserSettings::default();
-        settings.twin_llm_provider = "ollama".to_string();
-        settings.ollama_model = "llama3.1:8b".to_string();
+        let settings = crate::models::settings::UserSettings {
+            twin_llm_provider: "ollama".to_string(),
+            ollama_model: "llama3.1:8b".to_string(),
+            ..Default::default()
+        };
 
         let decision_route = resolve_model_route(
             &PromptType::Decision,
@@ -168,9 +170,11 @@ mod tests {
 
     #[test]
     fn model_route_allows_openrouter_for_vault_context_override() {
-        let mut settings = crate::models::settings::UserSettings::default();
-        settings.twin_llm_provider = "ollama".to_string();
-        settings.ollama_model = "llama3.1:8b".to_string();
+        let settings = crate::models::settings::UserSettings {
+            twin_llm_provider: "ollama".to_string(),
+            ollama_model: "llama3.1:8b".to_string(),
+            ..Default::default()
+        };
 
         let route = resolve_model_route(
             &PromptType::Decision,
@@ -186,8 +190,10 @@ mod tests {
 
     #[test]
     fn model_route_fails_closed_when_local_twin_model_is_missing() {
-        let mut settings = crate::models::settings::UserSettings::default();
-        settings.twin_llm_provider = "ollama".to_string();
+        let settings = crate::models::settings::UserSettings {
+            twin_llm_provider: "ollama".to_string(),
+            ..Default::default()
+        };
 
         let error = resolve_model_route(
             &PromptType::Decision,

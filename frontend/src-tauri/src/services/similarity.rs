@@ -16,7 +16,6 @@ use std::collections::{HashMap, HashSet};
 /// Trait for vector representations that support cosine similarity.
 pub trait TextVector {
     fn cosine_similarity(&self, other: &Self) -> f64;
-    fn dimension(&self) -> usize;
 }
 
 /// Trait for encoding text into vector representations.
@@ -24,10 +23,6 @@ pub trait SimilarityProvider {
     type Vector: TextVector;
 
     fn encode(&self, text: &str) -> Self::Vector;
-
-    fn encode_batch(&self, texts: &[&str]) -> Vec<Self::Vector> {
-        texts.iter().map(|t| self.encode(t)).collect()
-    }
 
     fn similarity(&self, a: &str, b: &str) -> f64 {
         let va = self.encode(a);
@@ -86,10 +81,6 @@ impl TextVector for SparseTfVector {
         }
 
         dot_product / magnitude
-    }
-
-    fn dimension(&self) -> usize {
-        self.terms.len()
     }
 }
 
@@ -218,15 +209,5 @@ mod tests {
         );
         assert!(sim > 0.0);
         assert!(sim <= 1.0);
-    }
-
-    #[test]
-    fn test_dimension() {
-        let v = SparseTfVector::from_terms(
-            [("aaa".to_string(), 1.0), ("bbb".to_string(), 2.0)]
-                .into_iter()
-                .collect(),
-        );
-        assert_eq!(v.dimension(), 2);
     }
 }

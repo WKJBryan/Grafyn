@@ -100,7 +100,7 @@ pub async fn send_prompt(
     // Create initial responses map with positions
     let mut responses: HashMap<String, ModelResponse> = HashMap::new();
     for (i, model_id) in request.models.iter().enumerate() {
-        let model_name = model_id.split('/').last().unwrap_or(model_id).to_string();
+        let model_name = model_id.split('/').next_back().unwrap_or(model_id).to_string();
         let llm_y = prompt_pos.y + (i as f64) * LLM_NODE_Y_STEP;
         responses.insert(
             model_id.clone(),
@@ -621,7 +621,7 @@ pub async fn add_models_to_tile(
         let mut session = store.get_session(&session_id).map_err(|e| e.to_string())?;
         if let Some(t) = session.prompt_tiles.iter_mut().find(|t| t.id == tile_id) {
             for (i, model_id) in model_ids.iter().enumerate() {
-                let model_name = model_id.split('/').last().unwrap_or(model_id).to_string();
+                let model_name = model_id.split('/').next_back().unwrap_or(model_id).to_string();
                 let llm_y = prompt_pos.y + ((existing_count + i) as f64) * LLM_NODE_Y_STEP;
                 let response = ModelResponse {
                     id: uuid::Uuid::new_v4().to_string(),
