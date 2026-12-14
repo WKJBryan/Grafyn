@@ -35,11 +35,11 @@ Every wrong prediction has exactly one of four root causes. Each phase attacks a
 
 | # | Finding | Where |
 |---|---------|-------|
-| 1 | **No accuracy measurement exists.** `DecisionEpisode` captures decision/options/chosen_option/outcome/regret, but nothing compares a twin prediction to the actual choice. `ReflectionScores` measure style traits via phrase matching, not correctness. Export splits are written but unconsumed. | `models/twin.rs:344-375`, `services/twin_store.rs:3063-3239`, export at `twin_store.rs:1736-1930` |
-| 2 | **The richest asset is treated as a peripheral log.** `DecisionEpisode` — situation, options, choice, rationale, outcome — is exactly the structure of a behavioral-cloning exemplar, but it is never retrieved into twin context. The context is built from *abstracted records about* the user instead of *demonstrations by* the user. | `commands/canvas.rs:2827-2999` (`build_twin_context_prompt`) |
-| 3 | **Retrieval is purely lexical.** Tantivy BM25 + keyword overlap; `SimilarityProvider` is a designed-but-unimplemented embedding path. "Should I take the Denver job?" cannot retrieve "I value proximity to family over salary" — nor the past case where the user turned down a relocation. | `services/search.rs`, `twin_store.rs:3662-3701` (`twin_record_relevance`), `services/similarity.rs:6-9` |
-| 4 | **Twin inference learns app habits, not the user.** `local-signal-v1` = 13 hardcoded heuristics ("uses debate", "prefers structured answers"). Verbatim rationales, corrections, debate choices, and decision lessons sit unmined as 220-char excerpts. | `twin_store.rs:270-397`, signals at `twin_store.rs:3313-3498` |
-| 5 | **Context dilution.** ALL endorsed/auto-promoted records enter every twin prompt regardless of relevance; no total token budget. Endorsement is a data-quality verification flag being misused as an inclusion privilege. | `commands/canvas.rs:2827-2999` |
+| 1 | **No accuracy measurement exists.** `DecisionEpisode` captures decision/options/chosen_option/outcome/regret, but nothing compares a twin prediction to the actual choice. `ReflectionScores` measure style traits via phrase matching, not correctness. Export splits are written but unconsumed. | `models/twin.rs` (`DecisionEpisode`), `services/twin/decisions/reflections.rs` (`ReflectionScores`), export in `services/twin/export.rs` |
+| 2 | **Past decisions are retrieved, lexically.** `build_twin_context_prompt` always writes `## Past Decision Cases` from `select_decision_cases` (up to 5). The prompt tells the model to weight those cases above abstracted records. A query with no keyword overlap still includes the two most recent decided episodes. An empty selection writes a placeholder line. | `commands/canvas/context.rs` (`build_twin_context_prompt`, `MAX_TWIN_CASE_CONTEXT`), `services/twin/decisions/mirror.rs` (`select_decision_cases`) |
+| 3 | **Retrieval is purely lexical.** Tantivy BM25 + keyword overlap; `SimilarityProvider` is a designed-but-unimplemented embedding path. "Should I take the Denver job?" cannot retrieve "I value proximity to family over salary" by meaning alone. | `services/search.rs`, `services/twin/records.rs` (`twin_record_relevance`), `services/similarity.rs` |
+| 4 | **Twin inference learns app habits, not the user.** `local-signal-v1` = 13 hardcoded heuristics ("uses debate", "prefers structured answers"). Verbatim rationales, corrections, debate choices, and decision lessons sit unmined as 220-char excerpts. | `services/twin/records.rs` (`TWIN_INFERENCE_VERSION`, `signal_definition`), excerpts in `services/twin/shared.rs` (`EXCERPT_MAX_CHARS`) |
+| 5 | **Approved records are capped by relevance.** `select_context_records` keeps at most 12 relevance-matched endorsed or auto-promoted records. When none match, it keeps 3 confidence-ranked records. Candidate records are included only when relevance is greater than 0, and at most 8 of them. | `services/twin/records.rs` (`MAX_TWIN_APPROVED_CONTEXT_RECORDS` = 12, `MAX_TWIN_APPROVED_FALLBACK_RECORDS` = 3, `MAX_TWIN_CANDIDATE_CONTEXT_RECORDS` = 8) |
 | 6 | **Temporal validity is unmodeled.** `valid_from`/`valid_until` exist but are never populated; `RecordLink "supersedes"` is never created by product code; recency decay conflates "old" with "no longer true". | `models/twin.rs` (RecordLink), recency decay in `services/retrieval/priority.rs` |
 | 7 | **Capture is 100% active and high-burden, and the twin never makes a falsifiable prediction.** | `CanvasContainer.vue` feedback controls, `TwinReviewView.vue` |
 
@@ -257,9 +257,11 @@ Conditioning-catalog variants (contrastive pairs, frame-then-decide, generate-th
 ## Critical Files
 
 - `frontend/src-tauri/src/models/twin.rs` — `DecisionEpisode` extension (`TwinPrediction`), `RecordLink`, `valid_from`/`valid_until`, export models
-- `frontend/src-tauri/src/services/twin_store.rs` — relevance, export splits, miner integration, correction bank
-- `frontend/src-tauri/src/services/twin_miner.rs` — (new) case mining from imports/traces
-- `frontend/src-tauri/src/commands/canvas.rs` — Decision tile lifecycle, `build_twin_context_prompt` (selection policy lives here)
+- `frontend/src-tauri/src/services/twin/records.rs` — `twin_record_relevance`, `select_context_records`, `local-signal-v1`
+- `frontend/src-tauri/src/services/twin/export.rs` — JSONL export splits
+- `frontend/src-tauri/src/services/twin/decisions/mirror.rs` — `select_decision_cases`
+- `frontend/src-tauri/src/services/twin_miner.rs` — planned case mining from imports and traces; not in the tree
+- `frontend/src-tauri/src/commands/canvas/context.rs` — `build_twin_context_prompt` (selection policy lives here)
 - `frontend/src-tauri/src/services/similarity.rs` — `SimilarityProvider` embedding path
 - `frontend/src-tauri/src/services/ollama.rs` — embeddings endpoint
 - `frontend/src-tauri/src/services/retrieval/mod.rs` — graph-neighbor expansion pattern to extend

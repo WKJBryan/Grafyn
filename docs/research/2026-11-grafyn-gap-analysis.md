@@ -13,7 +13,7 @@ High-confidence + low-effort first. "Effort" is an engineering guess, not a comm
 | # | Implication | Key evidence | Confidence | Effort | Where it lands |
 |---|---|---|---|---|---|
 | 1 | Log the **full per-option probability vector** + exact elicitation prompt, model, temperature at seal time — not just argmax + one confidence number | Gneiting & Raftery 2007; Tian et al. 2023 | High | Low | `models/twin.rs` (`TwinPrediction`), export in `services/twin/export.rs` |
-| 2 | **Freeze question + options at seal**: hash the sealed payload; any post-seal edit voids the episode (new seal = new row) | COMPare, Trials 2019 | High | Low | `services/twin/decisions.rs` |
+| 2 | **Freeze question + options at seal**: hash the sealed payload; any post-seal edit voids the episode (new seal = new row) | COMPare, Trials 2019 | High | Low | `services/twin/decisions/` |
 | 3 | Log **`twin_answer_visible_before_choice`** (+ answer render timestamp) alongside the existing `initial_leaning` plan | Logg et al. 2019; Fogliato et al. 2022 | High | Low | `models/twin.rs`, `commands/twin.rs` |
 | 4 | Add **`repeat_of: Option<episode_id>`** so disguised repeat items can measure the user's own test-retest ceiling | Park et al. 2024 (85% normalized vs 81% self-consistency); DCE retest studies | High | Low | `models/twin.rs`, external harness consumes |
 | 5 | Give the dream document a **structured standing-facts/corrections list with update-on-conflict semantics** — prose summaries silently lose user corrections | Mem0 2025; Xu et al. ACL 2022 (staleness) | High | Medium | `commands/canvas/working_memory.rs` |

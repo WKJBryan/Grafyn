@@ -10,7 +10,7 @@ These are non-negotiable design constraints, not style preferences:
 - **Twin records are evidence-linked claims, not personality labels.** Every inferred record must trace back to the prompts, sessions, and excerpts that support it.
 - **Never train on or use records marked `rejected`, `private`, or `no_train`.** Rejected records exist only as exportable negative evidence.
 - **Candidate records** may influence live RAG answers only when relevant to the prompt, and must be disclosed as tentative.
-- **Advisor mode is the default** for decision support. **Simulation mode requires a configured Twin Identity** and uses first-person model-facing instructions; disclosure that it's a configured simulation belongs in the app UI and docs, not inside the Simulation system prompt.
+- **Simulation is the canvas default.** The prompt dialog starts on Simulation (`PromptDialog.vue`), and choosing a decision prompt forces Simulation. Simulation requires a configured Twin Identity and uses first-person model-facing instructions; disclosure that it's a configured simulation belongs in the app UI and docs, not inside the Simulation system prompt. Advisor is the decision-support mode.
 - **Twin accuracy evaluation is external by design.** The app captures and exports; it does not score, benchmark, or display accuracy results. Don't build eval UIs.
 - Scratch-trained personal models are future research, not current product behavior.
 

@@ -35,8 +35,8 @@ Settings → **Import Content**. The same file types exist as the MCP tool `impo
   - Desktop chat export (ChatGPT, Claude, Grok, Gemini): `migration_source: import`, `created_via: import`. `source` is the platform name. (`commands/import.rs`, `apply_conversation_import`)
   - Desktop labeled transcript: `migration_source: import`, `created_via: interview_import`. `source` is `interview`. (`commands/import.rs`, when `platform == "interview"`)
   - Desktop DOCX/PDF: `migration_source: content_import` and `created_via: content_import`. `source` is `document`. (`commands/import.rs` `apply_document_import`; `created_via` comes from `services/import/document.rs` `base_metadata`)
-  - MCP conversation JSON, including a labeled transcript (`detect_platform` returns `interview`, so this is the conversation branch): `migration_source: mcp-import` and `created_via: mcp-import`. (`mcp_tools.rs` `import_conversation`)
-  - MCP DOCX/PDF: `migration_source: mcp-import`, and `created_via` stays `content_import` from `base_metadata`. (`mcp_tools.rs` copies document metadata and sets only `migration_source`)
+  - MCP conversation JSON, including a labeled transcript (`detect_platform` returns `interview`, so this is the conversation branch): `migration_source: mcp-import` and `created_via: mcp-import`. (`headless.rs` `chat_drafts` and `write_imported_notes`; `mcp_tools.rs` `import_conversation` delegates to `GrafynCore::import_conversation`)
+  - MCP DOCX/PDF: `migration_source: mcp-import`, and `created_via` stays `content_import` from `base_metadata`. (`headless.rs` `document_drafts` copies document metadata; `write_imported_notes` sets only `migration_source`)
 
 The live check uses a tiny ChatGPT `conversations.json`. It does not need a network call.
 
