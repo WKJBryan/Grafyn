@@ -31,7 +31,7 @@
 **Grafyn is three things that feed each other:**
 
 1. **A knowledge vault** — plain markdown notes with `[[wikilinks]]`, full-text search, and an auto-organized knowledge graph. Your files, on your disk, readable by anything.
-2. **A multi-model canvas** — ask several AI models the same question side by side, with your own notes automatically retrieved as context. Compare, branch, make them debate.
+2. **A multi-model canvas** — ask several AI models the same question side by side. Compare, branch, or run a moderated debate. Pull your notes in as context when you choose to.
 3. **A twin evidence recorder** — as you work, Grafyn captures how you think: what you accept, reject, correct, and prefer. That evidence powers an experimental retrieval-based "digital twin" today, and exports cleanly for whatever you want to train tomorrow.
 
 Everything runs on your machine. The only thing that ever leaves it is the prompt context you send to the AI models you choose.
@@ -63,13 +63,13 @@ To build from source instead, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ### A vault that organizes itself
 
-Write markdown with `[[wikilinks]]`; Grafyn builds the backlink graph, full-text search (Tantivy), and a D3 graph view. Topic hubs are created and maintained automatically — broad clusters, not a folder per stray tag. A background service continuously suggests links you missed, and a vault optimizer tidies note structure with per-change rollback and a daily write cap.
+Write markdown with `[[wikilinks]]`; Grafyn builds the backlink graph, full-text search (Tantivy), and a D3 graph view. Topic hubs are created and maintained automatically — broad clusters, not a folder per stray tag. A background service suggests links you missed.
 
 Already have your thinking scattered across AI chats? **Import conversations** from ChatGPT, Claude, Grok, and Gemini exports — plus DOCX and PDF documents — as linked, searchable notes. Larger "container" notes can be distilled into focused atomic notes with a topic hub index.
 
 ### A canvas for working with many models at once
 
-Send one prompt to multiple models (any OpenRouter model, or local Ollama models) and watch them stream side by side. Branch from any answer, add models to a comparison, regenerate, or start a structured **debate** where models critique and synthesize. The canvas retrieves relevant notes from your vault as context automatically — keyword search boosted by your link graph — and can pin notes you always want included. Sessions persist and export back into the vault as notes.
+Send one prompt to multiple models (any OpenRouter model, or local Ollama models) and watch them stream side by side. Branch from any answer, add models to a comparison, or regenerate. A **debate** is moderated turn-taking: a chair model assigns sides and is not a participant, each speaker quotes one claim and attacks or concedes it, and the chair writes a recap without picking a winner. You record which side convinced you. Vault notes are included when you set the prompt's context mode to Vault Notes or Twin — keyword search boosted by your link graph — and you can pin notes you always want included. The prompt starts with no vault context. Sessions persist and export back into the vault as notes.
 
 ### Your notes, everywhere your AI agents are
 
@@ -107,7 +107,7 @@ Records you mark `rejected`, `private`, or `no_train` are never used in live ans
 ## Privacy & Your Data
 
 - **Local-first, no hosted backend.** Notes, indexes, twin evidence, canvas sessions — all files on your disk. Delete the folder and it's gone.
-- **What leaves your machine:** only the prompt context sent to the model runtime you configured (OpenRouter, or nothing external at all with Ollama). Optional web search is per-prompt and visible.
+- **What leaves your machine:** only the prompt context sent to the model runtime you configured (OpenRouter, or nothing external at all with Ollama). Optional web search is decided per prompt, and the dialog says whether this prompt will search before you send it.
 - **Your API key** is stored in the OS keychain, not in config files.
 - **Twin evidence is yours.** Nothing is trained on your data by Grafyn; exports exist so *you* can train elsewhere, on your terms.
 
@@ -121,8 +121,6 @@ Records you mark `rejected`, `private`, or `no_train` are never used in live ans
 | Conversation import (ChatGPT, Claude, Grok, Gemini) | ✅ Stable |
 | Local model support via Ollama | ✅ Stable |
 | Background link discovery | ✅ Stable |
-| Vault Optimizer (background vault improvements) | ✅ Stable |
-| Structured vault migration (preview/apply/rollback) | ✅ Stable |
 | MCP server (`grafyn-mcp`) for Claude Desktop / Codex Desktop | ✅ Stable |
 | Native RAG twin (Advisor + Simulation modes) | 🧪 Experimental |
 | Twin Identity, Constitution, Decision Mirror | 🧪 Experimental |
@@ -148,7 +146,7 @@ Tauri Desktop App
 | Layer | Technology |
 |-------|------------|
 | Frontend | Vue 3, Vite, Pinia, D3.js |
-| Desktop | Tauri 1.8 |
+| Desktop | Tauri 2 |
 | Backend | Rust |
 | Search | Tantivy |
 | LLM runtime | OpenRouter (reqwest) · Ollama for local models |

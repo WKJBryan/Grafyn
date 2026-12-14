@@ -40,7 +40,7 @@ Every wrong prediction has exactly one of four root causes. Each phase attacks a
 | 3 | **Retrieval is purely lexical.** Tantivy BM25 + keyword overlap; `SimilarityProvider` is a designed-but-unimplemented embedding path. "Should I take the Denver job?" cannot retrieve "I value proximity to family over salary" — nor the past case where the user turned down a relocation. | `services/search.rs`, `twin_store.rs:3662-3701` (`twin_record_relevance`), `services/similarity.rs:6-9` |
 | 4 | **Twin inference learns app habits, not the user.** `local-signal-v1` = 13 hardcoded heuristics ("uses debate", "prefers structured answers"). Verbatim rationales, corrections, debate choices, and decision lessons sit unmined as 220-char excerpts. | `twin_store.rs:270-397`, signals at `twin_store.rs:3313-3498` |
 | 5 | **Context dilution.** ALL endorsed/auto-promoted records enter every twin prompt regardless of relevance; no total token budget. Endorsement is a data-quality verification flag being misused as an inclusion privilege. | `commands/canvas.rs:2827-2999` |
-| 6 | **Temporal validity is unmodeled.** `valid_from`/`valid_until` exist but are never populated; `RecordLink "supersedes"` is never created; recency decay conflates "old" with "no longer true". | `models/twin.rs` (RecordLink), `services/memory.rs:72-133` |
+| 6 | **Temporal validity is unmodeled.** `valid_from`/`valid_until` exist but are never populated; `RecordLink "supersedes"` is never created by product code; recency decay conflates "old" with "no longer true". | `models/twin.rs` (RecordLink), recency decay in `services/retrieval/priority.rs` |
 | 7 | **Capture is 100% active and high-burden, and the twin never makes a falsifiable prediction.** | `CanvasContainer.vue` feedback controls, `TwinReviewView.vue` |
 
 **Constraints honored throughout:** desktop-only, local-first (no hosted backend), context-construction only (no model training), records marked `rejected`/`private`/`no_train` are never used, OpenRouter for cloud + Ollama for local, scoring external.
@@ -204,7 +204,7 @@ The app must ensure exports include: sealed predictions with `context_version` +
 - **Bitemporal facts:** populate `valid_from`/`valid_until`; a changed fact end-dates the old row (versioning, not conflict). Context assembly uses only currently-valid facts; add `last_confirmed_at`, reset on re-confirmation.
 - **Rare genuine conflicts** (value drift between explicit self-statements): flag via embedding similarity + cheap LLM verifier; resolve via review cards — **newer supersedes** (creates the `supersedes` `RecordLink`), **both true / context-dependent**, **older still correct**. Time is a *prior* favoring the newer statement, never an auto-verdict; no silent supersession.
 - Context assembly: exclude superseded records; annotate unresolved conflicts explicitly rather than silently picking one.
-- Rewire `find_contradictions` (`services/memory.rs`) to the same path.
+- Rewire `find_contradictions` (`services/retrieval/contradictions.rs`) to the same path.
 
 **Measured by:** external replay delta; miss-tagging at reveal ("twin used outdated info").
 
@@ -262,6 +262,6 @@ Conditioning-catalog variants (contrastive pairs, frame-then-decide, generate-th
 - `frontend/src-tauri/src/commands/canvas.rs` — Decision tile lifecycle, `build_twin_context_prompt` (selection policy lives here)
 - `frontend/src-tauri/src/services/similarity.rs` — `SimilarityProvider` embedding path
 - `frontend/src-tauri/src/services/ollama.rs` — embeddings endpoint
-- `frontend/src-tauri/src/services/retrieval.rs` — graph-neighbor expansion pattern to extend; status boosts for knowledge weighting
-- `frontend/src-tauri/src/services/priority.rs` — status/recency boosts; reference-frequency salience term lands here
+- `frontend/src-tauri/src/services/retrieval/mod.rs` — graph-neighbor expansion pattern to extend
+- `frontend/src-tauri/src/services/retrieval/priority.rs` — status/recency boosts; reference-frequency salience term lands here
 - `frontend/src/views/TwinReviewView.vue` — capped inbox, bulk review, conflict cards

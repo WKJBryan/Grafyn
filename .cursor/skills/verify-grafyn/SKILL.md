@@ -9,7 +9,7 @@ Read [feature-map.md](feature-map.md) before changing behavior. It is the map of
 
 ## What a cloud agent can run
 
-Grafyn's window is a Tauri 1.8 binary. Compiling it needs `libwebkit2gtk-4.0-dev` (Ubuntu 22.04). Ubuntu 24.04 cloud images do not ship WebKitGTK 4.0, so a default `cargo build` fails before any window opens. CI compiles that binary on `ubuntu-22.04` only.
+Grafyn's window is a Tauri 2 binary. Compiling it needs `libwebkit2gtk-4.1-dev` (Ubuntu 22.04 and 24.04). A cloud image does not have that package installed, so a default `cargo build` fails before any window opens. CI compiles that binary on `ubuntu-22.04` so release builds link against an older glibc.
 
 The process that does run on a cloud VM is `grafyn-mcp`. It is the binary Claude Desktop launches, and it uses the same note store, Tantivy index, graph index, and importers as the desktop app. The live check drives that process over stdio against a throwaway vault.
 
@@ -65,7 +65,7 @@ Run the row that matches the diff. These sit beside the live check. They do not 
 | --- | --- | --- |
 | Rust services, models, or MCP | `cd frontend/src-tauri && cargo +1.97.0 test --locked --no-default-features --features mcp` | Cloud VM, no WebKit. Covers service tests compiled into the MCP binary, including twin store tests. It does not compile `commands/`, which is the Tauri binary. |
 | Vue, Pinia, or the API client | `cd frontend && npm ci && npm run test:run` | Cloud VM. |
-| Tauri commands, canvas streaming, or the desktop window | CI's `cargo test` on `ubuntu-22.04`, or locally: `cd frontend && npm run prepare:sidecar`, `mkdir -p dist && echo '<html></html>' > dist/index.html`, then `cd src-tauri && cargo test` | Needs WebKitGTK 4.0. |
+| Tauri commands, canvas streaming, or the desktop window | CI's `cargo test` on `ubuntu-22.04`, or locally: `cd frontend && npm run prepare:sidecar`, `mkdir -p dist && echo '<html></html>' > dist/index.html`, then `cd src-tauri && cargo test` | Needs WebKitGTK 4.1. |
 | Desktop UI with a real window | Terminal 1: `cd frontend && npm run tauri:dev`. Terminal 2: `cd frontend && npm run e2e` | Manual. Needs a display and the IPC backend. Not part of CI. |
 
 Canvas, debate, and twin answers call a model. Do not send those during verification. They spend the user's OpenRouter or Ollama account. Unit tests cover them with a mocked client.
@@ -84,8 +84,8 @@ Use a display (`xvfb-run` when the machine has no screen) and a vault that is no
 ## Failures worth recognizing
 
 - `openssl.pc` / `libssl-dev` missing while compiling `grafyn-mcp`: install `pkg-config` and `libssl-dev`, then re-run. The wrapper exits with that apt command before it launches Cargo.
-- `webkit2gtk-4.0` missing while building the default features: you started the Tauri binary. Build `grafyn-mcp` with `--no-default-features --features mcp` instead.
+- `webkit2gtk-4.1` missing while building the default features: you started the Tauri binary. Install `libwebkit2gtk-4.1-dev`, or build `grafyn-mcp` with `--no-default-features --features mcp` instead.
 - Splash `data-phase="failed"` in a browser: there is no IPC backend. That page is not the live check.
 - `search_chunks` says the chunk index is not available: expected for a vault this script just created.
 - Second server logs `Falling back to read-only search`: expected. That is the writer-lock invariant.
-- `cargo test` (default features) on Ubuntu 24.04: the Tauri crate needs the 22.04 WebKit package. Use the `--features mcp` command above, or CI.
+- `cargo test` (default features) without WebKitGTK 4.1: the Tauri crate needs `libwebkit2gtk-4.1-dev` and a stub `dist/index.html`. CI runs that job on `ubuntu-22.04`. On a machine without the package, use the `--features mcp` command above.
