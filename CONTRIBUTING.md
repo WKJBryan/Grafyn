@@ -47,6 +47,10 @@ mkdir -p dist && echo '<html></html>' > dist/index.html   # stub for tauri::gene
 cd src-tauri
 cargo test
 
+# Lint matches CI. `cargo clippy --all-targets -- -D warnings` fails on any warning.
+# The expected warning count is zero. Clippy needs the sidecar file and stub dist above.
+cargo clippy --all-targets -- -D warnings
+
 # Both binaries must build:
 cargo build --no-default-features --features mcp   # the MCP binary's feature set
 
@@ -69,7 +73,6 @@ See `e2e/README.md` for details.
 
 - Some HomeView unit tests emit `router-link` resolution warnings.
 - A canvas store test intentionally logs a failed delete.
-- Rust warns that `SimilarityProvider::encode_batch` is unused (a designed-but-unimplemented embedding seam).
 
 ## Code Conventions
 
