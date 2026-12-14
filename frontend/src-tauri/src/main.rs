@@ -5,7 +5,6 @@ mod commands;
 mod models;
 mod services;
 
-use tauri::Emitter;
 use models::boot::BootStatus;
 use services::{
     canvas_store::CanvasStore,
@@ -21,8 +20,10 @@ use services::{
     settings::SettingsService,
     twin::TwinStore,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
+use tauri::Emitter;
 use tauri::Manager;
 use tokio::sync::RwLock;
 
@@ -42,6 +43,7 @@ pub struct AppState {
     pub link_discovery: Arc<RwLock<LinkDiscoveryService>>,
     pub twin_store: Arc<RwLock<TwinStore>>,
     pub boot_state: Arc<RwLock<BootStatus>>,
+    pub(crate) topic_hub_sync: Arc<commands::TopicHubSyncControl>,
 }
 
 /// Open a Tantivy index with its writer. Writer-lock contention (most likely the
@@ -198,6 +200,7 @@ fn main() {
                 link_discovery: Arc::new(RwLock::new(link_discovery)),
                 twin_store: Arc::new(RwLock::new(twin_store)),
                 boot_state,
+                topic_hub_sync: Arc::new(commands::TopicHubSyncControl::new()),
             };
 
             app.manage(state);
@@ -340,11 +343,35 @@ fn main() {
             commands::retrieval::get_retrieval_config,
             commands::retrieval::update_retrieval_config,
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .unwrap_or_else(|e| {
-            log::error!("Error while running tauri application: {}", e);
+            log::error!("Error while building tauri application: {}", e);
             std::process::exit(1);
+        })
+        .run(|app, event| {
+            flush_topic_hubs_on_exit(app, event);
         });
+}
+
+/// A debounced topic-hub sync that has not started yet is lost if the process
+/// exits first. `ExitRequested` is the last point where the async runtime can
+/// still finish that sync before the window closes.
+fn flush_topic_hubs_on_exit(app: &tauri::AppHandle, event: tauri::RunEvent) {
+    let tauri::RunEvent::ExitRequested { api, code, .. } = event else {
+        return;
+    };
+    static FLUSH_ON_EXIT_STARTED: AtomicBool = AtomicBool::new(false);
+    if FLUSH_ON_EXIT_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    api.prevent_exit();
+    let exit_code = code.unwrap_or(0);
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>().inner().clone();
+        commands::flush_topic_hub_sync(&state).await;
+        app.exit(exit_code);
+    });
 }
 
 /// Checks the update endpoint, asks the user, then installs and restarts.
