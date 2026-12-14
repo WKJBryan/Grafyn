@@ -210,7 +210,7 @@ impl TwinStore {
             }
         }
 
-        episodes.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        episodes.sort_by_key(|episode| std::cmp::Reverse(episode.updated_at));
         Ok(episodes)
     }
 
@@ -511,7 +511,7 @@ impl TwinStore {
             }
         }
 
-        cards.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        cards.sort_by_key(|card| std::cmp::Reverse(card.created_at));
         Ok(cards)
     }
 

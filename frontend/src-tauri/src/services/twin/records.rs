@@ -485,7 +485,7 @@ impl TwinStore {
     pub fn list_user_records(&mut self) -> Result<Vec<UserRecord>> {
         self.ensure_record_cache()?;
         let mut records: Vec<UserRecord> = self.record_cache.values().cloned().collect();
-        records.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        records.sort_by_key(|record| std::cmp::Reverse(record.updated_at));
         Ok(records)
     }
 

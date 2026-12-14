@@ -128,7 +128,7 @@ fn event_summary(
         TraceEventType::NoteCanonicalPromoted => "Note promoted to canonical".to_string(),
         TraceEventType::NoteCreated => "Note created".to_string(),
         TraceEventType::NoteUpdated => "Note updated".to_string(),
-        _ => format!("{:?}", &event.event_type),
+        _ => format!("{:?}", event.event_type),
     }
 }
 
@@ -220,7 +220,7 @@ impl TwinStore {
             resolved.push(resolve_event_evidence(&trace, event, evidence_ref));
         }
 
-        resolved.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        resolved.sort_by_key(|item| std::cmp::Reverse(item.created_at));
         Ok(resolved)
     }
 
