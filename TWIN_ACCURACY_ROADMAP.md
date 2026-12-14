@@ -35,13 +35,13 @@ Every wrong prediction has exactly one of four root causes. Each phase attacks a
 
 | # | Finding | Where |
 |---|---------|-------|
-| 1 | **No accuracy measurement exists.** `DecisionEpisode` captures decision/options/chosen_option/outcome/regret, but nothing compares a twin prediction to the actual choice. `ReflectionScores` measure style traits via phrase matching, not correctness. Export splits are written but unconsumed. | `models/twin.rs:344-375`, `services/twin_store.rs:3063-3239`, export at `twin_store.rs:1736-1930` |
-| 2 | **The richest asset is treated as a peripheral log.** `DecisionEpisode` — situation, options, choice, rationale, outcome — is exactly the structure of a behavioral-cloning exemplar, but it is never retrieved into twin context. The context is built from *abstracted records about* the user instead of *demonstrations by* the user. | `commands/canvas.rs:2827-2999` (`build_twin_context_prompt`) |
-| 3 | **Retrieval is purely lexical.** Tantivy BM25 + keyword overlap; `SimilarityProvider` is a designed-but-unimplemented embedding path. "Should I take the Denver job?" cannot retrieve "I value proximity to family over salary" — nor the past case where the user turned down a relocation. | `services/search.rs`, `twin_store.rs:3662-3701` (`twin_record_relevance`), `services/similarity.rs:6-9` |
-| 4 | **Twin inference learns app habits, not the user.** `local-signal-v1` = 13 hardcoded heuristics ("uses debate", "prefers structured answers"). Verbatim rationales, corrections, debate choices, and decision lessons sit unmined as 220-char excerpts. | `twin_store.rs:270-397`, signals at `twin_store.rs:3313-3498` |
-| 5 | **Context dilution.** ALL endorsed/auto-promoted records enter every twin prompt regardless of relevance; no total token budget. Endorsement is a data-quality verification flag being misused as an inclusion privilege. | `commands/canvas.rs:2827-2999` |
-| 6 | **Temporal validity is unmodeled.** `valid_from`/`valid_until` exist but are never populated; `RecordLink "supersedes"` is never created; recency decay conflates "old" with "no longer true". | `models/twin.rs` (RecordLink), `services/memory.rs:72-133` |
-| 7 | **Capture is 100% active and high-burden, and the twin never makes a falsifiable prediction.** | `CanvasContainer.vue` feedback controls, `TwinReviewView.vue` |
+| 1 | **In-app agreement is a per-episode boolean, not a score.** When a sealed prediction and a `chosen_option` both exist, the seal is not voided, and `sealed_at` is at or before `outcome_recorded_at`, `update_decision_outcome` sets `episode.agreement` from `compute_agreement`. The decision row shows that boolean as "Matched my choice" or "Missed". `ReflectionScores` still measure style by phrase matching, not correctness. Export splits are written for an external harness; the app does not score them. | `services/twin/decisions/mod.rs` (`update_decision_outcome`), `services/twin/decisions/prediction.rs` (`compute_agreement`), `frontend/src/components/twin/DecisionRow.vue`, `models/twin.rs` (`ReflectionScores`), `services/twin/decisions/reflections.rs` (`phrase_score`), `services/twin/export.rs` |
+| 2 | **Past decisions are retrieved, lexically.** `build_twin_context_prompt` always writes `## Past Decision Cases` from `select_decision_cases` (up to 5). The prompt tells the model to weight those cases above abstracted records. A query with no keyword overlap still includes the two most recent decided episodes. An empty selection writes a placeholder line. | `commands/canvas/context.rs` (`build_twin_context_prompt`, `MAX_TWIN_CASE_CONTEXT`), `services/twin/decisions/mirror.rs` (`select_decision_cases`) |
+| 3 | **Retrieval is purely lexical.** Tantivy BM25 plus keyword overlap. `SimilarityProvider` is implemented as sparse TF cosine (`encode` and `similarity`). The unimplemented upgrade named in `services/similarity.rs` is `EmbeddingProvider`. There is no embeddings endpoint, so "Should I take the Denver job?" cannot retrieve "I value proximity to family over salary" by meaning alone. | `services/search.rs`, `services/twin/records.rs` (`twin_record_relevance`), `services/similarity.rs`, `services/ollama.rs` |
+| 4 | **Twin inference learns app habits, not the user.** `local-signal-v1` = 13 hardcoded heuristics ("uses debate", "prefers structured answers"). Verbatim rationales, corrections, debate choices, and decision lessons sit unmined as 220-char excerpts. | `services/twin/records.rs` (`TWIN_INFERENCE_VERSION`, `signal_definition`), excerpts in `services/twin/shared.rs` (`EXCERPT_MAX_CHARS`) |
+| 5 | **Approved records are capped by relevance, then by a token budget.** `select_context_records` keeps at most 12 relevance-matched endorsed or auto-promoted records. When none match, it keeps at most 3 confidence-ranked records. Candidate records are included only when relevance is greater than 0, and at most 8 of them. `apply_twin_context_budget` then fills 4000 tokens, cases first, and can drop selected cases and records, so the prompt can contain fewer than those caps. | `services/twin/records.rs` (`select_context_records`), `commands/canvas/context.rs` (`apply_twin_context_budget`, `TWIN_CONTEXT_TOKEN_BUDGET`) |
+| 6 | **Temporal validity is unmodeled.** `valid_from`/`valid_until` exist but are never populated; `RecordLink "supersedes"` is never created by product code; recency decay conflates "old" with "no longer true". | `models/twin.rs` (RecordLink), recency decay in `services/retrieval/priority.rs` |
+| 7 | **A decision with at least two options seals a prediction before the outcome.** `streaming.rs` spawns `run_sealed_twin_prediction` when `options.len() >= 2`. `attach_twin_prediction` drops a prediction that arrives after `chosen_option` is already set. Canvas feedback controls are still an active capture path. Case mining and a capped review inbox are not built. | `commands/canvas/streaming.rs` (spawn when `options.len() >= 2`), `commands/canvas/context.rs` (`run_sealed_twin_prediction`), `services/twin/decisions/mod.rs` (`attach_twin_prediction`) |
 
 **Constraints honored throughout:** desktop-only, local-first (no hosted backend), context-construction only (no model training), records marked `rejected`/`private`/`no_train` are never used, OpenRouter for cloud + Ollama for local, scoring external.
 
@@ -115,16 +115,18 @@ Brainstormed alternatives/complements to plain case retrieval. Each is a context
 
 **Objective:** raise signal-to-noise in twin prompts so the Phase 1 baseline isn't artificially depressed. (Justification is attention dilution and lost-in-the-middle — not a "core memory" tier.)
 
-- **Remove unconditional inclusion of endorsed/auto-promoted records.** Endorsement is verification (label QA), not an inclusion privilege. Gate all records through `twin_record_relevance`; only the capped constitution + procedural scaffold are always-on.
-- Hard total token budget on the assembled twin context (mirror the existing 4000-token chunk-budget pattern), filled in selection-policy order: nearest decision cases > constitution > scaffold > relevant records > relevant facts.
-- **Start retrieving decision cases into context now**, even with lexical matching — `DecisionEpisode` data exists today and currently never reaches the prompt. Lexical kNN is a weak version of the end-state, but it establishes the case-first prompt shape immediately.
-- Place critical content at the start and end of the assembled context (serial-position effects are real in LLMs); tag every assembly with `context_version` in trace events.
+- **Done.** Endorsed and auto-promoted records go through `select_context_records` (relevance, then the caps in row 5). Active constitution items are still eligible when relevance is 0, capped at 8 (`select_constitution_context`). There is no procedural scaffold yet.
+- **Done.** `apply_twin_context_budget` fills `TWIN_CONTEXT_TOKEN_BUDGET` (4000) in order: cases, constitution, approved records, candidates, action gaps, evidence notes.
+- **Done.** `build_twin_context_prompt` writes `## Past Decision Cases` from `select_decision_cases`. Lexical matching is still the matcher.
+- **Remaining.** Assemblies carry one constant, `TWIN_CONTEXT_VERSION`, not a per-policy variant. Serial-position placement beyond "cases first" is not a separate pass.
 
 **Measured by:** external harness, segmented by `context_version`.
 
 ## Phase 1 — Sealed Predictions + Export (1.5-2 wk) — the optimizer loop
 
 **Objective:** every Decision tile produces a sealed, falsifiable twin prediction stored alongside the user's actual choice; exports make all policy variants externally comparable. This phase is the twin's improvement engine, not just its scoreboard: with frozen weights, the system learns *only* by varying the context policy and selecting what wins.
+
+**Landed in the tree:** a decision with at least two options seals `predicted_option` before the outcome (`run_sealed_twin_prediction`). `compute_agreement` writes `episode.agreement` once `chosen_option` exists. The export is `bundle_schema_version: 4`. **Still open:** using those outcomes to hill-climb the selection policy. A correction note is stored on the episode and printed when that case is later selected; it is not its own retrieval index.
 
 ### Sealed prediction in the Decision Mirror lifecycle
 
@@ -185,7 +187,7 @@ The app must ensure exports include: sealed predictions with `context_version` +
 
 **Objective:** the right cases surface for new situations. The primary index is the **case library** — "what did this person choose in the most similar past situations?" is the single highest-value retrieval question in the system. Notes/chunks are the secondary index.
 
-- Implement the existing `SimilarityProvider` path: `OllamaEmbeddingProvider` with `encode_batch`; extend `services/ollama.rs` with `/api/embeddings` (default `nomic-embed-text`). Local-only embedding keeps privacy trivial.
+- Add `EmbeddingProvider`, the unimplemented upgrade named in `services/similarity.rs`. `SimilarityProvider` today is sparse TF cosine (`encode` and `similarity`); `encode_batch` is not on the trait. Extend `services/ollama.rs` with `/api/embeddings` (default `nomic-embed-text`). Local-only embedding keeps privacy trivial.
 - Embed: **decision cases (situation + options text)** first; then chunks, records, constitution items, correction-bank entries, voice exemplars.
 - Vector store: flat sidecar table `(id, kind, model, content_hash, dim, vec_blob)`; brute-force cosine is fine at desktop scale; no ANN dependency.
 - Hybrid scoring `score = α·norm(BM25) + (1-α)·cosine` (α ≈ 0.4) for case selection and chunk retrieval; replaces keyword-overlap in twin context assembly.
@@ -204,7 +206,7 @@ The app must ensure exports include: sealed predictions with `context_version` +
 - **Bitemporal facts:** populate `valid_from`/`valid_until`; a changed fact end-dates the old row (versioning, not conflict). Context assembly uses only currently-valid facts; add `last_confirmed_at`, reset on re-confirmation.
 - **Rare genuine conflicts** (value drift between explicit self-statements): flag via embedding similarity + cheap LLM verifier; resolve via review cards — **newer supersedes** (creates the `supersedes` `RecordLink`), **both true / context-dependent**, **older still correct**. Time is a *prior* favoring the newer statement, never an auto-verdict; no silent supersession.
 - Context assembly: exclude superseded records; annotate unresolved conflicts explicitly rather than silently picking one.
-- Rewire `find_contradictions` (`services/memory.rs`) to the same path.
+- Rewire `find_contradictions` (`services/retrieval/contradictions.rs`) to the same path.
 
 **Measured by:** external replay delta; miss-tagging at reveal ("twin used outdated info").
 
@@ -257,11 +259,15 @@ Conditioning-catalog variants (contrastive pairs, frame-then-decide, generate-th
 ## Critical Files
 
 - `frontend/src-tauri/src/models/twin.rs` — `DecisionEpisode` extension (`TwinPrediction`), `RecordLink`, `valid_from`/`valid_until`, export models
-- `frontend/src-tauri/src/services/twin_store.rs` — relevance, export splits, miner integration, correction bank
-- `frontend/src-tauri/src/services/twin_miner.rs` — (new) case mining from imports/traces
-- `frontend/src-tauri/src/commands/canvas.rs` — Decision tile lifecycle, `build_twin_context_prompt` (selection policy lives here)
-- `frontend/src-tauri/src/services/similarity.rs` — `SimilarityProvider` embedding path
-- `frontend/src-tauri/src/services/ollama.rs` — embeddings endpoint
-- `frontend/src-tauri/src/services/retrieval.rs` — graph-neighbor expansion pattern to extend; status boosts for knowledge weighting
-- `frontend/src-tauri/src/services/priority.rs` — status/recency boosts; reference-frequency salience term lands here
-- `frontend/src/views/TwinReviewView.vue` — capped inbox, bulk review, conflict cards
+- `frontend/src-tauri/src/services/twin/records.rs` — `twin_record_relevance`, `select_context_records`, `local-signal-v1`
+- `frontend/src-tauri/src/services/twin/export.rs` — JSONL export splits
+- `frontend/src-tauri/src/services/twin/decisions/mirror.rs` — `select_decision_cases`
+- `frontend/src-tauri/src/services/twin_miner.rs` — planned case mining from imports and traces; not in the tree
+- `frontend/src-tauri/src/commands/canvas/context.rs` — `build_twin_context_prompt` (selection policy lives here)
+- `frontend/src-tauri/src/services/similarity.rs` — TF-IDF `SimilarityProvider` (`encode`, `similarity`). `EmbeddingProvider` is not implemented.
+- `frontend/src-tauri/src/services/ollama.rs` — chat, streaming chat, model list, and status. No embeddings endpoint.
+- `frontend/src-tauri/src/services/retrieval/mod.rs` — graph-neighbor expansion for notes
+- `frontend/src-tauri/src/services/retrieval/priority.rs` — status and recency boosts. A reference-frequency salience term is not implemented.
+- `frontend/src/views/TwinReviewView.vue` — workspace shell (overview, decisions, review, setup, config, guide). No capped inbox, bulk review, or conflict cards.
+- `frontend/src-tauri/src/commands/canvas/streaming.rs` — spawns `run_sealed_twin_prediction` when a decision has at least two options
+- `frontend/src-tauri/src/services/twin/decisions/mod.rs` — `update_decision_outcome`, `attach_twin_prediction`

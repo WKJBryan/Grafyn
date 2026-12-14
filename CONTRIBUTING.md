@@ -10,7 +10,7 @@ These are non-negotiable design constraints, not style preferences:
 - **Twin records are evidence-linked claims, not personality labels.** Every inferred record must trace back to the prompts, sessions, and excerpts that support it.
 - **Never train on or use records marked `rejected`, `private`, or `no_train`.** Rejected records exist only as exportable negative evidence.
 - **Candidate records** may influence live RAG answers only when relevant to the prompt, and must be disclosed as tentative.
-- **Advisor mode is the default** for decision support. **Simulation mode requires a configured Twin Identity** and uses first-person model-facing instructions; disclosure that it's a configured simulation belongs in the app UI and docs, not inside the Simulation system prompt.
+- **Simulation is the canvas default.** The prompt dialog starts on Simulation (`PromptDialog.vue`), and choosing a decision prompt forces Simulation. Simulation requires a configured Twin Identity and uses first-person model-facing instructions; disclosure that it's a configured simulation belongs in the app UI and docs, not inside the Simulation system prompt. Advisor is the decision-support mode.
 - **Twin accuracy evaluation is external by design.** The app captures and exports; it does not score, benchmark, or display accuracy results. Don't build eval UIs.
 - Scratch-trained personal models are future research, not current product behavior.
 
@@ -47,6 +47,10 @@ mkdir -p dist && echo '<html></html>' > dist/index.html   # stub for tauri::gene
 cd src-tauri
 cargo test
 
+# Lint matches CI. `cargo clippy --all-targets -- -D warnings` fails on any warning.
+# The expected warning count is zero. Clippy needs the sidecar file and stub dist above.
+cargo clippy --all-targets -- -D warnings
+
 # Both binaries must build:
 cargo build --no-default-features --features mcp   # the MCP binary's feature set
 
@@ -69,12 +73,10 @@ See `e2e/README.md` for details.
 
 - Some HomeView unit tests emit `router-link` resolution warnings.
 - A canvas store test intentionally logs a failed delete.
-- Rust warns that `SimilarityProvider::encode_batch` is unused (a designed-but-unimplemented embedding seam).
 
 ## Code Conventions
 
-- **Write paths are chokepoints.** All note writes go through `commit_note_write`/`commit_note_writes`, deletes through `commit_note_delete` (`commands/mod.rs`), and file persistence through `services/atomic_io.rs::write_atomic`. Don't hand-roll index updates or direct `fs::write` calls — drift between duplicated sequences is how past regressions happened.
-- **Lock ordering is canonical:** `knowledge_store` before `vault_optimizer`, documented at the top of `commands/mod.rs`. Never invert it.
+- **Write paths are chokepoints.** Note writes go through `commit_note_write`/`commit_note_writes`, or `commit_note_write_deferred` for an editor save. Deletes go through `commit_note_delete` (`commands/mod.rs`). File persistence goes through `services/atomic_io.rs::write_atomic`. Don't hand-roll index updates or direct `fs::write` calls — drift between duplicated sequences is how past regressions happened. `commit_note_write_deferred` indexes search, chunks, the link graph, and link discovery before it returns, then schedules a full-vault topic-hub sync 750 ms later.
 - **File size:** target ~1,500 lines per source file; CI fails the lint job at 2,500. When a file outgrows that, split it with the mod-facade pattern (`commands/canvas/` is the exemplar).
 - Prefix intentionally unused variables with `_` (ESLint `argsIgnorePattern` is configured).
 
