@@ -298,6 +298,18 @@ where
             }
         }
 
+        // A blank completion is not a position. Streaming prompts already
+        // reject this; storing it as `held` would settle a debate that never
+        // happened.
+        if !result.failed && result.content.trim().is_empty() {
+            self.emit_turn_error(
+                model_id,
+                round_number,
+                "No response returned from model".to_string(),
+            );
+            result.failed = true;
+        }
+
         self.emit(CanvasStreamEvent::ModelComplete {
             session_id: self.session_id.clone(),
             debate_id: self.debate_id.clone(),
@@ -418,7 +430,7 @@ where
             });
             let model_id = debate.stances[speaker].model_id.clone();
             let turn = self.stream_turn(&model_id, prompt, round_number).await;
-            if turn.failed && turn.content.trim().is_empty() {
+            if turn.content.trim().is_empty() {
                 continue;
             }
 
