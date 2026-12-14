@@ -56,7 +56,7 @@ The workspace title is **Twin Workspace**. Tabs:
 
 | Group | Tabs |
 | --- | --- |
-| Home | Overview |
+| (no heading) | Overview |
 | Work | Decisions |
 | Review | Memory Review, Constitution, Action Gaps |
 | Configure | Setup, Config |
@@ -69,7 +69,7 @@ Invariants (enforced in the Rust twin store, not by the MCP note tools):
 - Records marked `rejected`, `private`, or `no_train` stay out of live answers. Rejected records remain exportable negative evidence.
 - Candidate records may be used only when they are relevant, and the prompt discloses them as tentative.
 - The canvas prompt defaults to Simulation. Simulation requires a Twin Identity (name and role) before it can run. Advisor is the decision-support mode and does not speak as the twin.
-- The app records and exports twin evidence. It does not score accuracy or show an eval dashboard.
+- The app records and exports twin evidence. A decision row shows whether that episode's sealed prediction matched the recorded choice ("Matched my choice" or "Missed"). The app does not score a set of episodes or show an eval dashboard.
 - An export bundle is JSONL the user trains on elsewhere.
 
 A change to those rules needs the Rust tests. The MCP live check does not open `/twin`.
