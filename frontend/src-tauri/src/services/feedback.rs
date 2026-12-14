@@ -387,7 +387,7 @@ impl FeedbackService {
         }
 
         // Sort by creation time, oldest first
-        pending.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+        pending.sort_by_key(|item| item.created_at);
 
         Ok(pending)
     }

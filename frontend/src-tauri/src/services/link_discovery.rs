@@ -945,7 +945,7 @@ pub fn sample_exploratory_candidates(
             .then_with(|| a.0.cmp(&b.0))
     });
     plausible_pool.truncate(limit.saturating_mul(4).max(limit));
-    plausible_pool.sort_by(|a, b| a.0.cmp(&b.0));
+    plausible_pool.sort_by_key(|candidate| candidate.0);
 
     plausible_pool
         .into_iter()

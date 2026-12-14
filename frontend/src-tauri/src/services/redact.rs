@@ -67,7 +67,7 @@ impl Redactor {
             }
             literals.push((shown, label));
         }
-        literals.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        literals.sort_by_key(|literal| std::cmp::Reverse(literal.0.len()));
         Self { literals }
     }
 

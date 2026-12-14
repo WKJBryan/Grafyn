@@ -449,7 +449,7 @@ impl TwinStore {
             .into_iter()
             .map(|mut episode| {
                 let mut reflection_cards = cards_by_episode.remove(&episode.id).unwrap_or_default();
-                reflection_cards.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+                reflection_cards.sort_by_key(|card| std::cmp::Reverse(card.created_at));
                 let feedback_events = self.decision_feedback_events(&episode).unwrap_or_default();
                 // A sealed prediction must never cross IPC before the outcome
                 // is recorded; the UI only learns that one exists.
@@ -462,7 +462,7 @@ impl TwinStore {
                 }
             })
             .collect::<Vec<_>>();
-        episodes.sort_by(|a, b| b.episode.updated_at.cmp(&a.episode.updated_at));
+        episodes.sort_by_key(|row| std::cmp::Reverse(row.episode.updated_at));
         Ok(episodes)
     }
 
@@ -502,7 +502,7 @@ impl TwinStore {
                         .is_some_and(|tile_id| tile_id == episode.tile_id)
             })
             .collect::<Vec<_>>();
-        events.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        events.sort_by_key(|event| std::cmp::Reverse(event.created_at));
         Ok(events)
     }
 }

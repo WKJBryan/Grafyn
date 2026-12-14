@@ -143,7 +143,7 @@ impl TwinStore {
         if scored.is_empty() {
             // No keyword overlap at all: include the most recent decided
             // cases rather than an empty behavioral context.
-            fallback.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+            fallback.sort_by_key(|item| std::cmp::Reverse(item.updated_at));
             fallback.truncate(max.min(2));
             return Ok(fallback);
         }
