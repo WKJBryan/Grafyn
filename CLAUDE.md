@@ -321,7 +321,7 @@ cargo build --release --bin grafyn-mcp --no-default-features --features mcp
 
 ### Test Pipeline
 
-`.github/workflows/test.yml` — runs on push to main and PRs. Jobs: `release-preflight` (version + Cargo.lock alignment), `rust-tests` (ubuntu-22.04), `frontend-tests` (Vitest), `feedback-pipeline-tests` (`node --test` for the worker and agent policy), `lint` (eslint + file-size tripwire + `cargo clippy -D warnings`), `security` (`npm audit --audit-level=high`), `build` (Vite), `test-summary`. npm audit **blocks** PRs; clippy currently runs with `continue-on-error: true` pending cleanup of pre-existing warnings (see the TODO in the `lint` job). The file-size tripwire (`npm run check:file-sizes`, `scripts/check-file-sizes.cjs`) blocks PRs when any non-test `.rs`/`.vue`/`.js` source file exceeds 2,500 lines.
+`.github/workflows/test.yml` — runs on push to main and PRs. Jobs: `release-preflight` (version + Cargo.lock alignment), `rust-tests` (ubuntu-22.04), `frontend-tests` (Vitest), `feedback-pipeline-tests` (`node --test` for the worker and agent policy), `lint` (eslint + file-size tripwire + `cargo clippy --all-targets -- -D warnings`), `security` (`npm audit --audit-level=high`), `build` (Vite), `test-summary`. npm audit and clippy both **block** PRs. The lint job stubs `frontend/dist` the same way the Rust tests job does, and writes a placeholder `binaries/grafyn-mcp-<host>` so Tauri's build script can run; clippy still typechecks the app. The file-size tripwire (`npm run check:file-sizes`, `scripts/check-file-sizes.cjs`) blocks PRs when any non-test `.rs`/`.vue`/`.js` source file exceeds 2,500 lines.
 
 ### Release Pipeline
 
@@ -360,14 +360,14 @@ Grafyn runs on Tauri v2 (since 2026-12). Linux builds need `libwebkit2gtk-4.1-de
 
 ### Rust CI Requires MCP Binary + Stub dist/
 
-`cargo test` compiles the full crate including `tauri::generate_context!()`. Two prerequisites must exist before running tests:
+`cargo test` and `cargo clippy` both compile the full crate, including `tauri::generate_context!()`. Tauri checks two paths before either command gets as far as tests or lints:
 
-1. **MCP binary** — Tauri's `externalBin` config expects `binaries/grafyn-mcp-{target-triple}` at compile time. Use the script that CI uses:
+1. **externalBin file** — `binaries/grafyn-mcp-{target-triple}` must exist. The Rust tests job builds the real sidecar:
    ```bash
    cd frontend && npm run prepare:sidecar
    ```
-   (Builds `grafyn-mcp` with `--no-default-features --features mcp` and copies it to `binaries/grafyn-mcp-<host-triple>`. Supports `--release`, `--locked`, `--target <triple>`.)
-2. **Stub dist directory** — `tauri::generate_context!()` panics if `frontendDist` (configured as `../dist`) doesn't exist.
+   (Builds `grafyn-mcp` with `--no-default-features --features mcp` and copies it to `binaries/grafyn-mcp-<host-triple>`. Supports `--release`, `--locked`, `--target <triple>`.) The lint job only needs the file to exist, so it writes a placeholder instead of compiling the sidecar twice.
+2. **Stub dist directory** — `tauri::generate_context!()` panics if `frontendDist` (configured as `../dist`) doesn't exist. Both jobs create it:
    ```bash
    mkdir -p ../dist && echo '<html></html>' > ../dist/index.html
    ```

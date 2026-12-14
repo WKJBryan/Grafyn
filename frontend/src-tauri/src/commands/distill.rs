@@ -91,7 +91,7 @@ fn suggest_hub(title: &str, tags: &[String]) -> Option<String> {
         .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)))
         .map(|(tag, _, _)| *tag);
 
-    let chosen = best.unwrap_or(&significant_tags[0]);
+    let chosen = best.unwrap_or(significant_tags[0]);
 
     crate::services::topic_hub::suggest_topic_hub_title(chosen)
 }
@@ -113,13 +113,10 @@ fn extract_summary_bullets(body: &str) -> Vec<String> {
     body.lines()
         .filter_map(|line| {
             let trimmed = line.trim();
-            if trimmed.starts_with("- ") {
-                Some(trimmed[2..].to_string())
-            } else if trimmed.starts_with("* ") {
-                Some(trimmed[2..].to_string())
-            } else {
-                None
-            }
+            trimmed
+                .strip_prefix("- ")
+                .or_else(|| trimmed.strip_prefix("* "))
+                .map(str::to_string)
         })
         .take(5)
         .collect()
@@ -826,7 +823,6 @@ pub async fn distill_note(
 
     // 5. Create atomic notes (with deduplication)
     let mut created_ids: Vec<String> = Vec::new();
-    let hub_updates: Vec<HubUpdate>;
     let mut skipped_duplicates: usize = 0;
     let mut merged_into: Vec<String> = Vec::new();
     let mut touched_ids: Vec<String> = Vec::new();
@@ -992,7 +988,7 @@ pub async fn distill_note(
     };
 
     let synced_notes = commit_note_writes(state.inner(), &touched_ids, "distill_note").await?;
-    hub_updates = build_topic_hub_updates(&synced_notes, &created_ids, &existing_hub_ids);
+    let hub_updates = build_topic_hub_updates(&synced_notes, &created_ids, &existing_hub_ids);
 
     // 7. Build response message
     let count = created_ids.len();

@@ -56,8 +56,8 @@ fn add_wikilink_to_content(content: &str, target_title: &str, link_type: &str) -
         // Re-do: simpler approach — find end of list under the heading
         result_lines.clear();
         let mut insert_after = idx;
-        for j in (idx + 1)..lines.len() {
-            if lines[j].starts_with("- ") || lines[j].trim().is_empty() {
+        for (j, line) in lines.iter().enumerate().skip(idx + 1) {
+            if line.starts_with("- ") || line.trim().is_empty() {
                 insert_after = j;
             } else {
                 break;
@@ -162,7 +162,7 @@ pub async fn apply_links(
             response
                 .links
                 .into_iter()
-                .chain(response.exploratory_links.into_iter())
+                .chain(response.exploratory_links)
                 .collect(),
         );
 

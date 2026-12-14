@@ -173,9 +173,19 @@ jobs:
       - name: Check source file sizes
         run: cd frontend && npm run check:file-sizes
 
+      - name: Prepare Tauri paths for clippy
+        run: |
+          # generate_context!() and the externalBin build script both run
+          # before clippy can lint. The dist stub matches the Rust tests job.
+          # A placeholder sidecar is enough: this job never executes it, and
+          # building the real binary first would compile grafyn-mcp twice.
+          mkdir -p frontend/dist && echo '<html></html>' > frontend/dist/index.html
+          host="$(rustc -vV | awk '/^host: / { print $2 }')"
+          mkdir -p frontend/src-tauri/binaries
+          echo 'stub' > "frontend/src-tauri/binaries/grafyn-mcp-${host}"
+
       - name: Run Rust clippy
         run: cd frontend/src-tauri && cargo clippy --all-targets -- -D warnings
-        continue-on-error: true  # TODO: fix 26 pre-existing warnings, then remove this
 
   security:
     name: Security Scan

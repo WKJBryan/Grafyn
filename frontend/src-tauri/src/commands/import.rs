@@ -477,11 +477,7 @@ fn extract_docx_text(bytes: &[u8]) -> Result<String, String> {
             }
             Ok(Event::End(event)) => match event.name().as_ref() {
                 b"w:t" => in_text_run = false,
-                b"w:p" => {
-                    if !text.ends_with('\n') {
-                        text.push('\n');
-                    }
-                }
+                b"w:p" if !text.ends_with('\n') => text.push('\n'),
                 _ => {}
             },
             Ok(Event::Eof) => break,

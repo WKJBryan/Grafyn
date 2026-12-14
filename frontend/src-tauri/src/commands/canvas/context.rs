@@ -2190,8 +2190,10 @@ mod tests {
 
     #[test]
     fn compact_token_threshold_clamps_out_of_range_on_disk_values() {
-        let mut settings = crate::models::settings::UserSettings::default();
-        settings.canvas_compact_token_threshold = 100;
+        let mut settings = crate::models::settings::UserSettings {
+            canvas_compact_token_threshold: 100,
+            ..Default::default()
+        };
         assert_eq!(compact_token_threshold(&settings), 8_000);
         settings.canvas_compact_token_threshold = 10_000_000;
         assert_eq!(compact_token_threshold(&settings), 150_000);

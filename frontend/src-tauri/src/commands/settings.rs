@@ -191,16 +191,20 @@ mod tests {
 
     #[test]
     fn same_vault_path_update_is_not_changed() {
-        let mut settings = UserSettings::default();
-        settings.vault_path = Some("C:\\Vault".to_string());
+        let settings = UserSettings {
+            vault_path: Some("C:\\Vault".to_string()),
+            ..Default::default()
+        };
 
         assert!(!vault_path_update_changed(&settings, Some("C:/Vault")));
     }
 
     #[test]
     fn different_vault_path_update_is_changed() {
-        let mut settings = UserSettings::default();
-        settings.vault_path = Some("C:\\Vault".to_string());
+        let settings = UserSettings {
+            vault_path: Some("C:\\Vault".to_string()),
+            ..Default::default()
+        };
 
         assert!(vault_path_update_changed(&settings, Some("C:/OtherVault")));
     }
