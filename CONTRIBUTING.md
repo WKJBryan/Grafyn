@@ -73,7 +73,7 @@ See `e2e/README.md` for details.
 
 ## Code Conventions
 
-- **Write paths are chokepoints.** All note writes go through `commit_note_write`/`commit_note_writes`, deletes through `commit_note_delete` (`commands/mod.rs`), and file persistence through `services/atomic_io.rs::write_atomic`. Don't hand-roll index updates or direct `fs::write` calls — drift between duplicated sequences is how past regressions happened. An editor save uses `commit_note_write_deferred`: search, chunks, the link graph, and link discovery update before the save returns, and topic-hub sync runs in a debounced background task.
+- **Write paths are chokepoints.** Note writes go through `commit_note_write`/`commit_note_writes`, or `commit_note_write_deferred` for an editor save. Deletes go through `commit_note_delete` (`commands/mod.rs`). File persistence goes through `services/atomic_io.rs::write_atomic`. Don't hand-roll index updates or direct `fs::write` calls — drift between duplicated sequences is how past regressions happened. `commit_note_write_deferred` indexes search, chunks, the link graph, and link discovery before it returns, then schedules a full-vault topic-hub sync 750 ms later.
 - **File size:** target ~1,500 lines per source file; CI fails the lint job at 2,500. When a file outgrows that, split it with the mod-facade pattern (`commands/canvas/` is the exemplar).
 - Prefix intentionally unused variables with `_` (ESLint `argsIgnorePattern` is configured).
 

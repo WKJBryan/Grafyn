@@ -19,7 +19,7 @@ Invariants:
 
 - A note is a markdown file with YAML frontmatter (`note_id`, `title`, `status`, `tags`, timestamps). The body is the part the user typed.
 - Writes land through an atomic temp-file rename. A finished save leaves no `*.tmp-*` file beside the note.
-- An editor save indexes search, chunks, the link graph, and link discovery before it returns. Topic-hub sync is debounced (about 750 ms) and does not rescan the vault on that save.
+- An editor save indexes search, chunks, the link graph, and link discovery before it returns. Topic-hub sync is scheduled 750 ms later (`commit_note_write_deferred`). When that task runs, it still calls `sync_topic_hubs` over the whole vault.
 - Status strings outside `draft`, `evidence`, and `canonical` are rejected by the MCP tools and do not change the file.
 - Wikilink targets resolve by note title. `[[Harbor Note]] (supports)` is an outgoing `supports` edge. The backlink stored on the target uses the reverse relation: `supports` reverses to `related`, `questions` reverses to `answers`, `contradicts` stays `contradicts`.
 - A wikilink inside a fenced or inline code span does not create an edge, even when a note with that title exists.
@@ -31,16 +31,20 @@ Invariants:
 Settings → **Import Content**. The same file types exist as the MCP tool `import_conversation`.
 
 - ChatGPT, Claude, Grok, and Gemini exports are detected from their JSON shape. A labeled transcript (`Interviewer:` / `Participant:`, and the same family of speaker labels) is detected from those labels. DOCX and PDF are split into section notes.
-- Imported notes are status `evidence`. Provenance is written on the file: `source`, `source_id`, `created_via`, and `migration_source`.
-- An MCP import sets `created_via` and `migration_source` to `mcp-import`. The desktop import path uses `import` for conversations and `content_import` for documents.
+- Imported notes are status `evidence`. Provenance is `source`, `source_id`, `created_via`, and `migration_source`. `created_via` and `migration_source` depend on the path:
+  - Desktop chat export (ChatGPT, Claude, Grok, Gemini): `migration_source: import`, `created_via: import`. `source` is the platform name. (`commands/import.rs`, `apply_conversation_import`)
+  - Desktop labeled transcript: `migration_source: import`, `created_via: interview_import`. `source` is `interview`. (`commands/import.rs`, when `platform == "interview"`)
+  - Desktop DOCX/PDF: `migration_source: content_import` and `created_via: content_import`. `source` is `document`. (`commands/import.rs` `apply_document_import`; `created_via` comes from `services/import/document.rs` `base_metadata`)
+  - MCP conversation JSON, including a labeled transcript (`detect_platform` returns `interview`, so this is the conversation branch): `migration_source: mcp-import` and `created_via: mcp-import`. (`mcp_tools.rs` `import_conversation`)
+  - MCP DOCX/PDF: `migration_source: mcp-import`, and `created_via` stays `content_import` from `base_metadata`. (`mcp_tools.rs` copies document metadata and sets only `migration_source`)
 
 The live check uses a tiny ChatGPT `conversations.json`. It does not need a network call.
 
 ## Canvas (`/canvas`, `/canvas/:id`)
 
 - Empty state: **Create your first canvas**. A session has a title, a prompt tile, and one response node per model.
-- The user can branch, add models, regenerate, and pin notes. The prompt dialog starts on context mode **None**. **Vault Notes** retrieves notes (keyword search boosted by the link graph) and keeps pinned notes in the prompt. **Twin** adds reviewed records. `context_mode=none` sends the prompt with no vault retrieval.
-- A debate starts from two or more selected responses. A chair model (the configured model, not a participant) assigns sides. Speakers go one at a time: each turn names an opponent, quotes one claim, and attacks or concedes it, ending with a `POSITION: held|moved|conceded` line. It stops when one side is left, when nobody moved for a full round (from round 2), or at the round cap (default 4, max 6). The chair writes a recap and does not pick a winner. The user records which side convinced them. A follow-up from that node parents on the debate and injects the recap.
+- The user can branch, add models, regenerate, and pin notes. The prompt dialog starts on context mode **None**. **Vault Notes** retrieves notes (keyword search boosted by the link graph) and keeps pinned notes in the prompt. **Twin** adds reviewed records and relevant candidate records, disclosed as tentative. `context_mode=none` sends the prompt with no vault retrieval.
+- A debate starts from two or more selected responses. The chair is the configured model (`llm_model`, or `ollama_model` on the Ollama route) and is not a participant. If that string is empty, the chair is the first participant (`resolve_chair_model`). Speakers go one at a time: each turn names an opponent, quotes one claim, and attacks or concedes it, ending with a `POSITION: held|moved|conceded` line. It stops when one side is left, when nobody moved for a full round (from round 2), or at the round cap (default 4, max 6). The chair writes a recap and does not pick a winner. The user records which side convinced them. A follow-up from that node parents on the debate and injects the recap.
 - Sessions are stored under the data directory, and a session can be exported back into the vault as a note.
 - Web search is not a manual checkbox. When smart web search is on, a hint in the prompt dialog says whether this prompt will search. The choice is stored on the prompt and replayed on regenerate.
 
