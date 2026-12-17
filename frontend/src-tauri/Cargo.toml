@@ -39,7 +39,7 @@ walkdir = "2.4"
 notify = "6.1"
 serde_yaml = "0.9"
 zip = "0.6"
-quick-xml = "0.39"
+quick-xml = "0.42"
 pdf-extract = "0.7"
 lopdf = "0.34"
 
