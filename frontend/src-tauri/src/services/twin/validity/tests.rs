@@ -814,6 +814,11 @@ fn assert_stays_in(store: &mut TwinStore, text: &str, case: &str) {
     let bundle = export(store);
     let files = files_containing(&bundle, text);
     assert_eq!(files, Vec::<String>::new(), "{case}: {text}");
+    let items = std::fs::read_to_string(&bundle.constitution_items.path).unwrap();
+    assert!(
+        !items.contains(text),
+        "{case}: {text} is in constitution_items.jsonl"
+    );
 }
 
 fn manifest(bundle: &ExportBundle) -> Value {
@@ -2052,13 +2057,50 @@ fn typing_the_saved_replacement_cannot_clear_a_planned_date() {
     );
     let after = store.get_user_record(&rent).unwrap().validity;
     assert_eq!(after.valid_until, later);
+    let houses = store
+        .list_user_records()
+        .unwrap()
+        .into_iter()
+        .filter(|record| record.content == "I own a house")
+        .count();
+    assert_eq!(houses, 1);
+}
+
+#[test]
+fn retrying_a_failed_planned_typed_replacement_cannot_clear_the_date() {
+    let (dir, mut store) = new_store();
+    let rent = add_record(&mut store, "I rent in the city", PromotionState::Endorsed);
+    let later = Some(Utc::now() + Duration::days(30));
+    let planned = || replaced_by_text("I own a house", later, None);
+    let result = while_blocked(&record_path(&dir, &rent), || {
+        store.change_statement(&rent, planned())
+    });
+    assert!(result.is_err());
+
+    let mut store = TwinStore::new(dir.path().to_path_buf());
+    let retry = store.change_statement(&rent, replaced_by_text("I own a house", None, None));
+    assert!(retry.is_err(), "a cleared date must not finish the retry");
+    let houses = store
+        .list_user_records()
+        .unwrap()
+        .into_iter()
+        .filter(|record| record.content == "I own a house")
+        .collect::<Vec<_>>();
+    assert_eq!(houses.len(), 1);
+    assert!(!houses[0].validity.is_current(Utc::now()));
+    assert_eq!(
+        current_ids(&mut store, "rent city house"),
+        std::slice::from_ref(&rent)
+    );
 }
 
 #[test]
 fn a_new_setup_line_takes_the_dates_of_a_user_record_copy() {
+    let later = Some(Utc::now() + Duration::days(30));
+
+    // A planned replacement that lives only as a user record.
     let (_dir, mut store) = new_store();
     let rent = add_record(&mut store, "I rent in the city", PromotionState::Endorsed);
-    let later = Some(Utc::now() + Duration::days(30));
     store
         .change_statement(&rent, replaced_by_text("I own a house", later, None))
         .unwrap();
@@ -2067,45 +2109,100 @@ fn a_new_setup_line_takes_the_dates_of_a_user_record_copy() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].validity.valid_from, later);
     assert!(!items[0].validity.is_current(Utc::now()));
+    let house = store
+        .get_user_record(&rent)
+        .unwrap()
+        .validity
+        .replaced_by()
+        .unwrap()
+        .to_string();
+    let error = store.change_statement(&rent, replaced_by_id(&house, None));
+    let error = error.unwrap_err().to_string();
+    assert_eq!(error, "Give a date: the new statement has not started yet");
+    assert_eq!(
+        current_ids(&mut store, "rent city house"),
+        std::slice::from_ref(&rent)
+    );
+
+    // A planned user record that has not started yet.
+    let (_dir, mut store) = new_store();
+    let house = store
+        .create_user_record(UserRecordCreate {
+            kind: UserRecordKind::Preference,
+            content: "I own a house".to_string(),
+            evidence_refs: Vec::new(),
+            confidence: 0.9,
+            origin: RecordOrigin::User,
+            promotion_state: Some(PromotionState::Endorsed),
+            valid_from: later,
+            valid_until: None,
+            links: Vec::new(),
+            metadata: HashMap::new(),
+        })
+        .unwrap()
+        .id;
+    save_lines(&mut store, &["I own a house"]);
+    let items = items_with(&store, "I own a house");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].validity.valid_from, later);
+    assert!(!items[0].validity.is_current(Utc::now()));
+    let rent = add_record(&mut store, "I rent in the city", PromotionState::Endorsed);
+    let error = store.change_statement(&rent, replaced_by_id(&house, None));
+    let error = error.unwrap_err().to_string();
+    assert_eq!(error, "Pick a statement that is true now");
+    assert_eq!(
+        current_ids(&mut store, "rent city house"),
+        std::slice::from_ref(&rent)
+    );
 }
 
 #[test]
 fn a_private_unprefixed_sentence_hides_the_note_backed_copy() {
     let sentence = "I prefer secret trains over planes.";
     let claim = format!("Note-backed preference: {sentence}");
-    let (_dir, mut store) = new_store();
-    let id = add_record(&mut store, sentence, PromotionState::Endorsed);
     let notes = [note("n1", sentence)];
-    store.run_constitution_inference_with_notes(&notes).unwrap();
-    assert_eq!(items_with(&store, &claim).len(), 1);
-    promote(&mut store, &id, PromotionState::Private);
-    assert_stays_in(&mut store, "secret trains", sentence);
+    for (record_state, item_action) in [
+        (PromotionState::Private, MemoryDigestAction::Private),
+        (PromotionState::NoTrain, MemoryDigestAction::NoTrain),
+    ] {
+        let (_dir, mut store) = new_store();
+        let id = add_record(&mut store, sentence, PromotionState::Endorsed);
+        store.run_constitution_inference_with_notes(&notes).unwrap();
+        assert_eq!(items_with(&store, &claim).len(), 1);
+        promote(&mut store, &id, record_state);
+        assert_stays_in(&mut store, "secret trains", sentence);
 
-    let (_dir, mut store) = new_store();
-    store.run_constitution_inference_with_notes(&notes).unwrap();
-    let item = items_with(&store, &claim).remove(0).id;
-    review(&mut store, &item, MemoryDigestAction::Private);
-    add_record(&mut store, sentence, PromotionState::Endorsed);
-    assert_stays_in(&mut store, "secret trains", claim.as_str());
+        let (_dir, mut store) = new_store();
+        store.run_constitution_inference_with_notes(&notes).unwrap();
+        let item = items_with(&store, &claim).remove(0).id;
+        review(&mut store, &item, item_action);
+        add_record(&mut store, sentence, PromotionState::Endorsed);
+        save_lines(&mut store, &[sentence]);
+        assert_stays_in(&mut store, "secret trains", claim.as_str());
+        assert!(items_with(&store, sentence).is_empty());
+    }
 }
 
 #[test]
 fn a_private_gap_hides_the_note_backed_copy_of_its_sentence() {
     let sentence = "I prefer secret swims but I snooze the alarm";
     let claim = format!("Note-backed preference: {sentence}");
-    let (_dir, mut store) = new_store();
-    add_record(&mut store, sentence, PromotionState::Endorsed);
-    store.run_constitution_inference_with_notes(&[]).unwrap();
-    let notes = [note("n1", sentence)];
-    store.run_constitution_inference_with_notes(&notes).unwrap();
-    assert_eq!(items_with(&store, &claim).len(), 1);
-    let gap = store.list_action_gaps().unwrap().remove(0);
-    let request = ConstitutionReviewRequest {
-        action: MemoryDigestAction::Private,
-        rationale: None,
-    };
-    store.review_action_gap(&gap.id, request).unwrap();
-    assert_stays_in(&mut store, "secret swims", sentence);
+    for action in [MemoryDigestAction::Private, MemoryDigestAction::NoTrain] {
+        let (_dir, mut store) = new_store();
+        add_record(&mut store, sentence, PromotionState::Endorsed);
+        store.run_constitution_inference_with_notes(&[]).unwrap();
+        let notes = [note("n1", sentence)];
+        store.run_constitution_inference_with_notes(&notes).unwrap();
+        assert_eq!(items_with(&store, &claim).len(), 1);
+        let gap = store.list_action_gaps().unwrap().remove(0);
+        let request = ConstitutionReviewRequest {
+            action,
+            rationale: None,
+        };
+        store.review_action_gap(&gap.id, request).unwrap();
+        assert_stays_in(&mut store, "secret swims", sentence);
+        assert!(!prompt_has(&mut store, &claim));
+    }
 }
 
 #[test]

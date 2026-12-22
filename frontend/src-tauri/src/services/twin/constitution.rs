@@ -125,7 +125,10 @@ fn blocks_same_text(status: &ConstitutionStatus, id: &str, hidden_ids: &HashSet<
 }
 
 /// Note inference stores the sentence under one of these prefixes.
-const NOTE_CLAIM_PREFIXES: [&str; 2] = ["Note-backed preference: ", "Note-backed reasoning pattern: "];
+const NOTE_CLAIM_PREFIXES: [&str; 2] = [
+    "Note-backed preference: ",
+    "Note-backed reasoning pattern: ",
+];
 
 fn without_note_prefix(content: &str) -> &str {
     NOTE_CLAIM_PREFIXES
