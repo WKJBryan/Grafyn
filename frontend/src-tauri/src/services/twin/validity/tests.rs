@@ -966,6 +966,14 @@ fn a_change_row_takes_the_split_of_every_held_out_copy() {
         rows.map(|row| row["content"].as_str().unwrap().to_string())
             .collect::<HashSet<_>>()
     };
+    // Ids are random. With the usual 10 % this has too few held-out records now and then.
+    let export = |store: &mut TwinStore| {
+        let request = TwinExportRequest {
+            holdout_percentage: Some(20),
+            ..Default::default()
+        };
+        store.export_bundle(request).unwrap()
+    };
     let texts = held_out(&export(&mut store));
     for id in &old_ids {
         store
@@ -1005,10 +1013,12 @@ fn a_change_row_takes_the_split_of_every_held_out_copy() {
 
 #[test]
 fn rejected_changes_stay_out_of_the_export() {
-    for reject_old in [true, false] {
+    for (reject_old, with_items) in [(true, true), (false, true), (true, false), (false, false)] {
         let (_dir, mut store) = new_store();
         let old = add_record(&mut store, OLD, PromotionState::Endorsed);
-        store.run_constitution_inference().unwrap();
+        if with_items {
+            store.run_constitution_inference().unwrap();
+        }
         store
             .change_statement(&old, replaced_by_text("I like dawn", None, Some("Reason")))
             .unwrap();
@@ -1019,7 +1029,8 @@ fn rejected_changes_stay_out_of_the_export() {
         promote(&mut store, rejected, PromotionState::Rejected);
         let bundle = export(&mut store);
         assert_eq!(bundle.belief_changes.count, 0, "old: {reject_old}");
-        assert_eq!(manifest(&bundle)["excluded_counts"]["belief_changes"], 1);
+        // The count is for what was left out because it is private.
+        assert_eq!(manifest(&bundle)["excluded_counts"]["belief_changes"], 0);
         assert!(changes_for(&mut store, "dawn").is_empty());
     }
 }
@@ -1248,6 +1259,19 @@ fn a_belief_that_is_true_again_is_not_shown_as_the_past() {
     let changes = changes_for(&mut store, "trains or planes");
     let shown = changes.iter().map(|c| c.old_text.as_str());
     assert_eq!(shown.collect::<Vec<_>>(), ["I like planes"]);
+
+    // The same for the new side: closed, and then true again as another statement.
+    let (_dir, mut store) = new_store();
+    let cats = add_record(&mut store, "I like cats", PromotionState::Endorsed);
+    store
+        .change_statement(&cats, replaced_by_text("I like dogs", None, Some("Walks")))
+        .unwrap();
+    let dogs = store.get_user_record(&cats).unwrap();
+    let dogs = dogs.validity.replaced_by().unwrap().to_string();
+    store.change_statement(&dogs, ended(None, None)).unwrap();
+    assert!(!changes_for(&mut store, "cats")[0].new_is_current);
+    add_record(&mut store, "I like dogs", PromotionState::Endorsed);
+    assert!(changes_for(&mut store, "cats")[0].new_is_current);
 }
 
 #[test]
@@ -1299,35 +1323,83 @@ fn constitution_numbers_export_as_they_are() {
 
 #[test]
 fn a_change_that_failed_half_way_can_be_saved_again() {
-    let (dir, mut store) = new_store();
     let claim = "I value honest work";
-    let id = add_record(&mut store, claim, PromotionState::Endorsed);
-    save_lines(&mut store, &[claim]);
-    let item = items_with(&store, claim).remove(0);
-    // A folder in place of the file makes the write fail on every system.
-    let path = store.constitution_file_path(&item.id);
-    let blocked = dir.path().join("blocked.json");
-    let group = store
-        .statement_group(&id, std::slice::from_ref(&item), Utc::now())
-        .unwrap();
-    std::fs::rename(&path, &blocked).unwrap();
-    std::fs::create_dir(&path).unwrap();
-    let recorded_at = Utc::now();
-    let change = |old: &Validity, _: bool| ValidityChange {
-        recorded_at,
-        valid_from: old.valid_from,
-        valid_until: None,
-        ended: true,
-        replaced_by: None,
-        why: None,
-        removed_from_setup: false,
-    };
-    assert!(store.write_validity(&id, group, change).is_err());
-    std::fs::remove_dir(&path).unwrap();
-    std::fs::rename(&blocked, &path).unwrap();
+    // Two records and two items. Whichever is chosen and whichever fails, nothing stays true.
+    for (chosen, failing) in (0..4).flat_map(|a| (0..4).map(move |b| (a, b))) {
+        let (dir, mut store) = new_store();
+        let mut ids = vec![
+            add_record(&mut store, claim, PromotionState::Endorsed),
+            add_record(&mut store, claim, PromotionState::Endorsed),
+        ];
+        let mut setup = store.get_constitution_setup().unwrap();
+        setup.values = vec![claim.to_string()];
+        setup.constraints = vec![claim.to_string()];
+        store.save_constitution_setup(setup).unwrap();
+        let items = items_with(&store, claim);
+        ids.extend(items.iter().map(|item| item.id.clone()));
+        let id = &ids[chosen];
+        let path = if failing < 2 {
+            record_path(&dir, &ids[failing])
+        } else {
+            store.constitution_file_path(&ids[failing])
+        };
+        let group = store.statement_group(id, &items).unwrap();
+        let recorded_at = Utc::now();
+        let change = |old: &Validity, _: bool| ValidityChange {
+            recorded_at,
+            valid_from: old.valid_from,
+            valid_until: None,
+            ended: true,
+            replaced_by: None,
+            why: None,
+            removed_from_setup: false,
+        };
+        let result = while_blocked(&path, || store.write_validity(id, group, change));
+        assert!(result.is_err());
 
-    assert_eq!(store.change_statement(&id, ended(None, None)).unwrap(), 2);
-    assert!(current_ids(&mut store, "honest work").is_empty());
+        store.change_statement(id, ended(None, None)).unwrap();
+        let ids = current_ids(&mut store, "honest work");
+        assert_eq!(ids, Vec::<String>::new(), "{chosen}, {failing}");
+    }
+}
+
+fn record_path(dir: &TempDir, id: &str) -> std::path::PathBuf {
+    dir.path().join("records").join(format!("{id}.json"))
+}
+
+/// A folder in place of the file makes the write fail on every system.
+fn while_blocked<T>(path: &std::path::Path, run: impl FnOnce() -> T) -> T {
+    let blocked = path.with_extension("blocked");
+    std::fs::rename(path, &blocked).unwrap();
+    std::fs::create_dir(path).unwrap();
+    let result = run();
+    std::fs::remove_dir(path).unwrap();
+    std::fs::rename(&blocked, path).unwrap();
+    result
+}
+
+#[test]
+fn a_typed_replacement_that_failed_is_not_made_twice() {
+    let claim = "I value honest work";
+    let new = "I act fast when tired";
+    for changed_on in [None, day(4), Some(Utc::now() + Duration::days(9))] {
+        let (dir, mut store) = new_store();
+        let id = add_record(&mut store, claim, PromotionState::Endorsed);
+        save_lines(&mut store, &[claim]);
+        let change = || replaced_by_text(new, changed_on, Some("Tired"));
+        // The chosen record is written last, so the new statement is there already.
+        let result = while_blocked(&record_path(&dir, &id), || {
+            store.change_statement(&id, change())
+        });
+        assert!(result.is_err());
+
+        let mut store = TwinStore::new(dir.path().to_path_buf());
+        store.change_statement(&id, change()).unwrap();
+        let records = store.list_user_records().unwrap();
+        let count = records.iter().filter(|r| r.content == new).count();
+        assert_eq!((count, items_with(&store, new).len()), (1, 1));
+        assert_eq!(items_with(&store, new)[0].validity.valid_from, changed_on);
+    }
 }
 
 #[test]
@@ -1379,6 +1451,7 @@ fn the_manifest_names_the_utc_offset_of_the_dates() {
     let offset = manifest(&export(&mut store))["local_utc_offset"].clone();
     let offset = offset.as_str().unwrap();
     assert!(offset.parse::<chrono::FixedOffset>().is_ok(), "{offset}");
+    assert_eq!(offset, chrono::Local::now().offset().to_string());
 }
 
 #[test]
@@ -1402,9 +1475,369 @@ fn a_statement_that_has_not_started_replaces_nothing_today() {
     assert_eq!(current_ids(&mut store, "rent city house"), [rent]);
 }
 
+#[test]
+fn a_private_gap_hides_every_copy_of_its_sentence() {
+    let line = "I love early swims but I snooze the alarm";
+    let opening = "I prefer early swims but I snooze the alarm";
+    let claim = format!("Note-backed preference: {opening}");
+    let run = |store: &mut TwinStore, count: usize| {
+        let notes = ["n1", "n2", "n3"].map(|id| note(id, opening));
+        store
+            .run_constitution_inference_with_notes(&notes[..count])
+            .unwrap();
+    };
+    for action in [MemoryDigestAction::Private, MemoryDigestAction::NoTrain] {
+        for (text, notes) in [(line, 0), (claim.as_str(), 1)] {
+            let (_dir, mut store) = new_store();
+            if notes == 0 {
+                save_lines(&mut store, &[text]);
+            }
+            run(&mut store, notes);
+            let old = add_record(&mut store, "I sleep long", PromotionState::Endorsed);
+            let id = add_record(&mut store, text, PromotionState::Endorsed);
+            let mut change = replaced_by_id(&id, None);
+            if let StatementChange::Replaced { why, .. } = &mut change {
+                *why = Some("WHYNEW swims".to_string());
+            }
+            store.change_statement(&old, change).unwrap();
+            run(&mut store, notes);
+            let gap = store.list_action_gaps().unwrap().remove(0);
+            let request = ConstitutionReviewRequest {
+                action: action.clone(),
+                rationale: None,
+            };
+            store.review_action_gap(&gap.id, request).unwrap();
+            // The hidden item does not block its text, so without a check each run adds one.
+            let count = items_with(&store, text).len();
+            run(&mut store, 3 * notes);
+            assert_eq!(items_with(&store, text).len(), count, "{text}");
+            store
+                .change_statement(&id, ended(None, Some("WHYOLD swims")))
+                .unwrap();
+            for count_notes in [notes, 3 * notes, 3 * notes] {
+                run(&mut store, count_notes);
+                save_lines(&mut store, &[]);
+                save_lines(&mut store, &[text]);
+            }
+            for secret in ["early swims", "WHYOLD", "WHYNEW"] {
+                assert_stays_in(&mut store, secret, text);
+            }
+            assert_eq!(items_with(&store, text).len(), count, "{text}");
+
+            // Typed as a replacement, it starts private.
+            save_lines(&mut store, &["Old rule"]);
+            let old = items_with(&store, "Old rule").remove(0).id;
+            store
+                .change_statement(&old, replaced_by_text(text, None, Some("WHYTYPED")))
+                .unwrap();
+            let new = store.list_constitution_items().unwrap();
+            let new = new.iter().find(|item| {
+                let old = items_with(&store, "Old rule").remove(0);
+                Some(item.id.as_str()) == old.validity.replaced_by()
+            });
+            assert_eq!(new.unwrap().status, ConstitutionStatus::Private);
+            assert_stays_in(&mut store, "WHYTYPED", text);
+        }
+    }
+}
+
+fn add_ranking(store: &mut TwinStore, state: PromotionState) -> String {
+    let id = add_record(store, "Ranked model A over model B", state);
+    let mut record = store.get_user_record(&id).unwrap();
+    let kind = Value::from("ranking");
+    record.metadata.insert("feedback_type".to_string(), kind);
+    store.save_record(record).unwrap();
+    id
+}
+
+#[test]
+fn a_private_text_of_the_app_hides_nothing_of_the_user() {
+    use super::super::records::fixed_sentence;
+    let sentence = "Captures durable facts";
+    let private = |store: &mut TwinStore| {
+        fixed_sentence(store, sentence, PromotionState::Private, Vec::new()).id
+    };
+    let (_dir, mut store) = new_store();
+    let app = private(&mut store);
+    let own = add_record(&mut store, sentence, PromotionState::Endorsed);
+    store.run_constitution_inference().unwrap();
+    let item = items_with(&store, sentence).remove(0).id;
+    let ids = current_ids(&mut store, sentence);
+    assert!(ids.contains(&own) && ids.contains(&item) && !ids.contains(&app));
+    let approved = rows(&export(&mut store).approved_user_records.path);
+    let approved = approved.iter().map(|row| row["id"].as_str().unwrap());
+    assert_eq!(approved.collect::<Vec<_>>(), [own.as_str()]);
+
+    // Also when it becomes private after one principle was made from both.
+    let (_dir, mut store) = new_store();
+    let endorsed = PromotionState::Endorsed;
+    let app = fixed_sentence(&mut store, sentence, endorsed.clone(), Vec::new()).id;
+    let own = add_record(&mut store, sentence, endorsed);
+    store.run_constitution_inference().unwrap();
+    promote(&mut store, &app, PromotionState::Private);
+    for _ in 0..3 {
+        store.run_constitution_inference().unwrap();
+    }
+    let items = items_with(&store, sentence);
+    let ids = current_ids(&mut store, sentence);
+    assert!(ids.contains(&own) && !ids.contains(&app));
+    let shown = items.iter().filter(|item| ids.contains(&item.id)).count();
+    assert_eq!((items.len(), shown), (2, 1));
+
+    // Also when it is typed as a replacement.
+    let (_dir, mut store) = new_store();
+    private(&mut store);
+    let old = add_record(&mut store, "Old view", PromotionState::Endorsed);
+    store
+        .change_statement(&old, replaced_by_text(sentence, None, None))
+        .unwrap();
+    let old = store.get_user_record(&old).unwrap();
+    let new = old.validity.replaced_by().unwrap().to_string();
+    assert!(current_ids(&mut store, sentence).contains(&new));
+
+    // One private ranking says nothing about another with the same order.
+    let (_dir, mut store) = new_store();
+    let ranking = add_ranking(&mut store, PromotionState::Endorsed);
+    let other = add_ranking(&mut store, PromotionState::Private);
+    let change = ended(None, Some("The model changed"));
+    store.change_statement(&ranking, change).unwrap();
+    assert_eq!(changes_for(&mut store, "model")[0].old_id, ranking);
+    assert_eq!(export(&mut store).belief_changes.count, 1);
+    let change = ended(None, Some("WHYSEC model"));
+    store.change_statement(&other, change).unwrap();
+    assert_stays_in(&mut store, "WHYSEC", "the private ranking");
+
+    // A reason given for the private sentence is on every copy that closed with it.
+    for with_record in [true, false] {
+        let (_dir, mut store) = new_store();
+        let app = private(&mut store);
+        if with_record {
+            add_record(&mut store, sentence, PromotionState::Endorsed);
+        } else {
+            save_lines(&mut store, &[sentence]);
+        }
+        let change = ended(None, Some("WHYSEC facts"));
+        assert_eq!(store.change_statement(&app, change).unwrap(), 2);
+        assert_stays_in(&mut store, "WHYSEC", "the private sentence");
+    }
+}
+
+#[test]
+fn the_users_private_text_hides_every_copy_without_a_link() {
+    use super::super::records::fixed_sentence;
+    let sentence = "Captures durable facts";
+    let (_dir, mut store) = new_store();
+    fixed_sentence(&mut store, sentence, PromotionState::Endorsed, Vec::new());
+    add_record(&mut store, sentence, PromotionState::Private);
+    assert_stays_in(&mut store, sentence, "a sentence of the app");
+
+    let (_dir, mut store) = new_store();
+    let claim = "Note-backed preference: I prefer trains over planes.";
+    add_record(&mut store, claim, PromotionState::Private);
+    let notes = [note("n1", "I prefer trains over planes.")];
+    store.run_constitution_inference_with_notes(&notes).unwrap();
+    assert_eq!(items_with(&store, claim).len(), 0);
+}
+
+#[test]
+fn a_closed_statement_that_was_rejected_still_blocks_its_text() {
+    let claim = "I value honest work";
+    let (_dir, mut store) = new_store();
+    save_lines(&mut store, &[claim]);
+    let id = items_with(&store, claim).remove(0).id;
+    review(&mut store, &id, MemoryDigestAction::NotMe);
+    store.change_statement(&id, ended(None, None)).unwrap();
+    save_lines(&mut store, &[]);
+    save_lines(&mut store, &[claim]);
+    assert_eq!(items_with(&store, claim).len(), 1, "typed again");
+
+    let (_dir, mut store) = new_store();
+    let record = add_record(&mut store, claim, PromotionState::Endorsed);
+    store.run_constitution_inference().unwrap();
+    let id = items_with(&store, claim).remove(0).id;
+    review(&mut store, &id, MemoryDigestAction::NotMe);
+    store.change_statement(&id, ended(None, None)).unwrap();
+    store
+        .change_statement(&record, StatementChange::StillTrue { valid_from: None })
+        .unwrap();
+    let still = items_with(&store, claim).remove(0);
+    assert!(
+        still.validity.has_ended(Utc::now()),
+        "a rejected item stays closed"
+    );
+    store.run_constitution_inference().unwrap();
+    assert_eq!(items_with(&store, claim).len(), 1, "from a record");
+}
+
+#[test]
+fn a_typo_taken_out_of_setup_is_in_no_change_row() {
+    let (_dir, mut store) = new_store();
+    save_lines(&mut store, &["Alpha rule"]);
+    let alpha = items_with(&store, "Alpha rule").remove(0).id;
+    store
+        .change_statement(
+            &alpha,
+            replaced_by_text("Betta typo rule", None, Some("I grew up")),
+        )
+        .unwrap();
+    save_lines(&mut store, &["Beta rule"]);
+
+    assert_stays_in(&mut store, "Betta typo", "a corrected typo");
+    let row = rows(&export(&mut store).belief_changes.path).remove(0);
+    assert_eq!(row["old_text"], "Alpha rule");
+    assert_eq!(row["why"], "I grew up");
+    assert_eq!(
+        (&row["new_id"], &row["new_text"]),
+        (&Value::Null, &Value::Null)
+    );
+    assert_eq!(changes_for(&mut store, "alpha")[0].new_text, None);
+
+    // Private is still private, also when it is only an old line.
+    let typo = items_with(&store, "Betta typo rule").remove(0).id;
+    review(&mut store, &typo, MemoryDigestAction::Private);
+    assert_stays_in(&mut store, "I grew up", "a private line that was removed");
+}
+
+#[test]
+fn a_change_covers_and_counts_every_copy_in_the_same_state() {
+    let claim = "I value honest work";
+    let counts = |store: &mut TwinStore| {
+        let records = store.get_twin_review().unwrap();
+        let items = store.list_constitution_for_review().unwrap();
+        (records[0].copies, items[0].copies)
+    };
+    let (_dir, mut store) = new_store();
+    let id = add_record(&mut store, claim, PromotionState::Endorsed);
+    store.run_constitution_inference().unwrap();
+    assert_eq!(counts(&mut store), (1, 1));
+    // With an end ahead, and after it: one change covers both, so the form says so.
+    for end in [Some(Utc::now() + Duration::days(9)), None] {
+        assert_eq!(store.change_statement(&id, ended(end, None)).unwrap(), 2);
+        assert_eq!(counts(&mut store), (1, 1), "{end:?}");
+    }
+    let change = StatementChange::StillTrue { valid_from: None };
+    assert_eq!(store.change_statement(&id, change).unwrap(), 2);
+
+    // A copy that starts later has no end either.
+    for click_item in [true, false] {
+        let (_dir, mut store) = new_store();
+        save_lines(&mut store, &[claim]);
+        let item = items_with(&store, claim).remove(0).id;
+        let later = Some(Utc::now() + Duration::days(30));
+        let change = StatementChange::StillTrue { valid_from: later };
+        store.change_statement(&item, change).unwrap();
+        let record = add_record(&mut store, claim, PromotionState::Endorsed);
+        assert_eq!(counts(&mut store), (1, 1));
+
+        // It does not stand in the way of picking the one that is true now.
+        let old = add_record(&mut store, "I value fast work", PromotionState::Endorsed);
+        store
+            .change_statement(&old, replaced_by_id(&record, None))
+            .unwrap();
+
+        // A day before its start cannot be its end, and the message says whose start it is.
+        let error = store.change_statement(&record, ended(day(4), None));
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("or of a copy"), "{error}");
+        let chosen = if click_item { &item } else { &record };
+        let changed = store.change_statement(chosen, ended(None, None));
+        assert_eq!(changed.unwrap(), 2);
+        let item = items_with(&store, claim).remove(0);
+        assert!(item.validity.has_ended(Utc::now()));
+    }
+}
+
+#[test]
+fn a_new_setup_line_takes_the_dates_of_its_other_copy() {
+    let trains = "Note-backed preference: I prefer trains over planes.";
+    let later = Some(Utc::now() + Duration::days(29));
+    // Picked from another list, planned or in the past.
+    for changed_on in [later, day(4)] {
+        let (_dir, mut store) = new_store();
+        save_lines(&mut store, &["Alpha rule"]);
+        let notes = [note("n1", "I prefer trains over planes.")];
+        store.run_constitution_inference_with_notes(&notes).unwrap();
+        let old = items_with(&store, "Alpha rule").remove(0).id;
+        let new = items_with(&store, trains).remove(0).id;
+        store
+            .change_statement(&old, replaced_by_id(&new, changed_on))
+            .unwrap();
+        save_setup_again(&mut store);
+        let items = items_with(&store, trains);
+        assert!(items.iter().all(|i| i.validity.valid_from == changed_on));
+    }
+
+    // One text in two lists.
+    let (_dir, mut store) = new_store();
+    let mut setup = store.get_constitution_setup().unwrap();
+    setup.values = vec!["Alpha rule".to_string()];
+    setup.constraints = vec!["Alpha rule".to_string()];
+    store.save_constitution_setup(setup).unwrap();
+    let old = items_with(&store, "Alpha rule").remove(0).id;
+    store
+        .change_statement(&old, replaced_by_text("Beta rule", later, None))
+        .unwrap();
+    save_setup_again(&mut store);
+    let items = items_with(&store, "Beta rule");
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().all(|i| i.validity.valid_from == later));
+
+    // One that is picked with a planned end is not put back in the form.
+    let (_dir, mut store) = new_store();
+    save_lines(&mut store, &["Alpha rule", "Beta rule"]);
+    let beta = items_with(&store, "Beta rule").remove(0).id;
+    store.change_statement(&beta, ended(later, None)).unwrap();
+    let alpha = items_with(&store, "Alpha rule").remove(0).id;
+    store
+        .change_statement(&alpha, replaced_by_id(&beta, None))
+        .unwrap();
+    save_setup_again(&mut store);
+    let setup = store.get_constitution_setup().unwrap();
+    assert_eq!(setup.values, Vec::<String>::new());
+    assert_eq!(items_with(&store, "Beta rule").len(), 1);
+}
+
+#[test]
+fn the_date_of_a_planned_replacement_cannot_be_cleared() {
+    let (_dir, mut store) = new_store();
+    let rent = add_record(&mut store, "I rent in the city", PromotionState::Endorsed);
+    let later = Some(Utc::now() + Duration::days(30));
+    store
+        .change_statement(&rent, replaced_by_text("I own a house", later, None))
+        .unwrap();
+    let saved = store.get_user_record(&rent).unwrap().validity;
+    let house = saved.replaced_by().unwrap().to_string();
+    let error = store.change_statement(&rent, replaced_by_id(&house, None));
+    let error = error.unwrap_err().to_string();
+    assert_eq!(error, "Give a date: the new statement has not started yet");
+    let ids = current_ids(&mut store, "rent city house");
+    assert_eq!(ids, std::slice::from_ref(&rent));
+    let after = store.get_user_record(&rent).unwrap().validity;
+    assert_eq!(after.valid_until, later);
+
+    // A reason, or another day, is still fine.
+    add_reason(&mut store, &rent, "My lease ends").unwrap();
+    store
+        .change_statement(&rent, replaced_by_id(&house, day(4)))
+        .unwrap();
+    assert_eq!(current_ids(&mut store, "rent city house"), [house]);
+}
+
 /// The private texts, read from the files and not with the code under test.
-fn private_texts_on_disk(dir: &std::path::Path) -> HashSet<String> {
+fn private_texts_on_disk(dir: &std::path::Path, all_texts: &[&str]) -> HashSet<String> {
     let mut texts = HashSet::new();
+    for entry in std::fs::read_dir(dir.join("action_gaps")).expect("action gaps") {
+        let file = std::fs::read(entry.unwrap().path()).unwrap();
+        let gap: Value = serde_json::from_slice(&file).unwrap();
+        if ["private", "no_train"].contains(&gap["status"].as_str().unwrap()) {
+            // Whatever says both halves says what the gap says.
+            let halves = [&gap["stated_value"], &gap["revealed_behavior"]];
+            let halves = halves.map(|half| one_line(half.as_str().unwrap()));
+            let copies = all_texts.iter().map(|text| one_line(text));
+            texts.extend(copies.filter(|text| halves.iter().all(|half| text.contains(half))));
+            texts.extend(halves);
+        }
+    }
     for (folder, state, text) in [
         ("records", "promotion_state", "content"),
         ("constitution", "status", "claim"),
@@ -1435,12 +1868,13 @@ fn private_text_stays_in_after_any_order_of_changes() {
         "I value beta calm but I sleep past noon",
         "Gamma tastes better",
         "Note-backed preference: I prefer delta trains to all planes",
-        "Note-backed preference: I prefer omega ships to all planes",
+        "Note-backed preference: I prefer omega ships but I fly every time",
     ];
     let notes = [
         note("n1", "I prefer delta trains to all planes"),
-        note("n2", "I prefer delta trains to all planes"),
-        note("n3", "I prefer omega ships to all planes"),
+        note("n2", "I prefer omega ships but I fly every time"),
+        note("n3", "I prefer delta trains to all planes"),
+        note("n4", "I prefer omega ships but I fly every time"),
     ];
     for seed in 0..RANDOM_SEQUENCES {
         let (dir, mut store) = new_store();
@@ -1463,7 +1897,8 @@ fn private_text_stays_in_after_any_order_of_changes() {
             }
             statements.sort();
             let text = TEXTS[pick(TEXTS.len())];
-            let action = if statements.is_empty() { 0 } else { pick(12) };
+            let gaps = store.list_action_gaps().unwrap();
+            let action = if statements.is_empty() { 0 } else { pick(13) };
             let mut name = format!("{action} {text}");
             match action {
                 0 | 1 => {
@@ -1480,6 +1915,22 @@ fn private_text_stays_in_after_any_order_of_changes() {
                     store.run_constitution_inference_with_notes(notes).unwrap();
                 }
                 5 => store = TwinStore::new(dir.path().to_path_buf()),
+                12 if gaps.is_empty() => store.run_constitution_inference().map(drop).unwrap(),
+                12 => {
+                    let gap = &gaps[pick(gaps.len())];
+                    let actions = [
+                        MemoryDigestAction::Private,
+                        MemoryDigestAction::NoTrain,
+                        MemoryDigestAction::Keep,
+                    ];
+                    let change = pick(actions.len());
+                    name = format!("12 on the gap {}, review {change}", gap.stated_value);
+                    let request = ConstitutionReviewRequest {
+                        action: actions[change].clone(),
+                        rationale: None,
+                    };
+                    store.review_action_gap(&gap.id, request).unwrap();
+                }
                 _ => {
                     let (_, id, old_text, is_record) = &statements[pick(statements.len())];
                     name = format!("{action} on {old_text}, a record: {is_record}, with {text}");
@@ -1549,7 +2000,7 @@ fn private_text_stays_in_after_any_order_of_changes() {
             }
             steps.push(name);
 
-            let private = private_texts_on_disk(dir.path());
+            let private = private_texts_on_disk(dir.path(), &TEXTS);
             let mut secrets = private.iter().collect::<Vec<_>>();
             for (why, texts) in &reasons {
                 if texts.iter().any(|text| private.contains(text)) {

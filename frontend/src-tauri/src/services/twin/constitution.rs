@@ -133,6 +133,11 @@ fn copied_texts(content: &str) -> impl Iterator<Item = String> {
     )
 }
 
+/// Whether this text, or the gap that inference makes from it, is one of `texts`.
+pub(super) fn is_copy_of_any(content: &str, texts: &HashSet<String>) -> bool {
+    copied_texts(content).any(|text| texts.contains(&text))
+}
+
 /// The app writes the text of a ranking, so many have the same one.
 pub(super) fn is_ranking(record: &UserRecord) -> bool {
     record.metadata.get("feedback_type").and_then(Value::as_str) == Some("ranking")
@@ -537,7 +542,7 @@ pub(super) struct PrivateIds {
     /// The normalized text of every private statement, open or ended.
     pub(super) texts: HashSet<String>,
     /// The same without records the app wrote. Its sentences are not the user's, so marking
-    /// such a record hides no principle that only has the same words.
+    /// such a record hides no other statement that only has the same words.
     pub(super) user_texts: HashSet<String>,
 }
 
@@ -889,8 +894,8 @@ impl TwinStore {
                 .collect::<HashSet<_>>()
         };
         let is_closed_text = |claim: &str| {
-            let text = normalize_key_text(claim);
-            ended_texts.contains(&text) || private.user_texts.contains(&text)
+            ended_texts.contains(&normalize_key_text(claim))
+                || is_copy_of_any(claim, &private.user_texts)
         };
         let mut item_keys = existing_items
             .iter()
@@ -1283,7 +1288,7 @@ impl TwinStore {
         }
         for item in items {
             if is_private(&item.status, &item.linked_record_ids) {
-                user_texts.insert(normalize_key_text(&item.claim));
+                user_texts.extend(copied_texts(&item.claim));
                 ids.insert(item.id.clone());
                 ids.extend(item.linked_record_ids.iter().cloned());
             }
@@ -1298,22 +1303,13 @@ impl TwinStore {
             }
         }
         texts.extend(user_texts.iter().cloned());
-        if !texts.is_empty() {
+        if !user_texts.is_empty() {
             // Every ranking with the same order has the same text, and each is its own event.
             let records = self.record_cache.values().filter(|r| !is_ranking(r));
-            let copies = records.filter(|record| {
-                let private_texts = if has_app_text(record) {
-                    &user_texts
-                } else {
-                    &texts
-                };
-                copied_texts(&record.content).any(|text| private_texts.contains(&text))
-            });
-            ids.extend(copies.map(|record| record.id.clone()));
-            let copies = items
-                .iter()
-                .filter(|item| user_texts.contains(&normalize_key_text(&item.claim)));
-            ids.extend(copies.map(|item| item.id.clone()));
+            let records = records.map(|record| (&record.id, &record.content));
+            let statements = records.chain(items.iter().map(|item| (&item.id, &item.claim)));
+            let copies = statements.filter(|(_, text)| is_copy_of_any(text, &user_texts));
+            ids.extend(copies.map(|(id, _)| id.clone()));
         }
         let decisions = if private_gaps.is_empty() {
             Vec::new()
@@ -1537,12 +1533,20 @@ impl TwinStore {
             for entry in entries.iter().filter(|entry| !entry.trim().is_empty()) {
                 let claim = entry.trim().to_string();
                 let key = constitution_key(dimension, &claim);
-                if private.user_texts.contains(&normalize_key_text(&claim))
-                    || !created_keys.insert(key)
-                {
+                if is_copy_of_any(&claim, &private.user_texts) || !created_keys.insert(key) {
                     continue;
                 }
-                self.create_constitution_item(ConstitutionItemCreate {
+                // The same belief can be in another dimension already, for example picked as a
+                // replacement from a planned day on. Then the line starts on that day too.
+                let text = normalize_key_text(&claim);
+                let dated_copy = items.iter().find(|item| {
+                    normalize_key_text(&item.claim) == text
+                        && constitution_context_allowed(&item.status)
+                        && !hidden_ids.contains(&item.id)
+                        && item.validity.last().is_some()
+                        && !item.validity.has_end()
+                });
+                let mut item = self.create_constitution_item(ConstitutionItemCreate {
                     claim,
                     dimension: dimension.to_string(),
                     scope: vec!["setup".to_string()],
@@ -1554,6 +1558,10 @@ impl TwinStore {
                     linked_record_ids: Vec::new(),
                     source: Some("guided_setup".to_string()),
                 })?;
+                if let Some(copy) = dated_copy {
+                    item.validity = copy.validity.clone();
+                    self.write_constitution_file(&item)?;
+                }
             }
         }
 

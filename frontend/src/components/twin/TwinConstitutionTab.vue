@@ -91,6 +91,7 @@
           :dates="item"
           :state="item.status"
           :has-ended="item.has_ended"
+          :copies="item.copies"
         >
           <ReviewActions
             @review="action => twinStore.reviewConstitutionItem(item.id, action)"

@@ -373,10 +373,12 @@ describe('TwinReviewView', () => {
   it('keeps the stored moment of a day that was not touched', async () => {
     // Midnight of another zone, so not the midnight that this day would be sent as here.
     const until = '2026-03-03T16:30:00Z'
+    const from = '2026-01-03T16:30:00Z'
     const [saved] = await api.getReview()
     Object.assign(saved, { has_ended: true })
     Object.assign(saved.record, {
       promotion_state: 'private',
+      valid_from: from,
       valid_until: until,
       validity_history: [{ ended: true, valid_until: until, replaced_by: 'constitution-1', why: null }]
     })
@@ -402,6 +404,30 @@ describe('TwinReviewView', () => {
     await button(wrapper, 'Changed…').trigger('click')
     await wrapper.find('.changed-form input[value="still_true"]').setValue()
     expect(wrapper.find('.changed-form').text()).toContain('takes away the end date')
+    await wrapper.find('.changed-form').trigger('submit')
+    await flushPromises()
+    expect(api.changeStatement).toHaveBeenLastCalledWith('record-1', { kind: 'still_true', valid_from: from })
+  })
+
+  it('says how many copies change, and warns only when something is taken away', async () => {
+    const [item] = await api.listConstitutionItems()
+    api.listConstitutionItems.mockResolvedValue([
+      { ...item, copies: 0 },
+      { ...item, id: 'constitution-2', has_ended: true, copies: 2 }
+    ])
+    const wrapper = mountView()
+    await openTab(wrapper, 'Constitution')
+    const formText = async selector => {
+      const card = wrapper.find(selector)
+      await button(card, 'Changed…').trigger('click')
+      await card.find('input[value="still_true"]').setValue()
+      return card.find('.changed-form').text()
+    }
+    expect(await formText('details .constitution-card')).toContain('2 exact copies change with it')
+    const open = await formText('.constitution-card')
+    expect(open).not.toContain('with it')
+    // It never had an end, so nothing is lost.
+    expect(open).not.toContain('takes away the end date')
   })
 
   it('shows ended statements only as history, with their reason and replacement', async () => {

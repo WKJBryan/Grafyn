@@ -189,7 +189,7 @@ impl TwinStore {
         let records = self.list_user_records()?;
         let mut review = Vec::with_capacity(records.len());
         let now = Utc::now();
-        let counts = self.open_text_counts(&self.list_constitution_items()?, now);
+        let counts = self.copies_by_text(&self.list_constitution_items()?);
 
         for record in records {
             let evidence = self.resolve_evidence_refs(&record.evidence_refs)?;
@@ -197,7 +197,7 @@ impl TwinStore {
                 evidence_count: record.evidence_refs.len(),
                 latest_evidence: evidence.into_iter().max_by_key(|item| item.created_at),
                 has_ended: record.validity.has_ended(now),
-                copies: other_copies(&counts, &record.content, &record.validity, now),
+                copies: other_copies(&counts, &record.id, &record.content, &record.validity),
                 record,
             });
         }

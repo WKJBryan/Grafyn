@@ -1,7 +1,10 @@
 //! When a statement was true. A statement is a user record or a Constitution item. The user
 //! says it is still true, no longer true or replaced; nothing here decides that by itself.
 
-use super::constitution::{constitution_context_allowed, is_ranking, normalize_key_text};
+use super::constitution::{
+    constitution_context_allowed, is_copy_of_any, is_ranking, normalize_key_text,
+};
+use super::records::is_fixed_sentence;
 use super::shared::shared_terms;
 use super::TwinStore;
 use crate::models::twin::{
@@ -38,6 +41,8 @@ impl StatementGroup {
 
 /// The new statement, as a record, a Constitution item or both.
 struct Replacement {
+    /// The picked statement has an end already, so the setup form does not list it.
+    has_end: bool,
     text: String,
     record_id: Option<String>,
     item_id: Option<String>,
@@ -73,13 +78,30 @@ fn setup_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Equal statements change together when all are open, or when all got their end in the same
+/// change. Another one with this text can have ended at another time, or be true again.
+fn end_state(validity: &Validity) -> Option<Option<DateTime<Utc>>> {
+    validity.has_end().then(|| validity.last_recorded_at())
+}
+
+/// The ids of the statements that one change covers, by text and `end_state`.
+type CopiesByText = HashMap<(String, Option<Option<DateTime<Utc>>>), Vec<String>>;
+
 impl TwinStore {
-    fn statement_group(
-        &self,
-        id: &str,
-        items: &[ConstitutionItem],
-        now: DateTime<Utc>,
-    ) -> Result<StatementGroup> {
+    /// Every statement that a change to an equal one can cover: its id, text and dates.
+    fn possible_copies<'a>(
+        &'a self,
+        items: &'a [ConstitutionItem],
+    ) -> impl Iterator<Item = (&'a String, &'a String, &'a Validity)> {
+        let records = self.record_cache.values().filter(|r| record_can_be_copy(r));
+        let items = items.iter();
+        let items = items.filter(|item| item_can_be_copy(item) && !self.is_retired_copy(item));
+        records
+            .map(|record| (&record.id, &record.content, &record.validity))
+            .chain(items.map(|item| (&item.id, &item.claim, &item.validity)))
+    }
+
+    fn statement_group(&self, id: &str, items: &[ConstitutionItem]) -> Result<StatementGroup> {
         let (text, validity) = match self.record_cache.get(id) {
             Some(record) => (&record.content, &record.validity),
             None => items
@@ -89,38 +111,45 @@ impl TwinStore {
                 .with_context(|| format!("Twin statement not found: {id}"))?,
         };
         let key = normalize_key_text(text);
-        // Copies that got an end in one change share its time. Another record with this text
-        // can have ended at another time, or be true again.
-        let same_state = |other: &Validity| {
-            is_open(other, now) == is_open(validity, now)
-                && (is_open(validity, now)
-                    || other.last_recorded_at() == validity.last_recorded_at())
-        };
+        let state = end_state(validity);
+        let mut ids = self
+            .possible_copies(items)
+            .filter(|(_, text, validity)| {
+                normalize_key_text(text) == key && end_state(validity) == state
+            })
+            .map(|(id, ..)| id.as_str())
+            .collect::<HashSet<_>>();
+        ids.insert(id);
+        let records = self.record_cache.values();
+        let records = records.filter(|record| ids.contains(record.id.as_str()));
+        let items = items.iter().filter(|item| ids.contains(item.id.as_str()));
         Ok(StatementGroup {
             text: text.clone(),
-            records: self
-                .record_cache
-                .values()
-                .filter(|record| {
-                    record.id == id
-                        || (record_can_be_copy(record)
-                            && normalize_key_text(&record.content) == key
-                            && same_state(&record.validity))
-                })
-                .cloned()
-                .collect(),
-            items: items
-                .iter()
-                .filter(|item| {
-                    item.id == id
-                        || (item_can_be_copy(item)
-                            && !self.is_retired_copy(item)
-                            && normalize_key_text(&item.claim) == key
-                            && same_state(&item.validity))
-                })
-                .cloned()
-                .collect(),
+            records: records.cloned().collect(),
+            items: items.cloned().collect(),
         })
+    }
+
+    /// An open statement with the text that the user typed as the new one. A save that failed
+    /// can have made it already. The app's own sentences do not count: they are not the user's.
+    fn open_statement_with(
+        &self,
+        text: &str,
+        items: &[ConstitutionItem],
+        changed_on: Option<DateTime<Utc>>,
+    ) -> Option<String> {
+        let now = Utc::now();
+        let key = normalize_key_text(text);
+        let is_app_text = |id: &str| self.record_cache.get(id).is_some_and(is_fixed_sentence);
+        self.possible_copies(items)
+            .filter(|(_, text, _)| normalize_key_text(text) == key)
+            .filter(|(.., validity)| !validity.has_end())
+            // With a date, that date becomes its start.
+            .filter(|(.., validity)| changed_on.is_some() || validity.is_current(now))
+            .map(|(id, ..)| id)
+            .filter(|id| !is_app_text(id))
+            .min_by_key(|id| (!self.record_cache.contains_key(*id), *id))
+            .cloned()
     }
 
     /// Adds one entry to the history of every statement in the group. The one the user chose
@@ -161,7 +190,7 @@ impl TwinStore {
         Self::validate_file_id(id)?;
         self.ensure_record_cache()?;
         let items = self.list_constitution_items()?;
-        let group = self.statement_group(id, &items, Utc::now())?;
+        let group = self.statement_group(id, &items)?;
 
         let end = match &change {
             StatementChange::StillTrue { .. } => None,
@@ -172,7 +201,7 @@ impl TwinStore {
             .validities()
             .filter_map(|validity| validity.valid_from);
         if end.is_some_and(|end| starts.max().is_some_and(|start| start > end)) {
-            bail!("The end date is before the start date");
+            bail!("The end date is before the start date of this statement or of a copy");
         }
 
         // The new statement first: a failure after it leaves both true, and nothing is lost.
@@ -182,7 +211,15 @@ impl TwinStore {
             // The same change again, for its reason or its date. The new statement can have
             // changed since, and that stands. Only a corrected date moves its start.
             if group.validities().any(|old| old.valid_until != end) {
-                let new = self.statement_group(new_id, &items, Utc::now())?;
+                let now = Utc::now();
+                let new = self.statement_group(new_id, &items)?;
+                let starts_later = |new: &Validity| new.valid_from.is_some_and(|start| start > now);
+                if end.is_none()
+                    && group.validities().any(|old| !old.has_ended(now))
+                    && new.validities().all(starts_later)
+                {
+                    bail!("Give a date: the new statement has not started yet");
+                }
                 self.start_on(new_id, new, end)?;
             }
         } else {
@@ -266,10 +303,18 @@ impl TwinStore {
                 .iter()
                 .any(|item| item.status == ConstitutionStatus::NoTrain);
         let new_text = new_text.map(str::trim).filter(|text| !text.is_empty());
-        let picked = match (new_text, statement_id) {
-            (Some(_), None) => None,
-            (None, Some(id)) => Some(self.statement_group(id, items, Utc::now())?),
+        let made_before;
+        let statement_id = match (new_text, statement_id) {
+            (Some(text), None) => {
+                made_before = self.open_statement_with(text, items, changed_on);
+                made_before.as_deref()
+            }
+            (None, Some(id)) => Some(id),
             _ => bail!("Write the new text or pick a statement"),
+        };
+        let picked = match statement_id {
+            Some(id) => Some(self.statement_group(id, items)?),
+            None => None,
         };
         let text = match (&picked, new_text) {
             (Some(picked), _) => picked.text.clone(),
@@ -280,15 +325,16 @@ impl TwinStore {
         }
         let mut state = if private.ids.contains(old_id) && no_train {
             PromotionState::NoTrain
-        } else if private.ids.contains(old_id)
-            || private.user_texts.contains(&normalize_key_text(&text))
-        {
+        } else if private.ids.contains(old_id) || is_copy_of_any(&text, &private.user_texts) {
             PromotionState::Private
         } else {
             PromotionState::Endorsed
         };
 
         let mut replacement = Replacement {
+            has_end: picked
+                .as_ref()
+                .is_some_and(|new| new.validities().all(Validity::has_end)),
             text,
             record_id: None,
             item_id: None,
@@ -297,9 +343,9 @@ impl TwinStore {
         if let (Some(picked), Some(id)) = (&picked, statement_id) {
             // With a date, that date becomes its start.
             let now = Utc::now();
-            if picked
-                .validities()
-                .any(|v| v.has_ended(now) || (changed_on.is_none() && !v.is_current(now)))
+            let is_current = |v: &Validity| v.is_current(now);
+            if picked.validities().any(|v| v.has_ended(now))
+                || (changed_on.is_none() && !picked.validities().any(is_current))
             {
                 bail!("Pick a statement that is true now");
             }
@@ -383,7 +429,7 @@ impl TwinStore {
             .or(replacement.item_id.as_ref());
         let new_id = new_id.context("The new statement was not created")?;
         let items = self.list_constitution_items()?;
-        let new = self.statement_group(new_id, &items, Utc::now())?;
+        let new = self.statement_group(new_id, &items)?;
         self.start_on(new_id, new, changed_on)?;
         Ok(replacement)
     }
@@ -455,9 +501,11 @@ impl TwinStore {
         let mut setup = self.get_constitution_setup()?;
         let had_end = group.validities().all(Validity::has_end);
         let from_setup = group.items.iter().find(|item| is_from_setup(item));
+        // One that already has an end is not in the form, just like one that gets it now.
+        let new_text = replacement.filter(|new| !new.has_end).map(|new| &new.text);
         let mut line = match change {
             StatementChange::StillTrue { .. } => had_end.then_some(&group.text),
-            _ => replacement.map(|new| &new.text),
+            _ => new_text,
         };
         let has_text = |lines: &[String], text: &str| {
             let key = normalize_key_text(text);
@@ -476,7 +524,7 @@ impl TwinStore {
                 };
                 let key = normalize_key_text(&group.text);
                 lines.retain(|line| normalize_key_text(line) != key);
-                if let Some(text) = replacement.map(|new| &new.text) {
+                if let Some(text) = new_text {
                     if has_text(lines, text).is_none() {
                         lines.insert(position.min(lines.len()), setup_line(text));
                     }
@@ -502,7 +550,8 @@ impl TwinStore {
 
     /// Every statement that ended by the user's word, one per group of copies. A change with an
     /// excluded or rejected statement on either side is left out, and so is one with a private
-    /// text: every copy has the reason, also a copy that is not private itself.
+    /// text: every copy has the reason, also a copy that is not private itself. Only a ranking
+    /// never shares its reason, because it is no copy of anything.
     pub(super) fn belief_changes(
         &self,
         items: &[ConstitutionItem],
@@ -526,8 +575,9 @@ impl TwinStore {
         from_items.sort_by_key(|(id, ..)| *id);
         let mut statements = records;
         statements.extend(from_items);
+        let is_ranking = |id: &String| self.record_cache.get(id).is_some_and(is_ranking);
         statements.retain(|(id, text, _)| {
-            !excluded_ids.contains(*id) && !private_texts.contains(&normalize_key_text(text))
+            !excluded_ids.contains(*id) && (is_ranking(id) || !is_copy_of_any(text, private_texts))
         });
         let by_id = statements
             .iter()
@@ -546,6 +596,8 @@ impl TwinStore {
             let new = match validity.replaced_by() {
                 None => None,
                 Some(new_id) => match by_id.get(new_id) {
+                    // Perhaps a typo, so no file and no prompt has its text.
+                    Some((_, new)) if new.was_removed_from_setup() => None,
                     Some(new) => Some((new_id, *new)),
                     None => continue,
                 },
@@ -577,12 +629,18 @@ impl TwinStore {
         query: &str,
     ) -> Vec<BeliefChange> {
         let now = Utc::now();
-        let current = self.count_texts(items, |validity| validity.is_current(now));
+        let current = self
+            .possible_copies(items)
+            .filter(|(.., validity)| validity.is_current(now))
+            .map(|(_, text, _)| normalize_key_text(text))
+            .collect::<HashSet<_>>();
+        let is_current = |text: &str| current.contains(&normalize_key_text(text));
         let mut changes = self
             .belief_changes(items, hidden_ids, private_texts)
             .into_iter()
-            .filter(|change| !current.contains_key(&normalize_key_text(&change.old_text)))
-            .filter_map(|change| {
+            .filter(|change| !is_current(&change.old_text))
+            .filter_map(|mut change| {
+                change.new_is_current |= change.new_text.as_deref().is_some_and(is_current);
                 let why = change.why.as_deref()?;
                 let new_text = change.new_text.as_deref().unwrap_or_default();
                 let score = shared_terms(query, &format!("{} {new_text} {why}", change.old_text));
@@ -598,55 +656,30 @@ impl TwinStore {
         changes.into_iter().map(|(_, change)| change).collect()
     }
 
-    /// How many open statements have each text, for `other_copies`.
-    pub(super) fn open_text_counts(
-        &self,
-        items: &[ConstitutionItem],
-        now: DateTime<Utc>,
-    ) -> HashMap<String, usize> {
-        self.count_texts(items, |validity| is_open(validity, now))
-    }
-
-    fn count_texts(
-        &self,
-        items: &[ConstitutionItem],
-        keep: impl Fn(&Validity) -> bool,
-    ) -> HashMap<String, usize> {
-        let mut counts = HashMap::new();
-        let records = self
-            .record_cache
-            .values()
-            .filter(|record| record_can_be_copy(record) && keep(&record.validity))
-            .map(|record| &record.content);
-        let items = items
-            .iter()
-            .filter(|item| item_can_be_copy(item) && keep(&item.validity))
-            .map(|item| &item.claim);
-        for text in records.chain(items) {
-            *counts.entry(normalize_key_text(text)).or_default() += 1;
+    /// For `other_copies`.
+    pub(super) fn copies_by_text(&self, items: &[ConstitutionItem]) -> CopiesByText {
+        let mut copies = CopiesByText::new();
+        for (id, text, validity) in self.possible_copies(items) {
+            let key = (normalize_key_text(text), end_state(validity));
+            copies.entry(key).or_default().push(id.clone());
         }
-        counts
+        copies
     }
 
     /// The Constitution items for the workspace, with what it cannot work out itself.
     pub fn list_constitution_for_review(&mut self) -> Result<Vec<ShownConstitutionItem>> {
         let items = self.list_shown_constitution_items()?;
         let now = Utc::now();
-        let counts = self.open_text_counts(&items, now);
+        let counts = self.copies_by_text(&items);
         Ok(items
             .into_iter()
             .map(|item| ShownConstitutionItem {
                 has_ended: item.validity.has_ended(now),
-                copies: other_copies(&counts, &item.claim, &item.validity, now),
+                copies: other_copies(&counts, &item.id, &item.claim, &item.validity),
                 item,
             })
             .collect())
     }
-}
-
-/// True now, without an end.
-fn is_open(validity: &Validity, now: DateTime<Utc>) -> bool {
-    validity.is_current(now) && !validity.has_end()
 }
 
 /// The replacement that is saved already, when `change` names no other one.
@@ -674,17 +707,16 @@ fn check_start(new: &StatementGroup, changed_on: Option<DateTime<Utc>>) -> Resul
     Ok(())
 }
 
-/// How many other statements a change to this one covers. One with an end says nothing here.
+/// How many other statements a change to this one covers.
 pub(super) fn other_copies(
-    counts: &HashMap<String, usize>,
+    copies: &CopiesByText,
+    id: &str,
     text: &str,
     validity: &Validity,
-    now: DateTime<Utc>,
 ) -> usize {
-    let count = counts.get(&normalize_key_text(text)).copied();
-    count
-        .filter(|_| is_open(validity, now))
-        .map_or(0, |count| count.saturating_sub(1))
+    let key = (normalize_key_text(text), end_state(validity));
+    let copies = copies.get(&key).into_iter().flatten();
+    copies.filter(|other| *other != id).count()
 }
 
 fn is_from_setup(item: &ConstitutionItem) -> bool {

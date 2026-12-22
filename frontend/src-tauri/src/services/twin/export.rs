@@ -221,11 +221,14 @@ impl TwinStore {
         let items = self.list_constitution_items()?;
         let gaps = self.list_action_gaps()?;
         let private = self.private_ids(&items, &gaps)?;
-        // From every item, because a private or rejected copy speaks for the whole change.
+        // From every item, because a private copy, or a rejected record that the item was made
+        // from, speaks for the whole change.
         let hidden_ids = self.hidden_ids(&private, &items, &gaps);
         let belief_changes = self.belief_changes(&items, &hidden_ids, &private.texts);
+        // Only what privacy leaves out is counted, so a rejected change is in neither.
+        let not_private = &hidden_ids - &private.ids;
         let all_belief_changes = self
-            .belief_changes(&items, &HashSet::new(), &HashSet::new())
+            .belief_changes(&items, &not_private, &HashSet::new())
             .len();
         let private_ids = private.ids;
         let (private_items, mut constitution_items): (Vec<_>, Vec<_>) = items
