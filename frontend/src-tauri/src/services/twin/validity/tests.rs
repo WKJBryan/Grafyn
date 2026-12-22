@@ -148,21 +148,44 @@ fn an_ended_record_and_its_copies_leave_the_prompt_and_stay_in_history() {
 }
 
 #[test]
+fn a_statement_is_true_from_its_start_until_its_end() {
+    let validity = Validity {
+        valid_from: day(4),
+        valid_until: day(8),
+        ..Default::default()
+    };
+    for (date, seconds, is_current, has_ended) in [
+        (4, -1, false, false),
+        (4, 0, true, false),
+        (8, -1, true, false),
+        (8, 0, false, true),
+    ] {
+        let now = day(date).unwrap() + Duration::seconds(seconds);
+        assert_eq!(validity.is_current(now), is_current, "{now}");
+        assert_eq!(validity.has_ended(now), has_ended, "{now}");
+    }
+}
+
+#[test]
 fn unknown_dates_stay_unknown_and_old_files_stay_true() {
     let (dir, mut store) = new_store();
     let id = add_record(&mut store, OLD, PromotionState::Endorsed);
-    let path = dir.path().join("records").join(format!("{id}.json"));
-    let mut old_file: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-    for key in ["valid_from", "valid_until", "validity_history"] {
-        old_file.as_object_mut().unwrap().remove(key).expect(key);
+    store.run_constitution_inference().expect("inference");
+    let item = store.list_constitution_items().unwrap().remove(0);
+    for path in [
+        dir.path().join("records").join(format!("{id}.json")),
+        store.constitution_file_path(&item.id),
+    ] {
+        let mut old_file: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        for key in ["valid_from", "valid_until", "validity_history"] {
+            old_file.as_object_mut().unwrap().remove(key).expect(key);
+        }
+        std::fs::write(&path, old_file.to_string()).unwrap();
     }
-    std::fs::write(&path, old_file.to_string()).unwrap();
 
     let mut store = TwinStore::new(dir.path().to_path_buf());
-    assert_eq!(
-        current_ids(&mut store, "quiet mornings"),
-        std::slice::from_ref(&id)
-    );
+    let ids = current_ids(&mut store, "quiet mornings");
+    assert!(ids.contains(&id) && ids.contains(&item.id), "{ids:?}");
 
     store.change_statement(&id, ended(None, Some(" "))).unwrap();
     let mut store = TwinStore::new(dir.path().to_path_buf());

@@ -286,6 +286,18 @@ describe('TwinReviewView', () => {
     expect(wrapper.find('.changed-form').exists()).toBe(false)
   })
 
+  it('says when a statement is not used yet', async () => {
+    const [started] = await api.getReview()
+    const record = { ...started.record, id: 'later', valid_from: new Date(Date.now() + 864e5).toISOString() }
+    started.record.valid_from = '2026-03-04T00:00:00Z'
+    api.getReview.mockResolvedValue([started, { ...started, record }])
+    const wrapper = mountView()
+    await openTab(wrapper, 'Memory Review')
+
+    const dates = wrapper.findAll('.statement-dates').map(item => item.text().includes('Not used until then'))
+    expect(dates).toEqual([false, true])
+  })
+
   it('replaces a statement with typed text or with one that is true now', async () => {
     const wrapper = mountView()
     await openTab(wrapper, 'Memory Review')

@@ -181,6 +181,7 @@ const canSave = computed(() =>
 const datesLine = computed(() => {
   const { valid_from: from, valid_until: end, created_at: saved } = props.dates
   const parts = [from ? `True from ${formatDay(from)}` : 'Start unknown']
+  if (new Date(from) > new Date()) parts.push('Not used until then')
   if (end) parts.push(`${props.hasEnded ? 'Ended' : 'Ends'} ${formatDay(end)}`)
   else if (props.hasEnded) parts.push('Ended, date unknown')
   if (saved) parts.push(`Saved ${formatDay(saved)}`)
