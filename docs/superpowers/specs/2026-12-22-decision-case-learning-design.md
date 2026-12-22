@@ -1,6 +1,6 @@
 # Learning decision cases with AI
 
-Status: **waiting for the owner's approval. No code is written.**
+Status: **approved by the owner on 2026-12-22. Nothing is built.** Building starts when PR 152 and the belief-dates project are both merged.
 
 This is the design for Phase 2 of `TWIN_ACCURACY_ROADMAP.md` ("Case Mining"). It is based on commit `34fc8aa` of `fix/architecture-audit`, which was not merged when this was written. If the audit review changes the twin, import or Canvas routing code, check this spec again before building.
 
@@ -205,14 +205,15 @@ After PR 2, read about 20 real chats first and look at how many cases you approv
 - **Finding similar cases by meaning.** That is Phase 3. Cases use today's word matching.
 - **Reading automatically in the background**, and any accuracy number in the app.
 
-## Questions for the owner
+## Settled with the approval
 
-You can approve without answering these. The default then applies.
+The owner approved the design without separate answers, so the defaults apply. Each can still be changed until its PR is built.
 
-1. **Which tool makes your meeting transcripts?** Default: `Name: text` lines and WebVTT. A made-up or cleaned sample file would help PR 5.
-2. **Should cases from local chats stay out of cloud prompts even after you approve them?** Default: yes.
-3. **Should the three claim types be merged at all, later?** I recommend yes. Default: it stays open, and nothing here depends on it.
-4. **Do you want the decision-style interview or the voice bank in this project?** Default: no.
+1. **Transcript formats:** `Name: text` lines and WebVTT. A made-up or cleaned sample from the owner's own tool would still help PR 5.
+2. **Cases from local chats** stay out of cloud prompts, also after approval.
+3. **The decision-style interview and the voice bank** are not part of this project.
+
+Still open: whether the three claim types are merged at all. Nothing here depends on it.
 
 ## Trial results
 
