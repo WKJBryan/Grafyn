@@ -165,6 +165,10 @@ pub struct ValidityChange {
     /// Why the user changed their mind, word for word. The app never writes one.
     #[serde(default)]
     pub why: Option<String>,
+    /// The user only took the line out of the setup form. That can be a corrected typo, so it
+    /// is no change of mind and stays out of the export.
+    #[serde(default)]
+    pub removed_from_setup: bool,
 }
 
 /// When a statement was true in the user's life. An empty date is an unknown one: never fill
@@ -205,6 +209,15 @@ impl Validity {
             Some(until) => until <= now,
             None => self.last().is_some_and(|change| change.ended),
         }
+    }
+
+    /// The user gave it an end, which can still be ahead.
+    pub fn has_end(&self) -> bool {
+        self.valid_until.is_some() || self.last().is_some_and(|change| change.ended)
+    }
+
+    pub fn was_removed_from_setup(&self) -> bool {
+        self.last().is_some_and(|change| change.removed_from_setup)
     }
 
     /// True now. A statement without dates is.

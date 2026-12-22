@@ -336,6 +336,100 @@ describe('TwinReviewView', () => {
     expect(newText.exists()).toBe(true)
   })
 
+  it('offers Private on a closed principle', async () => {
+    const [item] = await api.listConstitutionItems()
+    api.listConstitutionItems.mockResolvedValue([{ ...item, has_ended: true }])
+    const wrapper = mountView()
+    await openTab(wrapper, 'Constitution')
+    for (const action of ['Private', 'No Train', 'Reject']) {
+      await wrapper.findAll('details button').find(item => item.text() === action).trigger('click')
+    }
+    await flushPromises()
+    expect(api.reviewConstitutionItem.mock.calls).toEqual(
+      ['private', 'no_train', 'reject'].map(action => ['constitution-1', { action }])
+    )
+  })
+
+  it('hides the review buttons of a card while its form is open', async () => {
+    const [item] = await api.listConstitutionItems()
+    api.listConstitutionItems.mockResolvedValue([item, { ...item, id: 'constitution-2', has_ended: true }])
+    const wrapper = mountView()
+    for (const [tab, selector, name] of [
+      ['Memory Review', '.record-card', 'Endorse'],
+      ['Constitution', '.constitution-card', 'Keep'],
+      ['Constitution', 'details .constitution-card', 'Keep']
+    ]) {
+      await openTab(wrapper, tab)
+      const card = wrapper.find(selector)
+      const reviewButton = () => card.findAll('button').some(item => item.text() === name)
+      expect(reviewButton(), selector).toBe(true)
+      await button(card, 'Changed…').trigger('click')
+      expect(reviewButton(), selector).toBe(false)
+      await button(card, 'Cancel').trigger('click')
+      expect(reviewButton(), selector).toBe(true)
+    }
+  })
+
+  it('keeps the stored moment of a day that was not touched', async () => {
+    // Midnight of another zone, so not the midnight that this day would be sent as here.
+    const until = '2026-03-03T16:30:00Z'
+    const from = '2026-01-03T16:30:00Z'
+    const [saved] = await api.getReview()
+    Object.assign(saved, { has_ended: true })
+    Object.assign(saved.record, {
+      promotion_state: 'private',
+      valid_from: from,
+      valid_until: until,
+      validity_history: [{ ended: true, valid_until: until, replaced_by: 'constitution-1', why: null }]
+    })
+    api.getReview.mockResolvedValue([saved])
+    const wrapper = mountView()
+    await openTab(wrapper, 'Memory Review')
+    await wrapper.find('.panel-header select').setValue('ended')
+    await button(wrapper, 'Changed…').trigger('click')
+    const form = wrapper.find('.changed-form')
+    // The saved replacement keeps the state that the user gave it; another one becomes private.
+    expect(form.text()).not.toContain('kept private too')
+    const [newText, why] = form.findAll('textarea')
+    await newText.setValue('Another view')
+    expect(form.text()).toContain('kept private too')
+    await newText.setValue('')
+    await why.setValue('They moved')
+    await form.trigger('submit')
+    await flushPromises()
+    expect(api.changeStatement).toHaveBeenLastCalledWith('record-1', {
+      kind: 'replaced', changed_on: until, why: 'They moved', new_text: null, statement_id: 'constitution-1'
+    })
+
+    await button(wrapper, 'Changed…').trigger('click')
+    await wrapper.find('.changed-form input[value="still_true"]').setValue()
+    expect(wrapper.find('.changed-form').text()).toContain('takes away the end date')
+    await wrapper.find('.changed-form').trigger('submit')
+    await flushPromises()
+    expect(api.changeStatement).toHaveBeenLastCalledWith('record-1', { kind: 'still_true', valid_from: from })
+  })
+
+  it('says how many copies change, and warns only when something is taken away', async () => {
+    const [item] = await api.listConstitutionItems()
+    api.listConstitutionItems.mockResolvedValue([
+      { ...item, copies: 0 },
+      { ...item, id: 'constitution-2', has_ended: true, copies: 2 }
+    ])
+    const wrapper = mountView()
+    await openTab(wrapper, 'Constitution')
+    const formText = async selector => {
+      const card = wrapper.find(selector)
+      await button(card, 'Changed…').trigger('click')
+      await card.find('input[value="still_true"]').setValue()
+      return card.find('.changed-form').text()
+    }
+    expect(await formText('details .constitution-card')).toContain('2 exact copies change with it')
+    const open = await formText('.constitution-card')
+    expect(open).not.toContain('with it')
+    // It never had an end, so nothing is lost.
+    expect(open).not.toContain('takes away the end date')
+  })
+
   it('shows ended statements only as history, with their reason and replacement', async () => {
     const record = (id, content, extra = {}) => ({
       record: { id, content, kind: 'preference', promotion_state: 'candidate' },

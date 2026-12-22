@@ -124,22 +124,51 @@ fn blocks_same_text(status: &ConstitutionStatus, id: &str, hidden_ids: &HashSet<
     !constitution_context_allowed(status) || !hidden_ids.contains(id)
 }
 
+/// Note inference stores the sentence under one of these prefixes.
+const NOTE_CLAIM_PREFIXES: [&str; 3] = [
+    "Note-backed preference: ",
+    "Note-backed reasoning pattern: ",
+    "Interview finding: ",
+];
+
+fn without_note_prefix(content: &str) -> &str {
+    NOTE_CLAIM_PREFIXES
+        .iter()
+        .find_map(|prefix| content.strip_prefix(prefix))
+        .unwrap_or(content)
+}
+
+fn push_copy_keys(keys: &mut Vec<String>, content: &str) {
+    keys.push(normalize_key_text(content));
+    if let Some((stated_value, revealed_behavior)) = split_action_gap_claim(content) {
+        keys.push(action_gap_key(&stated_value, &revealed_behavior));
+    }
+}
+
 /// The keys of the item claim and of the gap that inference makes from this text.
+/// A note-backed claim is a copy of the same sentence without the prefix.
 fn copied_texts(content: &str) -> impl Iterator<Item = String> {
-    std::iter::once(normalize_key_text(content)).chain(
-        split_action_gap_claim(content).map(|(stated_value, revealed_behavior)| {
-            action_gap_key(&stated_value, &revealed_behavior)
-        }),
-    )
+    let mut keys = Vec::new();
+    push_copy_keys(&mut keys, content);
+    let sentence = without_note_prefix(content);
+    if sentence != content {
+        push_copy_keys(&mut keys, sentence);
+    }
+    keys.into_iter()
+}
+
+/// Whether this text, or the gap that inference makes from it, is one of `texts`.
+pub(super) fn is_copy_of_any(content: &str, texts: &HashSet<String>) -> bool {
+    copied_texts(content).any(|text| texts.contains(&text))
 }
 
 /// The app writes the text of a ranking, so many have the same one.
-fn is_ranking(record: &UserRecord) -> bool {
+pub(super) fn is_ranking(record: &UserRecord) -> bool {
     record.metadata.get("feedback_type").and_then(Value::as_str) == Some("ranking")
 }
 
 /// Whether the app wrote this text: records with an equal one then share nothing of the user's.
-pub(super) fn has_app_text(record: &UserRecord) -> bool {
+fn has_app_text(record: &UserRecord) -> bool {
     is_ranking(record) || is_fixed_sentence(record)
 }
 
@@ -531,6 +560,17 @@ type TwinContext = (
     Vec<BeliefChange>,
 );
 
+/// What must not leave the machine or reach a model.
+#[derive(Default)]
+pub(super) struct PrivateIds {
+    pub(super) ids: HashSet<String>,
+    /// The normalized text of every private statement, open or ended.
+    pub(super) texts: HashSet<String>,
+    /// The same without records the app wrote. Its sentences are not the user's, so marking
+    /// such a record hides no other statement that only has the same words.
+    pub(super) user_texts: HashSet<String>,
+}
+
 /// Every item and gap with the records its text is copied from.
 fn linked_records<'a>(
     items: &'a [ConstitutionItem],
@@ -847,7 +887,8 @@ impl TwinStore {
             self.prune_stale_note_constitution_items(&current_note_ids)?;
         let existing_items = self.list_constitution_items()?;
         let existing_gaps = self.list_action_gaps()?;
-        let hidden_ids = self.hidden_ids(&existing_items, &existing_gaps)?;
+        let private = self.private_ids(&existing_items, &existing_gaps)?;
+        let hidden_ids = self.hidden_ids(&private, &existing_items, &existing_gaps);
         let now = Utc::now();
         let records = self
             .record_cache
@@ -863,17 +904,29 @@ impl TwinStore {
             .filter(|event| behavior_event_for_constitution(&event.event_type))
             .count();
         let decisions = self.list_decision_episodes()?;
-        // An ended item keeps its interview from making it again, but not a record that is true.
-        let (ended_items, open_items) = existing_items
+        // A note makes nothing again that ended or is private, whichever note or dimension it
+        // came from. A record that is true does, unless a review of the ended item forbids it.
+        let ended_texts = {
+            let records = self.record_cache.values();
+            let records = records.map(|record| (&record.content, &record.validity));
+            let items = existing_items
+                .iter()
+                .map(|item| (&item.claim, &item.validity));
+            records
+                .chain(items)
+                .filter(|(_, validity)| validity.has_ended(now))
+                .flat_map(|(text, _)| copied_texts(text))
+                .collect::<HashSet<_>>()
+        };
+        let is_closed_text = |claim: &str| {
+            is_copy_of_any(claim, &ended_texts) || is_copy_of_any(claim, &private.user_texts)
+        };
+        let mut item_keys = existing_items
             .iter()
             .filter(|item| blocks_same_text(&item.status, &item.id, &hidden_ids))
-            .partition::<Vec<_>, _>(|item| item.validity.has_ended(now));
-        let ended_keys = ended_items
-            .iter()
-            .map(|item| constitution_key(&item.dimension, &item.claim))
-            .collect::<HashSet<_>>();
-        let mut item_keys = open_items
-            .iter()
+            .filter(|item| {
+                !constitution_context_allowed(&item.status) || !item.validity.has_ended(now)
+            })
             .map(|item| constitution_key(&item.dimension, &item.claim))
             .collect::<HashSet<_>>();
         let mut gap_keys = existing_gaps
@@ -1023,7 +1076,7 @@ impl TwinStore {
                                 constitution_claim_from_interviewer_turn(&turn.content)
                             {
                                 let key = constitution_key(&dimension, &claim);
-                                if !ended_keys.contains(&key) && item_keys.insert(key) {
+                                if !is_closed_text(&claim) && item_keys.insert(key) {
                                     self.create_constitution_item(ConstitutionItemCreate {
                                         claim,
                                         dimension,
@@ -1063,7 +1116,10 @@ impl TwinStore {
 
             if let Some((dimension, claim)) = constitution_claim_from_note(note) {
                 let key = constitution_key(&dimension, &claim);
-                if !reviewed_source_ids.contains(&note.id) && item_keys.insert(key) {
+                if !reviewed_source_ids.contains(&note.id)
+                    && !is_closed_text(&claim)
+                    && item_keys.insert(key)
+                {
                     self.create_constitution_item(ConstitutionItemCreate {
                         claim,
                         dimension,
@@ -1220,15 +1276,16 @@ impl TwinStore {
         Ok(stale_items.len())
     }
 
-    /// Ids of everything whose text must not leave the machine or reach a model: Private and
-    /// NoTrain records, items and gaps, every record or decision such an item or gap has its
-    /// text from, every copy of a private record, and records whose file is damaged, because
-    /// their state is unknown.
+    /// Everything whose text must not leave the machine or reach a model: Private and NoTrain
+    /// records, items and gaps, every record or decision such an item or gap has its text
+    /// from, every other statement with a private text, and records whose file is damaged,
+    /// because their state is unknown. Dates do not matter: an ended private statement hides
+    /// what it hid.
     pub(super) fn private_ids(
         &mut self,
         items: &[ConstitutionItem],
         gaps: &[ActionGap],
-    ) -> Result<HashSet<String>> {
+    ) -> Result<PrivateIds> {
         self.ensure_record_cache()?;
         let damaged_ids = self.damaged_record_ids()?;
         // The text of a damaged record is known only from the items and gaps made from it.
@@ -1238,7 +1295,8 @@ impl TwinStore {
         };
         // Links alone are not enough: items and gaps from before equal records were linked
         // name only the first one, and a newer record is linked at the next inference.
-        let mut private_texts = HashSet::new();
+        let mut texts = HashSet::new();
+        let mut user_texts = HashSet::new();
         let mut ids = damaged_ids.clone();
         for record in self.record_cache.values() {
             if matches!(
@@ -1246,12 +1304,15 @@ impl TwinStore {
                 PromotionState::Private | PromotionState::NoTrain
             ) {
                 ids.insert(record.id.clone());
-                private_texts.extend(copied_texts(&record.content));
+                texts.extend(copied_texts(&record.content));
+                if !has_app_text(record) {
+                    user_texts.extend(copied_texts(&record.content));
+                }
             }
         }
         for item in items {
             if is_private(&item.status, &item.linked_record_ids) {
-                private_texts.insert(normalize_key_text(&item.claim));
+                user_texts.extend(copied_texts(&item.claim));
                 ids.insert(item.id.clone());
                 ids.extend(item.linked_record_ids.iter().cloned());
             }
@@ -1259,22 +1320,24 @@ impl TwinStore {
         let mut private_gaps = Vec::new();
         for gap in gaps {
             if is_private(&gap.status, &gap.linked_record_ids) {
-                private_texts.insert(action_gap_key(&gap.stated_value, &gap.revealed_behavior));
+                user_texts.insert(action_gap_key(&gap.stated_value, &gap.revealed_behavior));
+                let stated = without_note_prefix(&gap.stated_value);
+                if stated != gap.stated_value {
+                    user_texts.insert(action_gap_key(stated, &gap.revealed_behavior));
+                }
                 ids.insert(gap.id.clone());
                 ids.extend(gap.linked_record_ids.iter().cloned());
                 private_gaps.push(gap);
             }
         }
-        if !private_texts.is_empty() {
-            ids.extend(
-                self.record_cache
-                    .values()
-                    .filter(|record| !has_app_text(record))
-                    .filter(|record| {
-                        copied_texts(&record.content).any(|text| private_texts.contains(&text))
-                    })
-                    .map(|record| record.id.clone()),
-            );
+        texts.extend(user_texts.iter().cloned());
+        if !user_texts.is_empty() {
+            // Every ranking with the same order has the same text, and each is its own event.
+            let records = self.record_cache.values().filter(|r| !is_ranking(r));
+            let records = records.map(|record| (&record.id, &record.content));
+            let statements = records.chain(items.iter().map(|item| (&item.id, &item.claim)));
+            let copies = statements.filter(|(_, text)| is_copy_of_any(text, &user_texts));
+            ids.extend(copies.map(|(id, _)| id.clone()));
         }
         let decisions = if private_gaps.is_empty() {
             Vec::new()
@@ -1317,17 +1380,22 @@ impl TwinStore {
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
         ids.extend(copies);
-        Ok(ids)
+        Ok(PrivateIds {
+            ids,
+            texts,
+            user_texts,
+        })
     }
 
     /// The private ids plus the Rejected records, the items and gaps copied from nothing else,
     /// and the copies of retired records: the twin must not see these.
-    fn hidden_ids(
-        &mut self,
+    pub(super) fn hidden_ids(
+        &self,
+        private: &PrivateIds,
         items: &[ConstitutionItem],
         gaps: &[ActionGap],
-    ) -> Result<HashSet<String>> {
-        let mut ids = self.private_ids(items, gaps)?;
+    ) -> HashSet<String> {
+        let mut ids = private.ids.clone();
         let rejected = self
             .record_cache
             .values()
@@ -1345,7 +1413,7 @@ impl TwinStore {
         ids.extend(rejected);
         let retired_copies = items.iter().filter(|item| self.is_retired_copy(item));
         ids.extend(retired_copies.map(|item| item.id.clone()));
-        Ok(ids)
+        ids
     }
 
     /// What one twin prompt can hold, from a single read of the items and gaps.
@@ -1358,8 +1426,9 @@ impl TwinStore {
     ) -> Result<TwinContext> {
         let items = self.list_constitution_items()?;
         let gaps = self.list_action_gaps()?;
-        let mut hidden_ids = self.hidden_ids(&items, &gaps)?;
-        let changes = self.select_belief_changes(&items, &hidden_ids, query);
+        let private = self.private_ids(&items, &gaps)?;
+        let mut hidden_ids = self.hidden_ids(&private, &items, &gaps);
+        let changes = self.select_belief_changes(&items, &hidden_ids, &private, query);
         self.hide_what_is_not_current(&items, &gaps, &mut hidden_ids);
         let (approved, candidates) = self.select_context_records(record_query, &hidden_ids);
         let (items, gaps) =
@@ -1451,7 +1520,8 @@ impl TwinStore {
                 && constitution_context_allowed(&item.status)
                 && previous.contains(&key)
                 && !kept.contains(&key)
-                && !item.validity.has_ended(now)
+                // A planned end stays as the user set it.
+                && !item.validity.has_end()
             {
                 item.updated_at = now;
                 item.validity.apply(ValidityChange {
@@ -1461,6 +1531,7 @@ impl TwinStore {
                     ended: true,
                     replaced_by: None,
                     why: None,
+                    removed_from_setup: true,
                 });
                 self.write_constitution_file(&item)?;
             }
@@ -1474,13 +1545,15 @@ impl TwinStore {
         evidence_ref: EvidenceRef,
     ) -> Result<()> {
         let items = self.list_constitution_items()?;
-        let hidden_ids = self.hidden_ids(&items, &self.list_action_gaps()?)?;
-        let now = Utc::now();
-        // A line for something that ended means the user says it is true again.
+        let gaps = self.list_action_gaps()?;
+        let private = self.private_ids(&items, &gaps)?;
+        let hidden_ids = self.hidden_ids(&private, &items, &gaps);
+        // A line for something that has an end means the user says it is true again. Closing
+        // does not undo a review: what is private or rejected still keeps its line out.
         let mut created_keys = items
             .iter()
             .filter(|item| blocks_same_text(&item.status, &item.id, &hidden_ids))
-            .filter(|item| !item.validity.has_ended(now))
+            .filter(|item| !constitution_context_allowed(&item.status) || !item.validity.has_end())
             .map(|item| constitution_key(&item.dimension, &item.claim))
             .collect::<HashSet<_>>();
 
@@ -1488,10 +1561,30 @@ impl TwinStore {
             for entry in entries.iter().filter(|entry| !entry.trim().is_empty()) {
                 let claim = entry.trim().to_string();
                 let key = constitution_key(dimension, &claim);
-                if !created_keys.insert(key) {
+                if is_copy_of_any(&claim, &private.user_texts) || !created_keys.insert(key) {
                     continue;
                 }
-                self.create_constitution_item(ConstitutionItemCreate {
+                // The same belief can be in another dimension already, for example picked as a
+                // replacement from a planned day on. Then the line starts on that day too.
+                let text = normalize_key_text(&claim);
+                let dated_item = items.iter().find(|item| {
+                    normalize_key_text(&item.claim) == text
+                        && constitution_context_allowed(&item.status)
+                        && !hidden_ids.contains(&item.id)
+                        && item.validity.last().is_some()
+                        && !item.validity.has_end()
+                });
+                let dated_record = self.record_cache.values().find(|record| {
+                    normalize_key_text(&record.content) == text
+                        && constitution_allows_record(record)
+                        && !hidden_ids.contains(&record.id)
+                        && record.validity.last().is_some()
+                        && !record.validity.has_end()
+                });
+                let dated_copy = dated_item
+                    .map(|item| item.validity.clone())
+                    .or_else(|| dated_record.map(|record| record.validity.clone()));
+                let mut item = self.create_constitution_item(ConstitutionItemCreate {
                     claim,
                     dimension: dimension.to_string(),
                     scope: vec!["setup".to_string()],
@@ -1503,6 +1596,10 @@ impl TwinStore {
                     linked_record_ids: Vec::new(),
                     source: Some("guided_setup".to_string()),
                 })?;
+                if let Some(validity) = dated_copy {
+                    item.validity = validity;
+                    self.write_constitution_file(&item)?;
+                }
             }
         }
 

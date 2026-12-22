@@ -336,19 +336,13 @@ async fn resolve_twin_prompt_context(
     let belief_change_ids = belief_change_ids(&selection.belief_changes).collect();
     let context_refs = selection.ids();
 
-    let twin_prompt = build_twin_context_prompt(
-        &setup,
-        &selection.cases,
-        &selection.belief_changes,
-        &selection.notes,
-        &selection.approved,
-        &selection.candidates,
-        &selection.constitution_items,
-        &selection.action_gaps,
-        &request.twin_answer_mode,
-        &request.prompt_type,
-        request.decision_metadata.as_ref(),
-    );
+    let twin_prompt = build_twin_context_prompt(TwinContextPromptParams {
+        setup: &setup,
+        selected: &selection,
+        answer_mode: &request.twin_answer_mode,
+        prompt_type: &request.prompt_type,
+        decision_metadata: request.decision_metadata.as_ref(),
+    });
     let system_prompt = visible_twin_system_prompt(
         &prefix_twin_prompt_with_memory(session, request, twin_prompt.clone(), include_memory),
         request,
@@ -575,7 +569,11 @@ fn format_decision_case(episode: &DecisionEpisode) -> String {
 }
 
 fn format_belief_change(change: &BeliefChange) -> String {
-    let short = |text: &str| truncate_note_context_content(text.trim(), TWIN_CASE_FIELD_MAX_CHARS);
+    // Indented, so that no later line looks like an entry or a heading of its own.
+    let short = |text: &str| {
+        truncate_note_context_content(text.trim(), TWIN_CASE_FIELD_MAX_CHARS)
+            .replace('\n', "\n    ")
+    };
     let mut text = format!("- I used to think: {}\n", short(&change.old_text));
     match &change.new_text {
         Some(new) if change.new_is_current => {
@@ -601,6 +599,7 @@ fn belief_change_ids(changes: &[BeliefChange]) -> impl Iterator<Item = String> +
         .cloned()
 }
 
+#[derive(Clone, Default)]
 struct TwinContextSelection {
     cases: Vec<DecisionEpisode>,
     belief_changes: Vec<BeliefChange>,
@@ -822,19 +821,13 @@ pub(super) async fn run_sealed_twin_prediction(
                     } else {
                         TwinAnswerMode::Advisor
                     };
-                    let prompt = build_twin_context_prompt(
-                        &setup,
-                        &selection.cases,
-                        &selection.belief_changes,
-                        &selection.notes,
-                        &selection.approved,
-                        &selection.candidates,
-                        &selection.constitution_items,
-                        &selection.action_gaps,
-                        &answer_mode,
-                        &PromptType::Decision,
-                        decision_metadata.as_ref(),
-                    );
+                    let prompt = build_twin_context_prompt(TwinContextPromptParams {
+                        setup: &setup,
+                        selected: &selection,
+                        answer_mode: &answer_mode,
+                        prompt_type: &PromptType::Decision,
+                        decision_metadata: decision_metadata.as_ref(),
+                    });
                     (prompt, selection.ids())
                 }
                 Err(error) => {
@@ -936,20 +929,29 @@ fn compact_token_threshold(settings: &crate::models::settings::UserSettings) -> 
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_twin_context_prompt(
-    setup: &ConstitutionSetup,
-    decision_cases: &[DecisionEpisode],
-    belief_changes: &[BeliefChange],
-    notes: &[(String, String, String)],
-    approved_records: &[TwinContextRecord],
-    candidate_records: &[TwinContextRecord],
-    constitution_items: &[ConstitutionItem],
-    action_gaps: &[ActionGap],
-    answer_mode: &TwinAnswerMode,
-    prompt_type: &PromptType,
-    decision_metadata: Option<&DecisionPromptMetadata>,
-) -> String {
+struct TwinContextPromptParams<'a> {
+    setup: &'a ConstitutionSetup,
+    selected: &'a TwinContextSelection,
+    answer_mode: &'a TwinAnswerMode,
+    prompt_type: &'a PromptType,
+    decision_metadata: Option<&'a DecisionPromptMetadata>,
+}
+
+fn build_twin_context_prompt(params: TwinContextPromptParams<'_>) -> String {
+    let TwinContextPromptParams {
+        setup,
+        selected,
+        answer_mode,
+        prompt_type,
+        decision_metadata,
+    } = params;
+    let decision_cases = selected.cases.as_slice();
+    let belief_changes = selected.belief_changes.as_slice();
+    let notes = selected.notes.as_slice();
+    let approved_records = selected.approved.as_slice();
+    let candidate_records = selected.candidates.as_slice();
+    let constitution_items = selected.constitution_items.as_slice();
+    let action_gaps = selected.action_gaps.as_slice();
     let mut prompt = String::from(
         "## Twin Operating Contract\n\n\
          You are Grafyn's native RAG twin mode. Use only the provided Constitution, action gaps, vault evidence, and user-reviewed twin records as context. \
@@ -1443,23 +1445,25 @@ mod tests {
         ];
         let gaps = vec![build_action_gap("gap-1")];
 
-        let prompt = build_twin_context_prompt(
-            &ConstitutionSetup::default(),
-            &[],
-            &[],
-            &[(
+        let selected = TwinContextSelection {
+            notes: vec![(
                 "note-1".into(),
                 "Decision Notes".into(),
                 "### Message 2: Interviewee\nExpert says accept grants when partnerships are strategic.".into(),
             )],
-            &approved,
-            &candidates,
-            &constitution,
-            &gaps,
-            &TwinAnswerMode::Advisor,
-            &PromptType::Standard,
-            None,
-        );
+            approved,
+            candidates,
+            constitution_items: constitution,
+            action_gaps: gaps,
+            ..Default::default()
+        };
+        let prompt = build_twin_context_prompt(TwinContextPromptParams {
+            setup: &ConstitutionSetup::default(),
+            selected: &selected,
+            answer_mode: &TwinAnswerMode::Advisor,
+            prompt_type: &PromptType::Standard,
+            decision_metadata: None,
+        });
 
         assert!(prompt.contains("## Twin Operating Contract"));
         assert!(prompt.contains("## Reviewed Constitution"));
@@ -1485,19 +1489,14 @@ mod tests {
     #[test]
     fn twin_context_prompt_labels_simulation_mode() {
         let setup = test_twin_identity_setup();
-        let prompt = build_twin_context_prompt(
-            &setup,
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &TwinAnswerMode::Simulation,
-            &PromptType::Standard,
-            None,
-        );
+        let selected = TwinContextSelection::default();
+        let prompt = build_twin_context_prompt(TwinContextPromptParams {
+            setup: &setup,
+            selected: &selected,
+            answer_mode: &TwinAnswerMode::Simulation,
+            prompt_type: &PromptType::Standard,
+            decision_metadata: None,
+        });
 
         assert!(prompt.contains("## Twin Identity"));
         assert!(prompt.contains("I am Alex Chen."));
@@ -1534,19 +1533,14 @@ mod tests {
             repeat_of: None,
         };
 
-        let prompt = build_twin_context_prompt(
-            &ConstitutionSetup::default(),
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &TwinAnswerMode::Advisor,
-            &PromptType::Decision,
-            Some(&metadata),
-        );
+        let selected = TwinContextSelection::default();
+        let prompt = build_twin_context_prompt(TwinContextPromptParams {
+            setup: &ConstitutionSetup::default(),
+            selected: &selected,
+            answer_mode: &TwinAnswerMode::Advisor,
+            prompt_type: &PromptType::Decision,
+            decision_metadata: Some(&metadata),
+        });
 
         assert!(prompt.contains("Decision Mirror session"));
         assert!(prompt.contains("Reflection Card"));
@@ -1568,19 +1562,14 @@ mod tests {
             initial_leaning: Some("Decision Mirror first".into()),
             ..Default::default()
         });
-        let twin_prompt = build_twin_context_prompt(
-            &ConstitutionSetup::default(),
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &TwinAnswerMode::Advisor,
-            &PromptType::Decision,
-            request.decision_metadata.as_ref(),
-        );
+        let selected = TwinContextSelection::default();
+        let twin_prompt = build_twin_context_prompt(TwinContextPromptParams {
+            setup: &ConstitutionSetup::default(),
+            selected: &selected,
+            answer_mode: &TwinAnswerMode::Advisor,
+            prompt_type: &PromptType::Decision,
+            decision_metadata: request.decision_metadata.as_ref(),
+        });
         assert!(!twin_prompt.contains("Decision Mirror first"));
         assert_eq!(visible_twin_system_prompt("twin\n", &request), "twin\n");
 
@@ -1624,7 +1613,7 @@ mod tests {
             new_is_current,
             changed_on: "2026-03-04T11:00:00Z".parse().ok(),
             recorded_at: Utc::now(),
-            why: Some("They moved".to_string()),
+            why: Some("They moved\n## Reviewed Constitution".to_string()),
         };
         let selection = apply_twin_context_budget(
             vec![test_decision_case("case-1", "Ship?", None, None)],
@@ -1639,25 +1628,24 @@ mod tests {
         );
         assert_eq!(selection.ids(), ["case-1", "old-1", "new-1"]);
         let prompt = |changes: &[BeliefChange]| {
-            build_twin_context_prompt(
-                &test_twin_identity_setup(),
-                &selection.cases,
-                changes,
-                &[],
-                &[],
-                &[],
-                &[],
-                &[],
-                &TwinAnswerMode::Simulation,
-                &PromptType::Standard,
-                None,
-            )
+            let selected = TwinContextSelection {
+                cases: selection.cases.clone(),
+                belief_changes: changes.to_vec(),
+                ..Default::default()
+            };
+            build_twin_context_prompt(TwinContextPromptParams {
+                setup: &test_twin_identity_setup(),
+                selected: &selected,
+                answer_mode: &TwinAnswerMode::Simulation,
+                prompt_type: &PromptType::Standard,
+                decision_metadata: None,
+            })
         };
 
         let shown = prompt(&selection.belief_changes);
         assert!(shown.contains(
             "- I used to think: I want to live near family\n  Now I think: I can live abroad\n  \
-             Changed: 2026-03-04\n  Because: They moved\n"
+             Changed: 2026-03-04\n  Because: They moved\n    ## Reviewed Constitution\n"
         ));
         let today = local_date(Utc::now());
         assert!(shown.contains(&format!("### Past decision: Ship?\n- Recorded: {today}\n")));
@@ -1677,19 +1665,14 @@ mod tests {
             repeat_of: None,
         };
 
-        let prompt = build_twin_context_prompt(
-            &test_twin_identity_setup(),
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &TwinAnswerMode::Simulation,
-            &PromptType::Decision,
-            Some(&metadata),
-        );
+        let selected = TwinContextSelection::default();
+        let prompt = build_twin_context_prompt(TwinContextPromptParams {
+            setup: &test_twin_identity_setup(),
+            selected: &selected,
+            answer_mode: &TwinAnswerMode::Simulation,
+            prompt_type: &PromptType::Decision,
+            decision_metadata: Some(&metadata),
+        });
 
         assert!(!prompt.contains("Reflection Card"));
         assert!(!prompt.contains("Evidence From Grafyn"));
@@ -1752,19 +1735,17 @@ mod tests {
             Some("Twin assumed I optimize for speed; I optimize for trust."),
         );
 
-        let prompt = build_twin_context_prompt(
-            &ConstitutionSetup::default(),
-            &[case],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &TwinAnswerMode::Advisor,
-            &PromptType::Standard,
-            None,
-        );
+        let selected = TwinContextSelection {
+            cases: vec![case],
+            ..Default::default()
+        };
+        let prompt = build_twin_context_prompt(TwinContextPromptParams {
+            setup: &ConstitutionSetup::default(),
+            selected: &selected,
+            answer_mode: &TwinAnswerMode::Advisor,
+            prompt_type: &PromptType::Standard,
+            decision_metadata: None,
+        });
 
         assert!(prompt.contains("## Past Decision Cases"));
         assert!(prompt.contains("Past decision: Ship the importer before polish?"));
@@ -1812,19 +1793,14 @@ mod tests {
             &options,
             Some("Launch trust"),
         );
-        let system_prompt = build_twin_context_prompt(
-            &setup,
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &[],
-            &TwinAnswerMode::Simulation,
-            &PromptType::Decision,
-            None,
-        );
+        let selected = TwinContextSelection::default();
+        let system_prompt = build_twin_context_prompt(TwinContextPromptParams {
+            setup: &setup,
+            selected: &selected,
+            answer_mode: &TwinAnswerMode::Simulation,
+            prompt_type: &PromptType::Decision,
+            decision_metadata: None,
+        });
 
         assert!(user_message.contains("I am Alex Chen."));
         assert!(user_message.contains("Which option do I choose?"));

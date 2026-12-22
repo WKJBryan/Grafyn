@@ -187,16 +187,27 @@ export const useTwinStore = defineStore('twin', () => {
 
   // Returns whether it was saved, so the form can stay open with what was typed
   async function changeStatement(id, change) {
+    let count
     try {
-      const count = await twinApi.changeStatement(id, change)
-      if (setupLoaded.value) mergeSetupLines(await twinApi.getConstitutionSetup())
-      await loadWorkspace()
-      showMessage('success', count > 1 ? `Updated ${count} statements with this text` : 'Updated', 2500)
-      return true
+      count = await twinApi.changeStatement(id, change)
     } catch (err) {
       showMessage('error', err.message || err || 'Failed to save the change')
       return false
     }
+    let text = count > 1 ? `Updated ${count} statements with this text` : 'Updated'
+    if (setupLoaded.value) {
+      try {
+        mergeSetupLines(await twinApi.getConstitutionSetup())
+      } catch {
+        // The form can still hold a line that is closed now, and saving it would make the line
+        // true again. Not loaded means that it cannot be saved.
+        setupLoaded.value = false
+        text += '. Open this page again before you save Setup.'
+      }
+    }
+    await loadWorkspace()
+    showMessage('success', text, 2500)
+    return true
   }
 
   async function openEvidence(recordId) {
