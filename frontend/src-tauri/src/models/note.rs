@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -36,43 +36,6 @@ impl std::str::FromStr for NoteStatus {
     }
 }
 
-/// Extraction mode for distillation
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum ExtractionMode {
-    /// Algorithm: heading heuristic (≥2 H2 → rules splitting, else TextTiling) + YAKE
-    #[default]
-    Algorithm,
-    /// LLM: structured JSON extraction via OpenRouter (falls back to Algorithm)
-    Llm,
-}
-
-/// Hub creation policy during distillation
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum HubCreatePolicy {
-    /// Create hub when a tag appears 3+ times across candidates
-    #[default]
-    Auto,
-    /// Always create hub for every candidate with a suggested hub
-    Always,
-    /// Never create hubs
-    Never,
-}
-
-/// What to do when a candidate's title matches an existing note
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum DeduplicationAction {
-    /// Create new note regardless of duplicates
-    Create,
-    /// Merge content into existing note with matching title
-    Merge,
-    /// Skip candidates that match existing notes (default)
-    #[default]
-    Skip,
-}
-
 /// Full note object with all fields
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Note {
@@ -91,30 +54,17 @@ pub struct Note {
     pub schema_version: u32,
     #[serde(default)]
     pub migration_source: Option<String>,
-    #[serde(default)]
-    pub optimizer_managed: bool,
-    pub wikilinks: Vec<String>,
     /// Typed wikilinks with relationship information
     #[serde(default)]
     pub parsed_links: Vec<ParsedLink>,
     /// Additional frontmatter properties
     #[serde(default)]
     pub properties: HashMap<String, serde_json::Value>,
-    /// Raw frontmatter block preserved verbatim when the on-disk YAML failed to
-    /// deserialize into `NoteFrontmatter` (e.g. malformed/corrupt YAML). Never part
-    /// of the public API surface (skipped in both directions), so it does not change
-    /// any JSON responses sent to the frontend or MCP clients.
-    ///
-    /// Preserve/clear rule: set on read whenever frontmatter parsing fails (see
-    /// `KnowledgeStore::read_note_file`). `write_note_file` re-emits this block
-    /// byte-for-byte instead of serializing the (defaulted) `NoteFrontmatter` struct
-    /// for as long as it is `Some`. `update_note` clears it the moment the caller
-    /// explicitly edits a frontmatter-backed field (title/aliases/status/tags/
-    /// schema_version/migration_source/optimizer_managed/properties) — a conscious
-    /// edit is allowed to replace the unparsable original. A content-only update
-    /// leaves it untouched, so the original frontmatter survives verbatim.
+    /// The frontmatter block is not valid YAML; its readable entries still count.
+    /// `KnowledgeStore` then changes only the lines of the fields an update edits, and
+    /// automatic upkeep leaves the note alone.
     #[serde(skip)]
-    pub frontmatter_raw_fallback: Option<String>,
+    pub has_broken_frontmatter: bool,
 }
 
 pub const PROP_IS_TOPIC_HUB: &str = "is_topic_hub";
@@ -140,16 +90,33 @@ impl Default for Note {
             updated_at: now,
             schema_version: CURRENT_NOTE_SCHEMA_VERSION,
             migration_source: None,
-            optimizer_managed: false,
-            wikilinks: Vec::new(),
             parsed_links: Vec::new(),
             properties: HashMap::new(),
-            frontmatter_raw_fallback: None,
+            has_broken_frontmatter: false,
         }
     }
 }
 
 impl Note {
+    /// What to write in `[[ ]]` to link to this note: its title, or its file path when the link
+    /// syntax would cut the title short or when another of `notes` has the same title. For notes
+    /// made here the path is the id; links do not resolve by the id of any other file.
+    pub fn link_target(&self, notes: &[Note]) -> &str {
+        let cuts = |text: &str| text.contains(['[', ']', '|', '#']);
+        let title = self.title.to_lowercase();
+        let shares = |other: &Note| other.id != self.id && other.title.to_lowercase() == title;
+        if !cuts(&self.title) && !notes.iter().any(shares) {
+            return &self.title;
+        }
+        let path = &self.relative_path;
+        let path = path.strip_suffix(".md").unwrap_or(path);
+        if cuts(path) {
+            &self.id
+        } else {
+            path
+        }
+    }
+
     pub fn is_topic_hub(&self) -> bool {
         self.properties
             .get(PROP_IS_TOPIC_HUB)
@@ -232,14 +199,6 @@ impl Note {
             .unwrap_or_default()
     }
 
-    pub fn set_inferred_link_ids(&mut self, values: Vec<String>) {
-        set_optional_string_array(&mut self.properties, PROP_INFERRED_LINK_IDS, values);
-    }
-
-    pub fn set_auto_inserted_link_ids(&mut self, values: Vec<String>) {
-        set_optional_string_array(&mut self.properties, PROP_AUTO_INSERTED_LINK_IDS, values);
-    }
-
     pub fn set_topic_hub_metadata(
         &mut self,
         is_topic_hub: bool,
@@ -311,8 +270,6 @@ pub struct NoteMeta {
     pub schema_version: u32,
     #[serde(default)]
     pub migration_source: Option<String>,
-    #[serde(default)]
-    pub optimizer_managed: bool,
 }
 
 impl From<&Note> for NoteMeta {
@@ -328,7 +285,6 @@ impl From<&Note> for NoteMeta {
             updated_at: note.updated_at,
             schema_version: note.schema_version,
             migration_source: note.migration_source.clone(),
-            optimizer_managed: note.optimizer_managed,
         }
     }
 }
@@ -351,8 +307,6 @@ pub struct NoteCreate {
     #[serde(default)]
     pub migration_source: Option<String>,
     #[serde(default)]
-    pub optimizer_managed: bool,
-    #[serde(default)]
     pub properties: HashMap<String, serde_json::Value>,
 }
 
@@ -367,42 +321,83 @@ pub struct NoteUpdate {
     pub tags: Option<Vec<String>>,
     pub schema_version: Option<u32>,
     pub migration_source: Option<String>,
-    pub optimizer_managed: Option<bool>,
     pub properties: Option<HashMap<String, serde_json::Value>>,
 }
 
 /// YAML frontmatter structure
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct NoteFrontmatter {
-    #[serde(default)]
     pub note_id: Option<String>,
-    /// Defaulted so valid frontmatter without `title:` (the norm for Obsidian and
-    /// imported vaults) deserializes successfully instead of being treated as a
-    /// parse failure (which would fallback-freeze the note — see
-    /// `Note::frontmatter_raw_fallback`). An empty title is handled downstream:
-    /// `KnowledgeStore::read_note_file` falls back to the first H1 heading, then
-    /// to the humanized filename.
-    #[serde(default)]
+    /// Empty when the file has no title: `KnowledgeStore::read_note_file` falls back to
+    /// the first H1 heading, then to the humanized filename.
     pub title: String,
-    #[serde(default)]
     pub aliases: Vec<String>,
-    #[serde(default)]
     pub status: String,
-    #[serde(default)]
     pub tags: Vec<String>,
-    #[serde(default = "default_note_schema_version")]
     pub schema_version: u32,
-    #[serde(default)]
     pub migration_source: Option<String>,
-    #[serde(default)]
-    pub optimizer_managed: bool,
-    #[serde(default)]
     pub created_at: Option<DateTime<Utc>>,
-    #[serde(default)]
     pub updated_at: Option<DateTime<Utc>>,
     /// Catch-all for additional frontmatter fields
-    #[serde(flatten)]
     pub extra: HashMap<String, serde_json::Value>,
+}
+
+impl From<HashMap<String, Value>> for NoteFrontmatter {
+    /// Reads every field on its own, so an unreadable value is like a missing one.
+    fn from(mut values: HashMap<String, Value>) -> Self {
+        let mut take = |key: &str| values.remove(key).unwrap_or_default();
+        Self {
+            note_id: text(take("note_id")),
+            title: text(take("title")).unwrap_or_default(),
+            aliases: text_list(take("aliases"), |c| c == ','),
+            status: text(take("status")).unwrap_or_default(),
+            tags: text_list(take("tags"), |c| c == ',' || c.is_whitespace()),
+            schema_version: take("schema_version")
+                .as_u64()
+                .and_then(|version| version.try_into().ok())
+                .unwrap_or_default(),
+            migration_source: text(take("migration_source")),
+            created_at: date(take("created_at")),
+            updated_at: date(take("updated_at")),
+            extra: values,
+        }
+    }
+}
+
+/// Text or a whole number as text. A decimal is unreadable: the YAML parser has already
+/// turned `2.10` into 2.1.
+fn text(value: Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text),
+        Value::Number(number) if !number.is_f64() => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+fn text_list(value: Value, is_separator: fn(char) -> bool) -> Vec<String> {
+    match value {
+        Value::Array(items) => items.into_iter().filter_map(text).collect(),
+        Value::String(items) => items.split(is_separator).map(str::to_string).collect(),
+        scalar => text(scalar).into_iter().collect(),
+    }
+}
+
+/// A date without a time or offset is read as UTC.
+fn date(value: Value) -> Option<DateTime<Utc>> {
+    let text = text(value)?;
+    let text = text.trim();
+    text.parse::<DateTime<Utc>>().ok().or_else(|| {
+        [
+            "%Y-%m-%dT%H:%M:%S%.f",
+            "%Y-%m-%d %H:%M:%S%.f",
+            "%Y-%m-%dT%H:%M",
+            "%Y-%m-%d %H:%M",
+        ]
+        .iter()
+        .find_map(|format| NaiveDateTime::parse_from_str(text, format).ok())
+        .or_else(|| text.parse::<NaiveDate>().ok()?.and_hms_opt(0, 0, 0))
+        .map(|naive| naive.and_utc())
+    })
 }
 
 /// Search result with score
@@ -414,44 +409,14 @@ pub struct SearchResult {
     pub snippet: Option<String>,
 }
 
-/// Request for distilling a container note into atomic notes
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DistillRequest {
-    #[serde(default)]
-    pub extraction_mode: ExtractionMode,
-    #[serde(default)]
-    pub hub_policy: HubCreatePolicy,
-    #[serde(default)]
-    pub dedup_action: DeduplicationAction,
-}
-
 /// Response from distilling a note
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DistillResponse {
     #[serde(default)]
     pub created_note_ids: Vec<String>,
-    #[serde(default)]
-    pub hub_updates: Vec<HubUpdate>,
-    #[serde(default)]
-    pub container_updated: bool,
     pub message: String,
     #[serde(default)]
-    pub extraction_method_used: String,
-    #[serde(default)]
-    pub status: String,
-    #[serde(default)]
     pub skipped_duplicates: usize,
-    #[serde(default)]
-    pub merged_into: Vec<String>,
-}
-
-/// Hub update information from distillation
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HubUpdate {
-    pub hub_id: String,
-    pub hub_title: String,
-    pub action: String,
-    pub atomic_ids_added: Vec<String>,
 }
 
 /// Semantic relationship type between linked notes
@@ -525,6 +490,26 @@ pub struct ParsedLink {
     #[serde(default)]
     pub target_path: Option<String>,
     pub relation: RelationType,
+}
+
+impl ParsedLink {
+    /// Lower-cased paths, titles and aliases this link may mean, best match first. The full
+    /// title comes before the part ahead of `#`, so a title such as "C# notes" still resolves.
+    pub fn lookup_keys(&self) -> Vec<String> {
+        let title = self.target_title.to_lowercase();
+        let page = title.split('#').next().unwrap_or_default().trim();
+        let mut names = vec![title.as_str()];
+        if !page.is_empty() && page != title {
+            names.push(page);
+        }
+        let paths = names.iter().map(|name| format!("{name}.md"));
+        self.target_path
+            .iter()
+            .map(|path| path.to_lowercase())
+            .chain(names.iter().map(|name| name.to_string()))
+            .chain(paths)
+            .collect()
+    }
 }
 
 /// A typed edge in the note graph
@@ -607,24 +592,6 @@ impl std::fmt::Display for GraphEdgeKind {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct TopicHubCandidate {
-    pub hub_id: String,
-    pub hub_title: String,
-    pub topic_key: String,
-    #[serde(default)]
-    pub membership_source: String,
-}
-
-// Keep old LinkType as alias for backward compat with frontend
-#[allow(dead_code)]
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum LinkType {
-    Outgoing,
-    Backlink,
-}
-
 // ── Chunk-level retrieval types ───────────────────────────────────────────
 
 /// A chunk-level search result: a segment of a note with parent context
@@ -654,27 +621,6 @@ pub struct ZettelLinkCandidate {
     pub reason: String,
 }
 
-/// Response from the discover_links command
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DiscoverLinksResponse {
-    pub note_id: String,
-    pub links: Vec<ZettelLinkCandidate>,
-    #[serde(default)]
-    pub exploratory_links: Vec<ZettelLinkCandidate>,
-    #[serde(default)]
-    pub topic_hubs: Vec<TopicHubCandidate>,
-    #[serde(default)]
-    pub cached_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub is_stale: bool,
-    #[serde(default = "default_discovery_response_source")]
-    pub source: String,
-}
-
-fn default_discovery_response_source() -> String {
-    "fresh".to_string()
-}
-
 fn default_note_schema_version() -> u32 {
     CURRENT_NOTE_SCHEMA_VERSION
 }
@@ -686,8 +632,6 @@ fn default_graph_edge_provenance() -> GraphEdgeProvenance {
 /// Request to apply discovered links
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApplyLinksRequest {
-    #[serde(default)]
-    pub link_ids: Vec<String>,
     #[serde(default)]
     pub candidates: Vec<ZettelLinkCandidate>,
 }

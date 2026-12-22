@@ -14,11 +14,6 @@ vi.mock('@/api/client', () => ({
     listActionGaps: vi.fn().mockResolvedValue([]),
     listDecisionEpisodes: vi.fn().mockResolvedValue([]),
     getConstitutionSetup: vi.fn().mockResolvedValue({}),
-    getDecisionMirrorConfig: vi.fn().mockResolvedValue({
-      preset: 'balanced',
-      advanced_enabled: false,
-      weights: {}
-    }),
     updateDecisionOutcome: vi.fn().mockResolvedValue({})
   }
 }))
@@ -72,11 +67,6 @@ describe('TwinReviewView decision predictions', () => {
     twin.listConstitutionItems.mockResolvedValue([])
     twin.listActionGaps.mockResolvedValue([])
     twin.getConstitutionSetup.mockResolvedValue({})
-    twin.getDecisionMirrorConfig.mockResolvedValue({
-      preset: 'balanced',
-      advanced_enabled: false,
-      weights: {}
-    })
     twin.updateDecisionOutcome.mockResolvedValue({})
   })
 
@@ -142,12 +132,13 @@ describe('TwinReviewView decision predictions', () => {
     expect(wrapper.find('.correction-row input').exists()).toBe(false)
   })
 
-  it('includes chosen_option and correction_note in the outcome payload', async () => {
+  it('sends a changed chosen_option and correction_note, not an unchanged regret score', async () => {
     const wrapper = await mountWithDecisions([
       decisionItem(
         { prediction_sealed: false },
         {
-          chosen_option: 'Wait a sprint',
+          chosen_option: 'Neither',
+          regret_score: 4,
           agreement: false,
           twin_prediction: {
             predicted_option: 'Ship now',
@@ -169,11 +160,65 @@ describe('TwinReviewView decision predictions', () => {
 
     expect(twin.updateDecisionOutcome).toHaveBeenCalledWith(
       'episode-1',
-      expect.objectContaining({
+      {
+        outcome: null,
+        lesson: null,
         chosen_option: 'Wait a sprint',
         correction_note: 'Twin overweights speed.'
-      })
+      }
     )
+  })
+
+  it('leaves an unchanged choice out when only the regret score changed', async () => {
+    const wrapper = await mountWithDecisions([
+      decisionItem({}, { chosen_option: 'Ship now', regret_score: 4 })
+    ])
+
+    await wrapper.find('input[type="number"]').setValue('0')
+    await wrapper.find('.save-outcome').trigger('click')
+    await flushPromises()
+
+    expect(twin.updateDecisionOutcome).toHaveBeenCalledWith('episode-1', expect.objectContaining({
+      chosen_option: null,
+      regret_score: 0
+    }))
+  })
+
+  it('sends an empty string only for text the user cleared', async () => {
+    const wrapper = await mountWithDecisions([
+      decisionItem({}, { outcome: null, lesson: 'Old lesson', agreement: false, correction_note: 'Old note' })
+    ])
+
+    await wrapper.find('input[placeholder="What it taught you"]').setValue('')
+    await wrapper.find('.correction-row input').setValue('')
+    await wrapper.find('.save-outcome').trigger('click')
+    await flushPromises()
+
+    expect(twin.updateDecisionOutcome).toHaveBeenCalledWith('episode-1', {
+      outcome: null,
+      lesson: '',
+      chosen_option: null,
+      correction_note: ''
+    })
+  })
+
+  it('shows the stored values after a save and keeps text typed in other rows', async () => {
+    const first = { chosen_option: 'Ship now', updated_at: '2026-06-12T00:00:00Z' }
+    const second = { id: 'episode-2', updated_at: '2026-06-12T00:00:00Z' }
+    const wrapper = await mountWithDecisions([decisionItem({}, first), decisionItem({}, second)])
+    const [firstRow, secondRow] = wrapper.findAll('.decision-card')
+
+    await secondRow.find('input[placeholder="What it taught you"]').setValue('Typed, not saved')
+    await firstRow.find('.chosen-option-select').setValue('')
+    twin.listDecisionEpisodes.mockResolvedValue([
+      decisionItem({}, { ...first, updated_at: '2026-06-13T00:00:00Z' }),
+      decisionItem({}, second)
+    ])
+    await firstRow.find('.save-outcome').trigger('click')
+    await flushPromises()
+
+    expect(firstRow.find('.chosen-option-select').element.value).toBe('Ship now')
+    expect(secondRow.find('input[placeholder="What it taught you"]').element.value).toBe('Typed, not saved')
   })
 
   it('keeps legacy episodes without options editable via free text', async () => {

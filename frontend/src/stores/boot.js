@@ -28,7 +28,6 @@ function describePhase(phase) {
   const labels = {
     starting: 'preparing the workspace',
     opening_store: 'loading notes from your vault',
-    building_graph: 'building the graph',
     building_search_index: 'building the search index',
     building_chunk_index: 'building the chunk index',
     failed: 'starting Grafyn',

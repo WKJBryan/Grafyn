@@ -1,372 +1,45 @@
-use super::shared::{
-    event_text, evidence_note, excerpt, extract_event_model_id, extract_event_tile_id,
-    lexical_terms, load_or_quarantine, payload_string, text_contains_any, value_contains_key,
-};
+use super::shared::{load_or_quarantine, shared_terms};
 use super::TwinStore;
-use super::{AUTO_PROMOTE_CONFIDENCE, AUTO_PROMOTE_SUPPORT_COUNT};
 #[cfg(test)]
 use crate::models::twin::TwinExportRequest;
+#[cfg(test)]
+use crate::models::twin::{EvidenceRef, RecordOrigin, UserRecordKind};
 use crate::models::twin::{
-    EvidenceRef, PromotionState, RecordOrigin, ResolvedEvidenceRef, SessionTrace, TraceEvent,
-    TraceEventType, TwinContextRecord, TwinInferenceRunSummary, TwinReviewRecord, UserRecord,
-    UserRecordCreate, UserRecordKind, UserRecordUpdate,
+    PromotionState, ResolvedEvidenceRef, TwinContextRecord, TwinReviewRecord, UserRecord,
+    UserRecordCreate, UserRecordUpdate,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use walkdir::WalkDir;
 
-const TWIN_INFERENCE_VERSION: &str = "local-signal-v1";
 const MAX_TWIN_CANDIDATE_CONTEXT_RECORDS: usize = 8;
 const MAX_TWIN_APPROVED_CONTEXT_RECORDS: usize = 12;
 const MAX_TWIN_APPROVED_FALLBACK_RECORDS: usize = 3;
 
-#[derive(Debug, Clone)]
-struct InferredRecordDraft {
-    inference_key: String,
-    signal_family: String,
-    kind: UserRecordKind,
-    content: String,
-    evidence_refs: Vec<EvidenceRef>,
-    evidence_event_ids: Vec<String>,
-    support_count: usize,
-    confidence: f32,
+/// Older versions wrote fixed sentences about the user from keyword rules over app events.
+/// They quote nothing of the user's.
+pub(super) fn is_fixed_sentence(record: &UserRecord) -> bool {
+    record
+        .metadata
+        .get("inference_version")
+        .and_then(Value::as_str)
+        == Some("local-signal-v1")
 }
 
-#[derive(Debug, Default)]
-struct SignalAccumulator {
-    evidence_refs: Vec<EvidenceRef>,
-    evidence_event_ids: HashSet<String>,
-}
-
-impl SignalAccumulator {
-    fn add_event(&mut self, trace: &SessionTrace, event: &TraceEvent) {
-        if !self.evidence_event_ids.insert(event.id.clone()) {
-            return;
-        }
-
-        self.evidence_refs.push(EvidenceRef {
-            trace_id: trace.id.clone(),
-            event_id: event.id.clone(),
-            session_id: trace.session_id.clone(),
-            tile_id: extract_event_tile_id(&event.payload),
-            model_id: extract_event_model_id(&event.payload),
-            note: evidence_note(event),
-            source_type: Some("behavior".to_string()),
-            source_id: Some(event.id.clone()),
-            source_label: evidence_note(event),
-            excerpt: Some(excerpt(&event_text(event))),
-            speaker_role: None,
-        });
-    }
-}
-
-fn infer_behavioral_records(traces: &[SessionTrace]) -> Vec<InferredRecordDraft> {
-    let mut signals: HashMap<String, SignalAccumulator> = HashMap::new();
-
-    for trace in traces {
-        for event in &trace.events {
-            match &event.event_type {
-                TraceEventType::PromptSubmitted => {
-                    let prompt = payload_string(&event.payload, &["prompt"]).unwrap_or_default();
-                    if event
-                        .payload
-                        .get("parent_tile_id")
-                        .is_some_and(|value| !value.is_null())
-                    {
-                        add_signal(&mut signals, "reasoning.iterative_deepening", trace, event);
-                    }
-                    if text_contains_any(
-                        &prompt,
-                        &["think harder", "revisit", "improve your previous answer"],
-                    ) {
-                        add_signal(&mut signals, "reasoning.iterative_deepening", trace, event);
-                    }
-                    if text_contains_any(
-                        &prompt,
-                        &[
-                            "implement",
-                            "fix",
-                            "test",
-                            "build",
-                            "file",
-                            "branch",
-                            "worktree",
-                        ],
-                    ) {
-                        add_signal(
-                            &mut signals,
-                            "preference.implementation_detail",
-                            trace,
-                            event,
-                        );
-                    }
-                    if payload_string(&event.payload, &["context_mode"])
-                        .is_some_and(|mode| mode == "knowledge_search" || mode == "semantic")
-                    {
-                        add_signal(&mut signals, "preference.grounded_context", trace, event);
-                    }
-                    if value_contains_key(&event.payload, "twin_domain") {
-                        add_signal(&mut signals, "fact.twin_domain_metadata", trace, event);
-                    }
-                }
-                TraceEventType::FeedbackRecorded => {
-                    let feedback_type =
-                        payload_string(&event.payload, &["feedback_type"]).unwrap_or_default();
-                    let text = event_text(event);
-
-                    match feedback_type.as_str() {
-                        "accept" => {
-                            if looks_structured(&text) {
-                                add_signal(
-                                    &mut signals,
-                                    "preference.structured_answers",
-                                    trace,
-                                    event,
-                                );
-                            }
-                            if looks_evidence_backed(&text) {
-                                add_signal(
-                                    &mut signals,
-                                    "preference.evidence_backed_detail",
-                                    trace,
-                                    event,
-                                );
-                            }
-                            if looks_implementation_detailed(&text) {
-                                add_signal(
-                                    &mut signals,
-                                    "preference.implementation_detail",
-                                    trace,
-                                    event,
-                                );
-                            }
-                        }
-                        "reject" => {
-                            add_signal(&mut signals, "preference.rejects_mismatch", trace, event);
-                        }
-                        "correction" => {
-                            add_signal(&mut signals, "preference.rejects_mismatch", trace, event);
-                            add_signal(&mut signals, "reasoning.corrects_ai_outputs", trace, event);
-                        }
-                        _ => {}
-                    }
-                }
-                TraceEventType::RankingRecorded => {
-                    add_signal(&mut signals, "reasoning.model_comparison", trace, event);
-                    let text = event_text(event);
-                    if looks_structured(&text) {
-                        add_signal(&mut signals, "preference.structured_answers", trace, event);
-                    }
-                    if looks_evidence_backed(&text) {
-                        add_signal(
-                            &mut signals,
-                            "preference.evidence_backed_detail",
-                            trace,
-                            event,
-                        );
-                    }
-                    if looks_implementation_detailed(&text) {
-                        add_signal(
-                            &mut signals,
-                            "preference.implementation_detail",
-                            trace,
-                            event,
-                        );
-                    }
-                }
-                TraceEventType::InsightCaptured => {
-                    add_signal(
-                        &mut signals,
-                        "reasoning.captures_self_knowledge",
-                        trace,
-                        event,
-                    );
-                }
-                TraceEventType::ModelsAdded => {
-                    add_signal(&mut signals, "reasoning.model_comparison", trace, event);
-                }
-                TraceEventType::DebateStarted
-                | TraceEventType::DebateContinued
-                | TraceEventType::DebateVerdictRecorded => {
-                    add_signal(&mut signals, "reasoning.model_comparison", trace, event);
-                    add_signal(&mut signals, "reasoning.uses_debate", trace, event);
-                }
-                TraceEventType::NoteExported => {
-                    add_signal(
-                        &mut signals,
-                        "reasoning.curates_evidence_notes",
-                        trace,
-                        event,
-                    );
-                }
-                TraceEventType::NoteCanonicalPromoted => {
-                    add_signal(&mut signals, "reasoning.canonical_validation", trace, event);
-                }
-                TraceEventType::NoteCreated | TraceEventType::NoteUpdated => {
-                    if value_contains_key(&event.payload, "twin_domain") {
-                        add_signal(&mut signals, "fact.twin_domain_metadata", trace, event);
-                    }
-                    if payload_string(&event.payload, &["status"])
-                        .is_some_and(|status| status == "canonical")
-                    {
-                        add_signal(&mut signals, "reasoning.canonical_validation", trace, event);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let mut drafts = signals
-        .into_iter()
-        .filter_map(|(key, accumulator)| {
-            let support_count = accumulator.evidence_refs.len();
-            if support_count == 0 {
-                return None;
-            }
-
-            let (kind, signal_family, content) = signal_definition(&key)?;
-            let mut evidence_event_ids = accumulator
-                .evidence_event_ids
-                .into_iter()
-                .collect::<Vec<_>>();
-            evidence_event_ids.sort();
-
-            Some(InferredRecordDraft {
-                inference_key: key,
-                signal_family: signal_family.to_string(),
-                kind,
-                content: content.to_string(),
-                confidence: confidence_for_support(support_count),
-                support_count,
-                evidence_refs: accumulator.evidence_refs,
-                evidence_event_ids,
-            })
-        })
-        .collect::<Vec<_>>();
-
-    drafts.sort_by(|a, b| a.inference_key.cmp(&b.inference_key));
-    drafts
-}
-
-fn add_signal(
-    signals: &mut HashMap<String, SignalAccumulator>,
-    key: &str,
-    trace: &SessionTrace,
-    event: &TraceEvent,
-) {
-    signals
-        .entry(key.to_string())
-        .or_default()
-        .add_event(trace, event);
-}
-
-fn signal_definition(key: &str) -> Option<(UserRecordKind, &'static str, &'static str)> {
-    match key {
-        "fact.twin_domain_metadata" => Some((
-            UserRecordKind::Fact,
-            "twin_domain",
-            "Uses twin_domain metadata to separate captured knowledge by the domain it belongs to.",
-        )),
-        "preference.structured_answers" => Some((
-            UserRecordKind::Preference,
-            "explicit_feedback",
-            "Prefers structured answers with headings, lists, or clear steps when judging model output.",
-        )),
-        "preference.evidence_backed_detail" => Some((
-            UserRecordKind::Preference,
-            "explicit_feedback",
-            "Prefers evidence-backed implementation detail over generic summary.",
-        )),
-        "preference.implementation_detail" => Some((
-            UserRecordKind::Preference,
-            "passive_prompting",
-            "Prefers answers that include concrete implementation details such as files, commands, tests, or code.",
-        )),
-        "preference.grounded_context" => Some((
-            UserRecordKind::Preference,
-            "passive_prompting",
-            "Uses existing notes as grounding context when asking models to reason.",
-        )),
-        "preference.rejects_mismatch" => Some((
-            UserRecordKind::Preference,
-            "explicit_feedback",
-            "Rejects or corrects responses that do not match their knowledge instead of saving them as truth.",
-        )),
-        "reasoning.corrects_ai_outputs" => Some((
-            UserRecordKind::ReasoningPattern,
-            "explicit_feedback",
-            "Provides corrections when model output conflicts with what they know.",
-        )),
-        "reasoning.iterative_deepening" => Some((
-            UserRecordKind::ReasoningPattern,
-            "branching",
-            "Revisits answers through branches or think-harder passes before treating them as settled.",
-        )),
-        "reasoning.model_comparison" => Some((
-            UserRecordKind::ReasoningPattern,
-            "model_selection",
-            "Compares multiple model outputs before selecting what matches their thinking.",
-        )),
-        "reasoning.uses_debate" => Some((
-            UserRecordKind::ReasoningPattern,
-            "debate_selection",
-            "Uses model debate or disagreement to test alternatives before deciding what to keep.",
-        )),
-        "reasoning.captures_self_knowledge" => Some((
-            UserRecordKind::ReasoningPattern,
-            "explicit_feedback",
-            "Captures durable facts, preferences, or reasoning patterns as explicit twin records.",
-        )),
-        "reasoning.curates_evidence_notes" => Some((
-            UserRecordKind::ReasoningPattern,
-            "note_export",
-            "Turns useful canvas work into durable evidence notes.",
-        )),
-        "reasoning.canonical_validation" => Some((
-            UserRecordKind::ReasoningPattern,
-            "canonical_promotion",
-            "Promotes knowledge to canonical notes after review or repeated validation.",
-        )),
-        _ => None,
-    }
-}
-
-fn confidence_for_support(support_count: usize) -> f32 {
-    (0.45 + support_count as f32 * 0.10).min(0.95)
-}
-
-fn build_inference_metadata(
-    draft: &InferredRecordDraft,
-    auto_promoted: bool,
-) -> HashMap<String, Value> {
-    json!({
-        "inference_key": draft.inference_key,
-        "inference_version": TWIN_INFERENCE_VERSION,
-        "signal_family": draft.signal_family,
-        "support_count": draft.support_count,
-        "evidence_event_ids": draft.evidence_event_ids,
-        "auto_promoted": auto_promoted,
-    })
-    .as_object()
-    .cloned()
-    .unwrap_or_default()
-    .into_iter()
-    .collect()
-}
-
-fn merge_promotion_history(
-    existing: HashMap<String, Value>,
-    mut next: HashMap<String, Value>,
-) -> HashMap<String, Value> {
-    for (key, value) in existing {
-        next.entry(key).or_insert(value);
-    }
-    next
+/// The user made the last state change. This is the only trace of a Soften, which leaves the
+/// record a plain Candidate.
+pub(super) fn last_promotion_was_manual(record: &UserRecord) -> bool {
+    record
+        .metadata
+        .get("promotion_history")
+        .and_then(Value::as_array)
+        .and_then(|history| history.last())
+        .and_then(|entry| entry.get("automatic"))
+        == Some(&Value::Bool(false))
 }
 
 fn append_promotion_history(
@@ -374,7 +47,6 @@ fn append_promotion_history(
     from: &PromotionState,
     to: &PromotionState,
     rationale: Option<&str>,
-    automatic: bool,
 ) {
     let mut history = metadata
         .get("promotion_history")
@@ -387,19 +59,18 @@ fn append_promotion_history(
         "to": to,
         "at": Utc::now(),
         "rationale": rationale,
-        "automatic": automatic,
+        "automatic": false,
     }));
     metadata.insert("promotion_history".to_string(), Value::Array(history));
 }
 
 fn promotion_state_sort_key(state: &PromotionState) -> u8 {
     match state {
-        PromotionState::AutoPromoted => 0,
-        PromotionState::Candidate => 1,
-        PromotionState::Endorsed => 2,
-        PromotionState::Rejected => 3,
-        PromotionState::Private => 4,
-        PromotionState::NoTrain => 5,
+        PromotionState::Candidate => 0,
+        PromotionState::Endorsed => 1,
+        PromotionState::Rejected => 2,
+        PromotionState::Private => 3,
+        PromotionState::NoTrain => 4,
     }
 }
 
@@ -415,11 +86,7 @@ fn twin_context_record(record: &UserRecord, source_label: &str) -> TwinContextRe
     }
 }
 
-fn twin_record_relevance(record: &UserRecord, query_terms: &HashSet<String>) -> usize {
-    if query_terms.is_empty() {
-        return 0;
-    }
-
+fn twin_record_relevance(record: &UserRecord, query: &str) -> usize {
     let mut haystack = record.content.clone();
     for evidence in &record.evidence_refs {
         if let Some(note) = &evidence.note {
@@ -427,58 +94,8 @@ fn twin_record_relevance(record: &UserRecord, query_terms: &HashSet<String>) -> 
             haystack.push_str(note);
         }
     }
-    for value in record.metadata.values() {
-        haystack.push(' ');
-        haystack.push_str(&value.to_string());
-    }
 
-    let record_terms = lexical_terms(&haystack);
-    query_terms.intersection(&record_terms).count()
-}
-
-fn looks_structured(text: &str) -> bool {
-    text.contains("\n- ")
-        || text.contains("\n* ")
-        || text.contains("\n1. ")
-        || text.contains("##")
-        || text.contains("```")
-}
-
-fn looks_evidence_backed(text: &str) -> bool {
-    text_contains_any(
-        text,
-        &[
-            "evidence",
-            "source",
-            "according",
-            "because",
-            "verify",
-            "verified",
-            "test",
-            "logs",
-            "tradeoff",
-        ],
-    )
-}
-
-fn looks_implementation_detailed(text: &str) -> bool {
-    text_contains_any(
-        text,
-        &[
-            ".rs",
-            ".js",
-            ".vue",
-            "frontend/",
-            "src/",
-            "cargo ",
-            "npm ",
-            "test",
-            "function ",
-            "```",
-            "command",
-            "file",
-        ],
-    )
+    shared_terms(query, &haystack)
 }
 
 impl TwinStore {
@@ -491,14 +108,11 @@ impl TwinStore {
 
     pub fn get_user_record(&mut self, id: &str) -> Result<UserRecord> {
         Self::validate_file_id(id)?;
-        if let Some(record) = self.record_cache.get(id) {
-            return Ok(record.clone());
-        }
-
-        let path = self.record_file_path(id);
-        let record = self.read_record_file(&path)?;
-        self.record_cache.insert(id.to_string(), record.clone());
-        Ok(record)
+        self.ensure_record_cache()?;
+        self.record_cache
+            .get(id)
+            .cloned()
+            .with_context(|| format!("Twin record not found: {id}"))
     }
 
     pub fn create_user_record(&mut self, create: UserRecordCreate) -> Result<UserRecord> {
@@ -525,7 +139,7 @@ impl TwinStore {
             metadata: create.metadata,
         };
 
-        self.record_cache.insert(record.id.clone(), record.clone());
+        self.cache_record(record.clone());
         self.write_record_file(&record)?;
 
         Ok(record)
@@ -558,145 +172,10 @@ impl TwinStore {
         }
 
         record.updated_at = Utc::now();
-        self.record_cache.insert(record.id.clone(), record.clone());
+        self.cache_record(record.clone());
         self.write_record_file(&record)?;
 
         Ok(record)
-    }
-
-    pub fn run_twin_inference(&mut self) -> Result<TwinInferenceRunSummary> {
-        self.ensure_record_cache()?;
-        let traces = self.list_session_traces()?;
-        let scanned_events = traces.iter().map(|trace| trace.events.len()).sum::<usize>();
-        let drafts = infer_behavioral_records(&traces);
-
-        let mut existing_by_key = HashMap::new();
-        let mut rejected_keys = HashSet::new();
-        for record in self.record_cache.values() {
-            if let Some(inference_key) = record
-                .metadata
-                .get("inference_key")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-            {
-                existing_by_key.insert(inference_key.clone(), record.id.clone());
-                if record.promotion_state == PromotionState::Rejected {
-                    rejected_keys.insert(inference_key);
-                }
-            }
-        }
-
-        let mut created_records = 0_usize;
-        let mut updated_records = 0_usize;
-        let mut auto_promoted_records = 0_usize;
-        let mut candidate_records = 0_usize;
-        let mut skipped_rejected_records = 0_usize;
-
-        for draft in drafts {
-            let desired_state = if draft.confidence >= AUTO_PROMOTE_CONFIDENCE
-                && draft.support_count >= AUTO_PROMOTE_SUPPORT_COUNT
-            {
-                PromotionState::AutoPromoted
-            } else {
-                PromotionState::Candidate
-            };
-            let mut metadata =
-                build_inference_metadata(&draft, desired_state == PromotionState::AutoPromoted);
-
-            if let Some(existing_id) = existing_by_key.get(&draft.inference_key).cloned() {
-                let mut record = self.get_user_record(&existing_id)?;
-                let previous_state = record.promotion_state.clone();
-                let is_rejected_key = rejected_keys.contains(&draft.inference_key);
-
-                record.evidence_refs = draft.evidence_refs.clone();
-                // Reviewed records (Endorsed/Rejected/Private/NoTrain) keep the user's wording.
-                if matches!(
-                    record.promotion_state,
-                    PromotionState::Candidate | PromotionState::AutoPromoted
-                ) {
-                    record.kind = draft.kind.clone();
-                    record.content = draft.content.clone();
-                    record.confidence = draft.confidence;
-                    record.origin = RecordOrigin::Inferred;
-                }
-
-                if is_rejected_key {
-                    metadata.insert("auto_promoted".to_string(), Value::Bool(false));
-                    record.promotion_state = PromotionState::Rejected;
-                    skipped_rejected_records += 1;
-                } else if matches!(
-                    record.promotion_state,
-                    PromotionState::Candidate | PromotionState::AutoPromoted
-                ) {
-                    record.promotion_state = desired_state.clone();
-                }
-
-                metadata = merge_promotion_history(record.metadata.clone(), metadata);
-                if previous_state != record.promotion_state {
-                    append_promotion_history(
-                        &mut metadata,
-                        &previous_state,
-                        &record.promotion_state,
-                        Some("local signal inference threshold"),
-                        true,
-                    );
-                }
-
-                record.metadata = metadata;
-                record.updated_at = Utc::now();
-                self.record_cache.insert(record.id.clone(), record.clone());
-                self.write_record_file(&record)?;
-                updated_records += 1;
-            } else {
-                let mut metadata = metadata;
-                if desired_state == PromotionState::AutoPromoted {
-                    append_promotion_history(
-                        &mut metadata,
-                        &PromotionState::Candidate,
-                        &PromotionState::AutoPromoted,
-                        Some("confidence >= 0.75 and support_count >= 3"),
-                        true,
-                    );
-                }
-
-                self.create_user_record(UserRecordCreate {
-                    kind: draft.kind,
-                    content: draft.content,
-                    evidence_refs: draft.evidence_refs,
-                    confidence: draft.confidence,
-                    origin: RecordOrigin::Inferred,
-                    promotion_state: Some(desired_state),
-                    valid_from: None,
-                    valid_until: None,
-                    links: Vec::new(),
-                    metadata,
-                })?;
-                created_records += 1;
-            }
-        }
-
-        for record in self.record_cache.values() {
-            if record.origin != RecordOrigin::Inferred {
-                continue;
-            }
-            match record.promotion_state {
-                PromotionState::AutoPromoted => auto_promoted_records += 1,
-                PromotionState::Candidate => candidate_records += 1,
-                _ => {}
-            }
-        }
-
-        Ok(TwinInferenceRunSummary {
-            inference_version: TWIN_INFERENCE_VERSION.to_string(),
-            scanned_traces: traces.len(),
-            scanned_events,
-            created_records,
-            updated_records,
-            auto_promoted_records,
-            candidate_records,
-            skipped_rejected_records,
-            generated_at: Utc::now(),
-        })
     }
 
     pub fn get_twin_review(&mut self) -> Result<Vec<TwinReviewRecord>> {
@@ -721,21 +200,22 @@ impl TwinStore {
         Ok(review)
     }
 
-    pub fn select_context_records(
-        &mut self,
+    pub(super) fn select_context_records(
+        &self,
         query: &str,
-    ) -> Result<(Vec<TwinContextRecord>, Vec<TwinContextRecord>)> {
-        self.ensure_record_cache()?;
-
-        let query_terms = lexical_terms(query);
+        hidden_ids: &HashSet<String>,
+    ) -> (Vec<TwinContextRecord>, Vec<TwinContextRecord>) {
         let mut approved = Vec::new();
         let mut approved_fallback = Vec::new();
         let mut candidates = Vec::new();
 
         for record in self.record_cache.values() {
+            if hidden_ids.contains(&record.id) {
+                continue;
+            }
             match record.promotion_state {
-                PromotionState::Endorsed | PromotionState::AutoPromoted => {
-                    let relevance = twin_record_relevance(record, &query_terms);
+                PromotionState::Endorsed => {
+                    let relevance = twin_record_relevance(record, query);
                     if relevance > 0 {
                         approved.push((relevance, twin_context_record(record, "approved")));
                     } else {
@@ -743,7 +223,7 @@ impl TwinStore {
                     }
                 }
                 PromotionState::Candidate => {
-                    let relevance = twin_record_relevance(record, &query_terms);
+                    let relevance = twin_record_relevance(record, query);
                     if relevance > 0 {
                         candidates.push((
                             relevance,
@@ -794,14 +274,14 @@ impl TwinStore {
             })
         });
 
-        Ok((
+        (
             approved,
             candidates
                 .into_iter()
                 .take(MAX_TWIN_CANDIDATE_CONTEXT_RECORDS)
                 .map(|(_, _, record)| record)
                 .collect(),
-        ))
+        )
     }
 
     pub fn resolve_user_record_evidence(&mut self, id: &str) -> Result<Vec<ResolvedEvidenceRef>> {
@@ -828,7 +308,6 @@ impl TwinStore {
             &previous_state,
             &promotion_state,
             rationale.as_deref(),
-            false,
         );
 
         if promotion_state == PromotionState::Rejected {
@@ -838,15 +317,24 @@ impl TwinStore {
             record
                 .metadata
                 .insert("revert_reason".to_string(), json!(rationale));
-            record
-                .metadata
-                .insert("auto_promoted".to_string(), Value::Bool(false));
         }
 
-        self.record_cache.insert(record.id.clone(), record.clone());
+        self.cache_record(record.clone());
         self.write_record_file(&record)?;
 
         Ok(record)
+    }
+
+    /// The one place that keeps the app's fixed sentences out: without the user's endorsement
+    /// one is only an id here, and its file stays. A Private, No Train or Rejected one is a
+    /// decision of the user's and still hides what it hid.
+    fn cache_record(&mut self, record: UserRecord) {
+        if is_fixed_sentence(&record) && record.promotion_state == PromotionState::Candidate {
+            self.record_cache.remove(&record.id);
+            self.retired_record_ids.insert(record.id);
+        } else {
+            self.record_cache.insert(record.id.clone(), record);
+        }
     }
 
     pub(super) fn ensure_record_cache(&mut self) -> Result<()> {
@@ -863,7 +351,7 @@ impl TwinStore {
             let path = entry.path();
             if path.extension().is_some_and(|ext| ext == "json") {
                 if let Some(record) = load_or_quarantine::<UserRecord>(path, "record") {
-                    self.record_cache.insert(record.id.clone(), record);
+                    self.cache_record(record);
                 }
             }
         }
@@ -872,15 +360,30 @@ impl TwinStore {
         Ok(())
     }
 
-    fn record_file_path(&self, record_id: &str) -> PathBuf {
-        self.records_path.join(format!("{}.json", record_id))
+    /// Ids of record files that are there but did not load: unreadable, or set aside by
+    /// `load_or_quarantine`. A record deleted on purpose leaves no file.
+    pub(super) fn damaged_record_ids(&self) -> Result<HashSet<String>> {
+        let mut ids = HashSet::new();
+        for entry in std::fs::read_dir(&self.records_path)
+            .with_context(|| format!("Failed to list {}", self.records_path.display()))?
+        {
+            let name = entry?.file_name();
+            let name = name.to_string_lossy();
+            let Some((id, rest)) = name.split_once(".json") else {
+                continue;
+            };
+            if (rest.is_empty() || rest.starts_with(".corrupt-"))
+                && !self.record_cache.contains_key(id)
+                && !self.retired_record_ids.contains(id)
+            {
+                ids.insert(id.to_string());
+            }
+        }
+        Ok(ids)
     }
 
-    fn read_record_file(&self, path: &Path) -> Result<UserRecord> {
-        let content = std::fs::read_to_string(path)
-            .with_context(|| format!("Failed to read record file: {}", path.display()))?;
-        serde_json::from_str(&content)
-            .with_context(|| format!("Failed to parse record file: {}", path.display()))
+    fn record_file_path(&self, record_id: &str) -> PathBuf {
+        self.records_path.join(format!("{}.json", record_id))
     }
 
     pub(super) fn write_record_file(&self, record: &UserRecord) -> Result<()> {
@@ -889,11 +392,40 @@ impl TwinStore {
     }
 }
 
+/// A record as older versions wrote it.
+#[cfg(test)]
+pub(super) fn fixed_sentence(
+    store: &mut TwinStore,
+    content: &str,
+    state: PromotionState,
+    evidence_refs: Vec<EvidenceRef>,
+) -> UserRecord {
+    let metadata = json!({
+        "inference_key": "reasoning.captures_self_knowledge",
+        "inference_version": "local-signal-v1",
+    });
+    store
+        .create_user_record(UserRecordCreate {
+            kind: UserRecordKind::ReasoningPattern,
+            content: content.to_string(),
+            origin: RecordOrigin::Inferred,
+            evidence_refs,
+            confidence: 0.9,
+            promotion_state: Some(state),
+            valid_from: None,
+            valid_until: None,
+            links: Vec::new(),
+            metadata: serde_json::from_value(metadata).expect("metadata should parse"),
+        })
+        .expect("record should be created")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::twin::{
-        default_record_confidence, PromotionState, RecordLink, RecordLinkType, UserRecordKind,
+        default_record_confidence, PromotionState, RecordLink, RecordLinkType, TraceEventType,
+        UserRecordKind,
     };
     use tempfile::tempdir;
 
@@ -965,6 +497,61 @@ mod tests {
     }
 
     #[test]
+    fn one_corrupt_trace_leaves_the_review_list_working() {
+        let temp_dir = tempdir().expect("temp dir should be created");
+        let mut store = TwinStore::new(temp_dir.path().to_path_buf());
+        for session_id in ["healthy", "broken"] {
+            let event = store
+                .append_trace_event(
+                    session_id,
+                    TraceEventType::PromptSubmitted,
+                    serde_json::json!({ "prompt": "hello" }),
+                )
+                .expect("trace event should append");
+            let evidence = serde_json::from_value(serde_json::json!({
+                "trace_id": session_id,
+                "event_id": event.id,
+                "session_id": session_id,
+            }))
+            .expect("evidence ref should parse");
+            store
+                .create_user_record(UserRecordCreate {
+                    kind: UserRecordKind::Preference,
+                    content: session_id.to_string(),
+                    origin: RecordOrigin::User,
+                    evidence_refs: vec![evidence],
+                    confidence: 0.9,
+                    promotion_state: None,
+                    valid_from: None,
+                    valid_until: None,
+                    links: Vec::new(),
+                    metadata: HashMap::new(),
+                })
+                .expect("record should create");
+        }
+        let broken_path = store.trace_file_path("broken");
+        std::fs::write(&broken_path, "{ \"session_id\": ").expect("trace should be damaged");
+
+        // A new store has no cached traces, like the app after a restart.
+        let mut store = TwinStore::new(temp_dir.path().to_path_buf());
+        let review = store.get_twin_review().expect("review should load");
+
+        assert_eq!(review.len(), 2);
+        for row in review {
+            assert_eq!(
+                row.latest_evidence.is_some(),
+                row.record.content == "healthy"
+            );
+        }
+        assert!(!broken_path.exists(), "corrupt trace should be set aside");
+        assert!(store
+            .get_session_trace("broken")
+            .expect("trace should open")
+            .events
+            .is_empty());
+    }
+
+    #[test]
     fn user_records_default_to_endorsed_and_export() {
         let temp_dir = tempdir().expect("temp dir should be created");
         let mut store = TwinStore::new(temp_dir.path().to_path_buf());
@@ -994,201 +581,137 @@ mod tests {
     }
 
     #[test]
-    fn inference_creates_candidate_below_threshold_and_auto_promotes_at_threshold() {
+    fn old_fixed_sentences_count_only_when_the_user_endorsed_them() {
         let temp_dir = tempdir().expect("temp dir should be created");
         let mut store = TwinStore::new(temp_dir.path().to_path_buf());
-
-        for index in 0..2 {
+        let old_record = |id: &str, state: &str, version: &str| {
+            json!({
+                "id": id,
+                "kind": "preference",
+                "content": format!("Prefers structured answers {id}"),
+                "origin": "inferred",
+                "promotion_state": state,
+                "confidence": 0.95,
+                "evidence_refs": vec![json!({"trace_id": "s", "event_id": "e", "session_id": "s"}); 3],
+                "created_at": "2026-05-01T00:00:00Z",
+                "updated_at": "2026-05-01T00:00:00Z",
+                "metadata": {"inference_key": "k", "inference_version": version},
+            })
+        };
+        let mut files = Vec::new();
+        for (id, state, version) in [
+            ("auto", "auto_promoted", "local-signal-v1"),
+            ("candidate", "candidate", "local-signal-v1"),
+            ("endorsed", "endorsed", "local-signal-v1"),
+            ("private", "private", "local-signal-v1"),
+            ("other-auto", "auto_promoted", "other"),
+        ] {
+            let path = store.record_file_path(id);
             store
-                .append_trace_event(
-                    "session-1",
-                    TraceEventType::PromptSubmitted,
-                    serde_json::json!({
-                        "tile_id": format!("tile-{}", index),
-                        "prompt": "Please implement this with files and tests.",
-                        "models": ["openai/gpt-4o"],
-                    }),
-                )
-                .expect("trace event should append");
+                .write_pretty_json(&path, &old_record(id, state, version))
+                .expect("record should write");
+            files.push((path.clone(), std::fs::read(path).expect("file should read")));
+        }
+        // Older versions copied the sentences to the Constitution, some of them as Active; the
+        // user kept one of them.
+        for (id, status, updated_at) in [
+            ("unreviewed", "candidate", "2026-05-01T00:00:00Z"),
+            ("unreviewed-active", "active", "2026-05-01T00:00:00Z"),
+            ("kept", "active", "2026-05-02T00:00:00Z"),
+        ] {
+            let item = json!({
+                "id": id,
+                "claim": "Prefers structured answers",
+                "dimension": "preferences",
+                "priority": 0.9,
+                "confidence": 0.9,
+                "status": status,
+                "linked_record_ids": ["auto"],
+                "source": "behavior_inference",
+                "created_at": "2026-05-01T00:00:00Z",
+                "updated_at": updated_at,
+            });
+            store
+                .write_pretty_json(&store.constitution_file_path(id), &item)
+                .expect("item should write");
         }
 
-        store.run_twin_inference().expect("inference should run");
-        let records = store.list_user_records().expect("records should list");
-        let record = records
-            .iter()
-            .find(|record| {
-                record.metadata.get("inference_key").and_then(Value::as_str)
-                    == Some("preference.implementation_detail")
-            })
-            .expect("implementation detail record should exist");
-        assert_eq!(record.promotion_state, PromotionState::Candidate);
-        assert_eq!(
-            record.metadata.get("support_count").and_then(Value::as_u64),
-            Some(2)
-        );
-
-        store
-            .append_trace_event(
-                "session-1",
-                TraceEventType::PromptSubmitted,
-                serde_json::json!({
-                    "tile_id": "tile-3",
-                    "prompt": "Fix the build and show exact commands.",
-                    "models": ["openai/gpt-4o"],
-                }),
-            )
-            .expect("trace event should append");
-
-        store.run_twin_inference().expect("inference should rerun");
-        let records = store.list_user_records().expect("records should list");
-        let record = records
-            .iter()
-            .find(|record| {
-                record.metadata.get("inference_key").and_then(Value::as_str)
-                    == Some("preference.implementation_detail")
-            })
-            .expect("implementation detail record should exist");
-        assert_eq!(record.promotion_state, PromotionState::AutoPromoted);
-        assert!(record.confidence >= AUTO_PROMOTE_CONFIDENCE);
-    }
-
-    #[test]
-    fn repeated_inference_updates_by_key_instead_of_duplicating() {
-        let temp_dir = tempdir().expect("temp dir should be created");
-        let mut store = TwinStore::new(temp_dir.path().to_path_buf());
-
-        store
-            .append_trace_event(
-                "session-1",
-                TraceEventType::ModelsAdded,
-                serde_json::json!({
-                    "tile_id": "tile-1",
-                    "model_ids": ["openai/gpt-4o", "anthropic/claude"],
-                }),
-            )
-            .expect("trace event should append");
-
-        store
-            .run_twin_inference()
-            .expect("first inference should run");
-        store
-            .run_twin_inference()
-            .expect("second inference should run");
-
-        let inferred = store
+        let mut listed = store
             .list_user_records()
             .expect("records should list")
             .into_iter()
-            .filter(|record| record.origin == RecordOrigin::Inferred)
+            .map(|record| (record.id, record.promotion_state))
             .collect::<Vec<_>>();
-        assert_eq!(inferred.len(), 1);
+        listed.sort_by(|a, b| a.0.cmp(&b.0));
         assert_eq!(
-            inferred[0]
-                .metadata
-                .get("inference_key")
-                .and_then(Value::as_str),
-            Some("reasoning.model_comparison")
+            listed,
+            [
+                ("endorsed".to_string(), PromotionState::Endorsed),
+                ("other-auto".to_string(), PromotionState::Candidate),
+                ("private".to_string(), PromotionState::Private),
+            ]
         );
+        assert!(store.get_user_record("auto").is_err());
+        let digest = store.list_memory_digest().expect("digest should list");
+        let digest_ids = digest.iter().flat_map(|item| &item.record_ids);
+        assert!(!digest_ids
+            .clone()
+            .any(|id| id == "auto" || id == "candidate"));
+        let shown = store
+            .list_shown_constitution_items()
+            .expect("items should list");
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].id, "kept");
+
+        let (approved, candidates, items, ..) = store
+            .select_twin_context("structured answers", "structured answers", None, 0)
+            .expect("context should select");
+        assert_eq!(approved.len(), 1);
+        assert_eq!(approved[0].id, "endorsed");
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].id, "other-auto");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "kept");
+
+        let bundle = store
+            .export_bundle(TwinExportRequest::default())
+            .expect("export should succeed");
+        assert_eq!(bundle.approved_user_records.count, 1);
+        assert_eq!(bundle.included_records, 1);
+        assert_eq!(bundle.candidate_user_records.count, 1);
+        assert_eq!(bundle.rejected_user_records.count, 0);
+        assert_eq!(bundle.constitution_items.count, 1);
+        let manifest = std::fs::read_to_string(&bundle.manifest_path).expect("manifest");
+        assert!(manifest.contains("\"damaged_records\": 0"));
+
+        for (path, content) in files {
+            assert_eq!(std::fs::read(&path).expect("file should stay"), content);
+        }
+
+        // Taking the endorsement back retires it at once, not at the next start.
+        store
+            .set_user_record_promotion("endorsed", PromotionState::Candidate, None)
+            .expect("promotion should change");
+        assert!(store.get_user_record("endorsed").is_err());
     }
 
     #[test]
-    fn rejected_inference_keys_are_not_auto_promoted_again() {
+    fn rejecting_a_record_writes_no_auto_promoted_flag() {
         let temp_dir = tempdir().expect("temp dir should be created");
         let mut store = TwinStore::new(temp_dir.path().to_path_buf());
+        let record = fixed_sentence(
+            &mut store,
+            "Compares models",
+            PromotionState::Endorsed,
+            vec![],
+        );
 
-        for index in 0..3 {
-            store
-                .append_trace_event(
-                    "session-1",
-                    TraceEventType::DebateStarted,
-                    serde_json::json!({
-                        "debate_id": format!("debate-{}", index),
-                        "source_tile_ids": ["tile-1"],
-                        "participating_models": ["a", "b"],
-                    }),
-                )
-                .expect("trace event should append");
-        }
-
-        store.run_twin_inference().expect("inference should run");
-        let record = store
-            .list_user_records()
-            .expect("records should list")
-            .into_iter()
-            .find(|record| {
-                record.metadata.get("inference_key").and_then(Value::as_str)
-                    == Some("reasoning.uses_debate")
-            })
-            .expect("debate record should exist");
-        assert_eq!(record.promotion_state, PromotionState::AutoPromoted);
-
-        store
-            .set_user_record_promotion(
-                &record.id,
-                PromotionState::Rejected,
-                Some("too broad".to_string()),
-            )
+        let rejected = store
+            .set_user_record_promotion(&record.id, PromotionState::Rejected, None)
             .expect("record should reject");
-        let summary = store.run_twin_inference().expect("inference should rerun");
-        let record = store
-            .get_user_record(&record.id)
-            .expect("record should load");
 
-        assert_eq!(record.promotion_state, PromotionState::Rejected);
-        assert!(summary.skipped_rejected_records >= 1);
-    }
-
-    #[test]
-    fn inference_rerun_keeps_user_edits_to_endorsed_records() {
-        let temp_dir = tempdir().expect("temp dir should be created");
-        let mut store = TwinStore::new(temp_dir.path().to_path_buf());
-
-        for index in 0..3 {
-            store
-                .append_trace_event(
-                    "session-1",
-                    TraceEventType::DebateStarted,
-                    serde_json::json!({
-                        "debate_id": format!("debate-{}", index),
-                        "source_tile_ids": ["tile-1"],
-                        "participating_models": ["a", "b"],
-                    }),
-                )
-                .expect("trace event should append");
-        }
-        store.run_twin_inference().expect("inference should run");
-        let record = store
-            .list_user_records()
-            .expect("records should list")
-            .into_iter()
-            .find(|record| {
-                record.metadata.get("inference_key").and_then(Value::as_str)
-                    == Some("reasoning.uses_debate")
-            })
-            .expect("debate record should exist");
-
-        store
-            .update_user_record(
-                &record.id,
-                UserRecordUpdate {
-                    content: Some("I debate models only for high-stakes calls.".to_string()),
-                    confidence: Some(0.55),
-                    promotion_state: Some(PromotionState::Endorsed),
-                    ..UserRecordUpdate::default()
-                },
-            )
-            .expect("record should update");
-        store.run_twin_inference().expect("inference should rerun");
-        let record = store
-            .get_user_record(&record.id)
-            .expect("record should load");
-
-        assert_eq!(record.promotion_state, PromotionState::Endorsed);
-        assert_eq!(
-            record.content,
-            "I debate models only for high-stakes calls."
-        );
-        assert_eq!(record.confidence, 0.55);
+        assert!(rejected.metadata.contains_key("reverted_at"));
+        assert!(!rejected.metadata.contains_key("auto_promoted"));
     }
 
     #[test]
@@ -1239,8 +762,13 @@ mod tests {
             })
             .expect("irrelevant candidate should create");
 
-        let (approved, candidates) = store
-            .select_context_records("Need red-team critique for this shipping decision")
+        let (approved, candidates, ..) = store
+            .select_twin_context(
+                "Need red-team critique for this shipping decision",
+                "Need red-team critique for this shipping decision",
+                None,
+                0,
+            )
             .expect("context records should select");
 
         assert_eq!(approved.len(), 1);
@@ -1274,8 +802,8 @@ mod tests {
                 .expect("record should create");
         }
 
-        let (approved, candidates) = store
-            .select_context_records("red-team decision")
+        let (approved, candidates, ..) = store
+            .select_twin_context("red-team decision", "red-team decision", None, 0)
             .expect("context records should select");
 
         assert!(approved.is_empty());
@@ -1353,6 +881,54 @@ mod tests {
     }
 
     #[test]
+    fn record_relevance_ignores_metadata() {
+        let temp_dir = tempdir().expect("temp dir should be created");
+        let mut store = TwinStore::new(temp_dir.path().to_path_buf());
+        let mut record = endorsed_record(&mut store, "Enjoys woodworking", 0.9);
+        append_promotion_history(
+            &mut record.metadata,
+            &PromotionState::Candidate,
+            &PromotionState::Endorsed,
+            Some("confidence and support"),
+        );
+
+        assert_eq!(twin_record_relevance(&record, "confidence support"), 0);
+        assert_eq!(twin_record_relevance(&record, "woodworking support"), 1);
+    }
+
+    #[test]
+    fn cjk_questions_pick_the_records_about_them() {
+        let temp_dir = tempdir().expect("temp dir should be created");
+        let mut store = TwinStore::new(temp_dir.path().to_path_buf());
+        let mut wrong = Vec::new();
+        for case in crate::services::words::tests::CJK_CASES {
+            let mut records = Vec::new();
+            for (title, text) in case.notes() {
+                records.push(endorsed_record(
+                    &mut store,
+                    &format!("{title}。{text}"),
+                    0.9,
+                ));
+            }
+            for (index, (question, ..)) in case.related.iter().enumerate() {
+                let scores: Vec<usize> = records
+                    .iter()
+                    .map(|record| twin_record_relevance(record, question))
+                    .collect();
+                let as_good = scores
+                    .iter()
+                    .filter(|score| **score >= scores[index])
+                    .count();
+                if scores[index] == 0 || as_good > MAX_TWIN_APPROVED_CONTEXT_RECORDS {
+                    wrong.push(*question);
+                }
+            }
+        }
+        // "Toothache" and "dentist" share one character, not a word.
+        assert_eq!(wrong, ["牙疼怎么处理？"]);
+    }
+
+    #[test]
     fn approved_records_are_relevance_gated_with_confidence_fallback() {
         let temp_dir = tempdir().expect("temp dir should be created");
         let mut store = TwinStore::new(temp_dir.path().to_path_buf());
@@ -1364,16 +940,21 @@ mod tests {
         );
         endorsed_record(&mut store, "Enjoys woodworking podcasts on weekends", 0.9);
 
-        let (approved, _) = store
-            .select_context_records("Should I accept the relocation offer for more salary?")
+        let (approved, ..) = store
+            .select_twin_context(
+                "Should I accept the relocation offer for more salary?",
+                "Should I accept the relocation offer for more salary?",
+                None,
+                0,
+            )
             .expect("selection should succeed");
         assert_eq!(approved.len(), 1);
         assert!(approved[0].content.contains("relocation"));
 
         // No keyword overlap at all: fall back to top-confidence records
         // instead of an empty behavioral context.
-        let (fallback, _) = store
-            .select_context_records("zzz qqq xyzzy")
+        let (fallback, ..) = store
+            .select_twin_context("zzz qqq xyzzy", "zzz qqq xyzzy", None, 0)
             .expect("fallback selection should succeed");
         assert!(!fallback.is_empty());
         assert!(fallback.len() <= MAX_TWIN_APPROVED_FALLBACK_RECORDS);

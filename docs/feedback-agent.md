@@ -24,7 +24,8 @@ feedback-agent.yml
 - `services/redact.rs` replaces the vault, data and home folders, note file names under the vault, user names in home paths, e-mails, API keys, bearer tokens, `key=value` secrets and URL query strings. The preview is the real safeguard; redaction is the net under it.
 - What is sent is exactly what was previewed (the backend re-redacts supplied logs, which is idempotent).
 - A random install id (`data/feedback/install_id`) is sent as `X-Grafyn-Install` for rate limiting. The worker stores only its SHA-256 and writes the first 12 hex characters into an HTML comment on the issue so the agent can spot repeat reporters.
-- A 4xx from the worker (rate limit, validation) is shown to the user and is not queued for retry.
+- A report is queued only when it certainly was not posted: offline, connection failed, rate limited (429), or the worker answers that it is not configured (503) or that GitHub refused the issue (502 with GitHub's 4xx status). Queued reports are sent at the next start. Other 4xx answers are shown to the user. After any other 5xx or a lost answer the user is told that the report may already have been posted, and it is not queued, because a retry could open a second public issue.
+- A queued report that gets such an unclear answer, or a 400, stays in `data/feedback/` as `<id>.sending` and is not sent again. `feedback_status` counts these files in `held_count` and names them in `message` until they are deleted.
 
 ## Worker
 

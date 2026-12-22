@@ -115,6 +115,15 @@
       </div>
     </div>
 
+    <div
+      v-if="isRecapMissing"
+      class="conclusion-preview"
+    >
+      <div class="conclusion-text">
+        The moderator did not finish a summary of the last round. Continue the debate to try again.
+      </div>
+    </div>
+
     <!-- The person picks the side that convinced them; saved as twin evidence. -->
     <div
       v-if="debate.verdict"
@@ -361,7 +370,8 @@
 </template>
 
 <script setup>
-import { ref, computed, onBeforeUnmount } from 'vue'
+import { ref, computed } from 'vue'
+import { useNodeDrag } from '@/composables/useNodeDrag'
 import { renderMarkdown } from '@/utils/markdown'
 import GIcon from '@/components/ui/GIcon.vue'
 
@@ -390,13 +400,15 @@ const STOP_REASON_LABELS = {
   settled: 'No one moved for a full round',
   concession: 'One side was left standing',
   round_limit: 'Hit the round limit',
-  error: 'Stopped: the models failed to answer'
+  error: 'Stopped before it finished'
 }
 
-// Dragging state
-const isDragging = ref(false)
-const isResizing = ref(false)
-const dragStart = ref({ x: 0, y: 0, nodeX: 0, nodeY: 0 })
+const { isDragging, isResizing, startDrag, startResize } = useNodeDrag({
+  getPosition: () => props.debate.position,
+  minWidth: MIN_WIDTH,
+  minHeight: MIN_HEIGHT,
+  onChange: (position) => emit('drag', props.debate.id, position)
+})
 
 // Continue-debate prompt collection state
 const showContinuePrompt = ref(false)
@@ -489,6 +501,13 @@ const recapPreview = computed(() => {
   if (!recap) return null
   const sentences = recap.split(/(?<=[.!?])\s+/)
   return sentences.slice(0, 2).join(' ')
+})
+
+// When the moderator fails, there is no recap, or only the one from before the last round.
+const isRecapMissing = computed(() => {
+  const lastRound = props.debate.rounds?.at(-1)
+  if (!isTurnDebate.value || props.debate.status !== 'completed' || !lastRound) return false
+  return !props.debate.recap || new Date(props.debate.recap_updated_at) < new Date(lastRound.created_at)
 })
 
 // Methods
@@ -584,95 +603,6 @@ function handleMouseDown(e) {
   startDrag(e)
 }
 
-function startDrag(e) {
-  isDragging.value = true
-  dragStart.value = {
-    x: e.clientX,
-    y: e.clientY,
-    nodeX: props.debate.position.x,
-    nodeY: props.debate.position.y
-  }
-
-  e.preventDefault()
-  e.stopPropagation()
-
-  document.addEventListener('mousemove', onDrag)
-  document.addEventListener('mouseup', stopDrag)
-  document.body.classList.add('tile-dragging')
-}
-
-function onDrag(e) {
-  if (!isDragging.value) return
-
-  const deltaX = e.clientX - dragStart.value.x
-  const deltaY = e.clientY - dragStart.value.y
-
-  emit('drag', props.debate.id, {
-    x: dragStart.value.nodeX + deltaX,
-    y: dragStart.value.nodeY + deltaY,
-    width: props.debate.position.width,
-    height: props.debate.position.height
-  })
-}
-
-function stopDrag() {
-  isDragging.value = false
-  document.removeEventListener('mousemove', onDrag)
-  document.removeEventListener('mouseup', stopDrag)
-  document.body.classList.remove('tile-dragging')
-}
-
-// Tracks the resize listeners registered by the most recent startResize() call so
-// onBeforeUnmount can remove them if the component is torn down mid-resize (e.g. a
-// canvas reconcile replacing this tile before the user releases the mouse).
-let activeResizeListeners = null
-
-function startResize(e) {
-  isResizing.value = true
-  const startX = e.clientX
-  const startY = e.clientY
-  const startWidth = props.debate.position.width || MIN_WIDTH
-  const startHeight = props.debate.position.height || MIN_HEIGHT
-
-  e.preventDefault()
-  e.stopPropagation()
-
-  function onResize(moveEvent) {
-    const newWidth = Math.max(MIN_WIDTH, startWidth + (moveEvent.clientX - startX))
-    const newHeight = Math.max(MIN_HEIGHT, startHeight + (moveEvent.clientY - startY))
-
-    emit('drag', props.debate.id, {
-      x: props.debate.position.x,
-      y: props.debate.position.y,
-      width: newWidth,
-      height: newHeight
-    })
-  }
-
-  function stopResize() {
-    isResizing.value = false
-    document.removeEventListener('mousemove', onResize)
-    document.removeEventListener('mouseup', stopResize)
-    activeResizeListeners = null
-  }
-
-  document.addEventListener('mousemove', onResize)
-  document.addEventListener('mouseup', stopResize)
-  activeResizeListeners = { onResize, stopResize }
-}
-
-// Cleanup on unmount
-onBeforeUnmount(() => {
-  document.removeEventListener('mousemove', onDrag)
-  document.removeEventListener('mouseup', stopDrag)
-  document.body.classList.remove('tile-dragging')
-
-  if (activeResizeListeners) {
-    document.removeEventListener('mousemove', activeResizeListeners.onResize)
-    document.removeEventListener('mouseup', activeResizeListeners.stopResize)
-    activeResizeListeners = null
-  }
-})
 </script>
 
 <style scoped>
@@ -820,15 +750,6 @@ onBeforeUnmount(() => {
   overflow: hidden;
 }
 
-.conclusion-label {
-  font-size: 0.5625rem;
-  color: var(--text-muted);
-  text-transform: uppercase;
-  letter-spacing: 0.5px;
-  margin-bottom: 4px;
-  font-weight: 600;
-}
-
 .conclusion-text {
   flex: 1;
   font-size: 0.75rem;
@@ -855,11 +776,6 @@ onBeforeUnmount(() => {
 .status-badge.active {
   background: color-mix(in srgb, var(--accent-green) 20%, transparent);
   color: var(--accent-green);
-}
-
-.status-badge.paused {
-  background: color-mix(in srgb, var(--accent-yellow) 20%, transparent);
-  color: var(--accent-yellow);
 }
 
 .status-badge.completed {
@@ -1177,7 +1093,7 @@ onBeforeUnmount(() => {
   background: var(--bg-tertiary);
   padding: 2px 4px;
   border-radius: 3px;
-  font-family: 'Fira Code', monospace;
+  font-family: var(--font-mono);
   font-size: 0.75rem;
 }
 

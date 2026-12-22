@@ -1,17 +1,14 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Permissions the Grafyn window needs: core IPC and window control, opening links in the browser, picking import files, restarting after an update.",
+  "description": "Permissions the Grafyn window needs: core IPC and window control, opening links in the browser, picking import files, confirm dialogs.",
   "windows": ["main"],
   "permissions": [
     "core:default",
+    "core:window:allow-destroy",
     "core:window:allow-show",
-    "core:window:allow-set-title",
     "shell:allow-open",
     "dialog:allow-open",
-    "dialog:allow-save",
-    "dialog:allow-message",
-    "dialog:allow-ask",
-    "process:allow-restart"
+    "dialog:allow-message"
   ]
 }

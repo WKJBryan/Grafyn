@@ -20,7 +20,7 @@ import { withBase } from '../lib/paths.js';
       <section class="mt-20">
         <h2 class="text-lg font-medium text-paper md:text-2xl">What stays on disk</h2>
         <p class="mt-4 leading-relaxed text-mute">
-          Markdown notes, search and graph indexes, canvas sessions, settings, and twin evidence all live under <code class="font-mono text-paper">~/Documents/Grafyn/</code> unless you choose another vault path. Delete that folder and the data is gone.
+          Markdown notes live under <code class="font-mono text-paper">~/Documents/Grafyn/vault/</code> unless you choose another vault path. Search indexes, canvas sessions, earlier versions of saved canvas notes, and twin evidence live in your user data folder, and settings in your user config folder. The full paths are listed at the end of this page.
         </p>
       </section>
 
@@ -30,8 +30,7 @@ import { withBase } from '../lib/paths.js';
           <li>
             <p class="font-medium text-paper">Model prompts</p>
             <p class="mt-1 leading-relaxed text-mute">
-              When you send a prompt in the canvas, distillation, or twin
-              answers, the context you assembled goes to the runtime you chose —
+              When you send a prompt in the canvas or ask your twin, the context you assembled goes to the runtime you chose —
               OpenRouter, a hosted model API, whose data policy then applies.
               Optional web search is per prompt and visible in the UI. If you
               run models locally with Ollama, nothing has to leave the machine.
@@ -40,8 +39,16 @@ import { withBase } from '../lib/paths.js';
           <li>
             <p class="font-medium text-paper">Update checks</p>
             <p class="mt-1 leading-relaxed text-mute">
-              The app asks GitHub whether a newer release exists while it runs.
-              That is the only request Grafyn makes on its own.
+              At startup the app asks our update server, hosted on Cloudflare,
+              whether a newer release exists.
+            </p>
+          </li>
+          <li>
+            <p class="font-medium text-paper">Feedback you send</p>
+            <p class="mt-1 leading-relaxed text-mute">
+              A report you submit becomes a public GitHub issue. You see the
+              exact text first and can leave out the logs. If you are offline,
+              it is sent the next time the app starts.
             </p>
           </li>
           <li>
@@ -73,8 +80,17 @@ import { withBase } from '../lib/paths.js';
       <section class="mt-14">
         <h2 class="text-lg font-medium text-paper md:text-2xl">How to delete everything</h2>
         <p class="mt-4 leading-relaxed text-mute">
-          Quit the app. Delete the vault folder and the data folder. Uninstall
-          the binary. That removes your data.
+          Quit the app, uninstall it, and delete these folders:
+        </p>
+        <ul class="mt-4 space-y-2 leading-relaxed text-mute">
+          <li>Notes: <code class="font-mono text-sm text-paper">~/Documents/Grafyn/vault</code>, or the vault you chose</li>
+          <li>Windows: <code class="font-mono text-sm text-paper">%LOCALAPPDATA%\Grafyn</code> and <code class="font-mono text-sm text-paper">%APPDATA%\Grafyn</code></li>
+          <li>macOS: <code class="font-mono text-sm text-paper">~/Library/Application Support/Grafyn</code></li>
+          <li>Linux: <code class="font-mono text-sm text-paper">~/.local/share/Grafyn</code> and <code class="font-mono text-sm text-paper">~/.config/Grafyn</code></li>
+        </ul>
+        <p class="mt-4 leading-relaxed text-mute">
+          The OpenRouter key is in your OS keychain. Clear it in Settings before
+          you uninstall, or remove the Grafyn entry there.
         </p>
       </section>
 

@@ -86,13 +86,13 @@ Grafyn bundles `grafyn-mcp`, a native [MCP](https://modelcontextprotocol.io/) se
 }
 ```
 
-It shares the vault and indexes with the app, falling back to read-only search when the app holds the index writer.
+It shares the vault and indexes with the app. While the app is running, notes saved through it are written to the vault and become searchable the next time the app window gets focus.
 
 ## The Twin
 
 The long-term bet: the hardest part of a personal AI isn't the model — it's the evidence. Grafyn is built to capture that evidence as a side effect of work you're doing anyway.
 
-As you use the canvas, feedback controls (`Matches Me`, `Not Me`, `Correct`, `Rank`, `Capture Insight`) and passive signals (what you branch from, promote, export) become **evidence-linked records** of your facts, preferences, and reasoning patterns — specific claims you can trace back to the exact prompts and sessions that support them, never broad personality labels. You review everything in the **Twin Workspace** (`/twin`): endorse, reject, mark private or no-train.
+As you use the canvas, feedback controls (`Matches Me`, `Not Me`, `Correct`, `Rank`, `Capture Insight`) become **evidence-linked records** of your facts, preferences, and reasoning patterns — specific claims you can trace back to the exact prompts and sessions that support them, never broad personality labels. Passive signals (what you branch from, promote, export) are kept in an event log on your computer. You review everything in the **Twin Workspace** (`/twin`): endorse, reject, mark private or no-train.
 
 What that enables today, all **experimental**:
 
@@ -140,7 +140,9 @@ Tauri Desktop App
 ├── Rust Backend          Knowledge store · Tantivy search · Graph index
 │                         Canvas sessions · Twin evidence store · LLM runtimes
 ├── grafyn-mcp            Native MCP server (stdio) sharing the same vault
-└── ~/Documents/Grafyn/   vault/ (markdown) · data/ (indexes, sessions, twin)
+└── On disk               ~/Documents/Grafyn/vault (markdown) · Grafyn/data in the
+                          OS local data folder (indexes, sessions, twin,
+                          earlier versions of canvas notes)
 ```
 
 | Layer | Technology |

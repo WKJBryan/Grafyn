@@ -25,11 +25,14 @@ function handleExternalLinkClick(event) {
   while (el && el.tagName !== 'A') {
     el = el.parentElement
   }
-  if (!el) return
+  if (!el || event.defaultPrevented) return
 
   const href = el.getAttribute('href')
-  if (href && (href.startsWith('http://') || href.startsWith('https://'))) {
-    event.preventDefault()
+  if (href === null || href.startsWith('#')) return
+
+  // Following any other link would reload the app in this window and drop unsaved text
+  event.preventDefault()
+  if (/^(https?:\/\/|mailto:|tel:)/i.test(href)) {
     import('@tauri-apps/plugin-shell').then(({ open }) => open(href))
   }
 }

@@ -49,6 +49,8 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let result = (|| -> std::io::Result<()> {
         let mut file = std::fs::File::create(&tmp_path)?;
         file.write_all(contents)?;
+        #[cfg(any(windows, target_os = "macos"))]
+        keep_creation_time(path, &file);
         file.sync_all()?;
         drop(file);
         rename_with_retry(&tmp_path, path)?;
@@ -62,6 +64,20 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// Gives the replacement the creation time of the file at `path`, which tells an original
+/// note from its younger copy. Best effort: a missing timestamp must not fail a save.
+#[cfg(any(windows, target_os = "macos"))]
+fn keep_creation_time(path: &Path, replacement: &std::fs::File) {
+    #[cfg(target_os = "macos")]
+    use std::os::macos::fs::FileTimesExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileTimesExt;
+
+    if let Ok(created) = std::fs::metadata(path).and_then(|meta| meta.created()) {
+        let _ = replacement.set_times(std::fs::FileTimes::new().set_created(created));
+    }
+}
+
 /// Rename with a bounded retry on transient Windows errors.
 ///
 /// On Windows, `MoveFileExW` onto a destination that is concurrently being replaced —
@@ -72,30 +88,43 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
 /// every other error is returned immediately. If all attempts fail, the last error is
 /// returned.
 fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    retry_while_locked(|| std::fs::rename(from, to), |err| Some(err))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once, after the first attempt on this thread that found the file locked.
+    pub(crate) static ON_LOCKED_ATTEMPT: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Run `operation` again while it fails with a transient Windows file lock, as described
+/// on [`rename_with_retry`]. `io_error` finds the I/O error inside the operation's error.
+pub(crate) fn retry_while_locked<T, E>(
+    mut operation: impl FnMut() -> Result<T, E>,
+    io_error: impl Fn(&E) -> Option<&std::io::Error>,
+) -> Result<T, E> {
     const ERROR_SHARING_VIOLATION: i32 = 32;
-    fn is_transient(err: &std::io::Error) -> bool {
+    let is_transient = |err: &std::io::Error| {
         err.kind() == std::io::ErrorKind::PermissionDenied
             || err.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
-    }
+    };
 
     let mut backoff = RENAME_BACKOFF;
-    let mut last_err = None;
-
-    for attempt in 0..RENAME_ATTEMPTS {
-        match std::fs::rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(err) if is_transient(&err) => {
-                last_err = Some(err);
-                if attempt + 1 < RENAME_ATTEMPTS {
-                    std::thread::sleep(backoff);
-                    backoff *= 2;
+    for _ in 1..RENAME_ATTEMPTS {
+        match operation() {
+            Err(err) if io_error(&err).is_some_and(is_transient) => {
+                #[cfg(test)]
+                if let Some(release_lock) = ON_LOCKED_ATTEMPT.take() {
+                    release_lock();
                 }
+                std::thread::sleep(backoff);
+                backoff *= 2;
             }
-            Err(err) => return Err(err),
+            result => return result,
         }
     }
-
-    Err(last_err.expect("retry loop always records an error before exhausting attempts"))
+    operation()
 }
 
 /// Test helper: assert that `dir` contains no `*.tmp-*` litter from `write_atomic`.

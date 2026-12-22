@@ -107,7 +107,6 @@
       <CanvasContainer
         v-else
         :session-id="currentSessionId"
-        @session-loaded="onSessionLoaded"
       />
     </main>
 
@@ -194,7 +193,7 @@ import { ref, computed, onMounted } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useCanvasStore } from '@/stores/canvas'
 import { useThemeStore } from '@/stores/theme'
-import { isDesktopApp, settings as settingsApi } from '@/api/client'
+import { settings as settingsApi } from '@/api/client'
 import CanvasContainer from '@/components/canvas/CanvasContainer.vue'
 import SettingsModal from '@/components/SettingsModal.vue'
 import ConfirmDialog from '@/components/ConfirmDialog.vue'
@@ -214,7 +213,6 @@ const newSessionDescription = ref('')
 const showSettingsModal = ref(false)
 const showDeleteConfirm = ref(false)
 const pendingDeleteSessionId = ref(null)
-const _isDesktop = isDesktopApp()
 
 // Function to toggle theme
 async function handleThemeToggle() {
@@ -234,8 +232,8 @@ const loading = computed(() => canvasStore.loading)
 const currentSessionId = computed(() => route.params.id || null)
 
 // Lifecycle
-onMounted(async () => {
-  await canvasStore.loadSessions()
+onMounted(() => {
+  canvasStore.loadSessions().catch(err => toast.error(`Failed to load canvases: ${err.message}`))
 })
 
 // NOTE: session loading for a given route id is owned solely by CanvasContainer's own
@@ -267,6 +265,7 @@ async function confirmCreateSession() {
     router.push(`/canvas/${session.id}`)
   } catch (err) {
     console.error('Failed to create session:', err)
+    toast.error(`Failed to create canvas: ${err.message}`)
   }
 }
 
@@ -285,22 +284,14 @@ async function confirmDeleteSession() {
       router.push('/canvas')
     }
   } catch (err) {
-    console.error('Failed to delete session:', err)
+    toast.error(`Failed to delete canvas: ${err.message}`)
   }
-}
-
-function onSessionLoaded(_session) {
-  // Could update page title, etc.
 }
 
 function handleSettingsSaved(changes = {}) {
   showSettingsModal.value = false
   if (changes.modelSourceChanged) {
-    canvasStore.loadModels().then(() => {
-      if (canvasStore.error) {
-        toast.error(`Failed to load models: ${canvasStore.error}`)
-      }
-    })
+    canvasStore.loadModels().catch(err => toast.error(`Failed to load models: ${err.message}`))
   }
 }
 

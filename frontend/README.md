@@ -56,7 +56,7 @@ If `TAURI_PRIVATE_KEY` is unset, local builds skip the signed updater bundle aut
 `src/api/client.js` calls `window.__TAURI__.invoke` commands; no Axios or HTTP proxy is used. Any new API surface should be added as a Tauri command and wired here.
 
 ## Environment
-The only common variable is `OPENROUTER_API_KEY` (optional, for canvas LLM features). Data is stored under `~/Documents/Grafyn/` by default.
+The only common variable is `OPENROUTER_API_KEY` (optional, for canvas LLM features). Notes are stored under `~/Documents/Grafyn/vault` by default; indexes, canvas sessions and twin records in `Grafyn/data` in the OS local data folder.
 
 ## Troubleshooting
 - If commands fail, ensure Rust toolchain and Tauri prerequisites are installed.

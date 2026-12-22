@@ -8,7 +8,6 @@
  * - Empty state display
  * - Backlinks list rendering
  * - Navigation events on click
- * - Context display and truncation
  * - API integration (graphApi.backlinks)
  * - Error handling
  * - Props watching (noteId changes)
@@ -16,7 +15,7 @@
  */
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { mount, flushPromises } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import BacklinksPanel from '@/components/BacklinksPanel.vue'
 import * as apiClient from '@/api/client'
@@ -78,8 +77,8 @@ describe('BacklinksPanel', () => {
 
     it('shows count badge when backlinks exist', async () => {
       const mockBacklinks = [
-        { note_id: 'note-1', title: 'Note 1', context: 'Context 1' },
-        { note_id: 'note-2', title: 'Note 2', context: 'Context 2' },
+        { id: 'note-1', title: 'Note 1' },
+        { id: 'note-2', title: 'Note 2' },
       ]
 
       vi.spyOn(apiClient.graph, 'backlinks').mockResolvedValue(mockBacklinks)
@@ -167,7 +166,7 @@ describe('BacklinksPanel', () => {
 
     it('does not show empty state when backlinks exist', async () => {
       const mockBacklinks = [
-        { note_id: 'note-1', title: 'Note 1', context: 'Context' },
+        { id: 'note-1', title: 'Note 1' },
       ]
 
       vi.spyOn(apiClient.graph, 'backlinks').mockResolvedValue(mockBacklinks)
@@ -203,9 +202,9 @@ describe('BacklinksPanel', () => {
   describe('Backlinks Display', () => {
     it('renders all backlinks', async () => {
       const mockBacklinks = [
-        { note_id: 'note-1', title: 'First Note', context: 'Context 1' },
-        { note_id: 'note-2', title: 'Second Note', context: 'Context 2' },
-        { note_id: 'note-3', title: 'Third Note', context: 'Context 3' },
+        { id: 'note-1', title: 'First Note' },
+        { id: 'note-2', title: 'Second Note' },
+        { id: 'note-3', title: 'Third Note' },
       ]
 
       vi.spyOn(apiClient.graph, 'backlinks').mockResolvedValue(mockBacklinks)
@@ -223,8 +222,8 @@ describe('BacklinksPanel', () => {
 
     it('displays backlink titles', async () => {
       const mockBacklinks = [
-        { note_id: 'note-1', title: 'First Note', context: 'Context 1' },
-        { note_id: 'note-2', title: 'Second Note', context: 'Context 2' },
+        { id: 'note-1', title: 'First Note' },
+        { id: 'note-2', title: 'Second Note' },
       ]
 
       vi.spyOn(apiClient.graph, 'backlinks').mockResolvedValue(mockBacklinks)
@@ -240,59 +239,6 @@ describe('BacklinksPanel', () => {
       expect(titles[0].text()).toBe('First Note')
       expect(titles[1].text()).toBe('Second Note')
     })
-
-    it('displays backlink context when available', async () => {
-      const mockBacklinks = [
-        {
-          note_id: 'note-1',
-          title: 'Note 1',
-          context: 'This is the context around the wikilink',
-        },
-      ]
-
-      vi.spyOn(apiClient.graph, 'backlinks').mockResolvedValue(mockBacklinks)
-
-      wrapper = mount(BacklinksPanel, {
-        props: { noteId: 'target-note' },
-      })
-
-      await nextTick()
-      await nextTick()
-
-      const context = wrapper.find('.backlink-context')
-      expect(context.exists()).toBe(true)
-      expect(context.text()).toBe('This is the context around the wikilink')
-    })
-
-    it('does not show context element when context is empty', async () => {
-      const mockBacklinks = [{ note_id: 'note-1', title: 'Note 1', context: '' }]
-
-      vi.spyOn(apiClient.graph, 'backlinks').mockResolvedValue(mockBacklinks)
-
-      wrapper = mount(BacklinksPanel, {
-        props: { noteId: 'target-note' },
-      })
-
-      await nextTick()
-      await nextTick()
-
-      expect(wrapper.find('.backlink-context').exists()).toBe(false)
-    })
-
-    it('does not show context element when context is null', async () => {
-      const mockBacklinks = [{ note_id: 'note-1', title: 'Note 1', context: null }]
-
-      vi.spyOn(apiClient.graph, 'backlinks').mockResolvedValue(mockBacklinks)
-
-      wrapper = mount(BacklinksPanel, {
-        props: { noteId: 'target-note' },
-      })
-
-      await nextTick()
-      await nextTick()
-
-      expect(wrapper.find('.backlink-context').exists()).toBe(false)
-    })
   })
 
   // ============================================================================
@@ -302,8 +248,8 @@ describe('BacklinksPanel', () => {
   describe('Navigation', () => {
     it('emits navigate event when backlink is clicked', async () => {
       const mockBacklinks = [
-        { note_id: 'note-1', title: 'Note 1', context: 'Context 1' },
-        { note_id: 'note-2', title: 'Note 2', context: 'Context 2' },
+        { id: 'note-1', title: 'Note 1' },
+        { id: 'note-2', title: 'Note 2' },
       ]
 
       vi.spyOn(apiClient.graph, 'backlinks').mockResolvedValue(mockBacklinks)
@@ -324,9 +270,9 @@ describe('BacklinksPanel', () => {
 
     it('emits correct note ID for each backlink click', async () => {
       const mockBacklinks = [
-        { note_id: 'note-1', title: 'Note 1', context: 'Context 1' },
-        { note_id: 'note-2', title: 'Note 2', context: 'Context 2' },
-        { note_id: 'note-3', title: 'Note 3', context: 'Context 3' },
+        { id: 'note-1', title: 'Note 1' },
+        { id: 'note-2', title: 'Note 2' },
+        { id: 'note-3', title: 'Note 3' },
       ]
 
       vi.spyOn(apiClient.graph, 'backlinks').mockResolvedValue(mockBacklinks)
@@ -449,7 +395,7 @@ describe('BacklinksPanel', () => {
       const mockBacklinks = vi.spyOn(apiClient.graph, 'backlinks')
 
       mockBacklinks.mockResolvedValueOnce([
-        { note_id: 'backlink-1', title: 'First Set', context: 'Context 1' },
+        { id: 'backlink-1', title: 'First Set' },
       ])
 
       wrapper = mount(BacklinksPanel, {
@@ -463,8 +409,8 @@ describe('BacklinksPanel', () => {
       expect(wrapper.find('.backlink-title').text()).toBe('First Set')
 
       mockBacklinks.mockResolvedValueOnce([
-        { note_id: 'backlink-2', title: 'Second Set', context: 'Context 2' },
-        { note_id: 'backlink-3', title: 'Third Set', context: 'Context 3' },
+        { id: 'backlink-2', title: 'Second Set' },
+        { id: 'backlink-3', title: 'Third Set' },
       ])
 
       await wrapper.setProps({ noteId: 'note-2' })
@@ -514,7 +460,7 @@ describe('BacklinksPanel', () => {
     it('handles very long backlink titles', async () => {
       const longTitle = 'A'.repeat(200)
       const mockBacklinks = [
-        { note_id: 'note-1', title: longTitle, context: 'Context' },
+        { id: 'note-1', title: longTitle },
       ]
 
       vi.spyOn(apiClient.graph, 'backlinks').mockResolvedValue(mockBacklinks)
@@ -531,35 +477,11 @@ describe('BacklinksPanel', () => {
       // CSS should handle overflow
     })
 
-    it('handles very long context text', async () => {
-      const longContext =
-        'This is a very long context that should be truncated by CSS. '.repeat(
-          10
-        )
-      const mockBacklinks = [
-        { note_id: 'note-1', title: 'Note', context: longContext },
-      ]
-
-      vi.spyOn(apiClient.graph, 'backlinks').mockResolvedValue(mockBacklinks)
-
-      wrapper = mount(BacklinksPanel, {
-        props: { noteId: 'target-note' },
-      })
-
-      await nextTick()
-      await nextTick()
-
-      const context = wrapper.find('.backlink-context')
-      expect(context.text()).toBe(longContext.trim())
-      // CSS -webkit-line-clamp should handle truncation
-    })
-
     it('handles special characters in titles', async () => {
       const mockBacklinks = [
         {
-          note_id: 'note-1',
+          id: 'note-1',
           title: '特殊字符 🎉 @#$%',
-          context: 'Context with émojis 🚀',
         },
       ]
 
@@ -573,16 +495,12 @@ describe('BacklinksPanel', () => {
       await nextTick()
 
       expect(wrapper.find('.backlink-title').text()).toBe('特殊字符 🎉 @#$%')
-      expect(wrapper.find('.backlink-context').text()).toBe(
-        'Context with émojis 🚀'
-      )
     })
 
     it('handles large number of backlinks', async () => {
       const manyBacklinks = Array.from({ length: 100 }, (_, i) => ({
-        note_id: `note-${i}`,
+        id: `note-${i}`,
         title: `Note ${i}`,
-        context: `Context ${i}`,
       }))
 
       vi.spyOn(apiClient.graph, 'backlinks').mockResolvedValue(manyBacklinks)
@@ -596,6 +514,22 @@ describe('BacklinksPanel', () => {
 
       expect(wrapper.findAll('.backlink-item')).toHaveLength(100)
       expect(wrapper.find('.panel-header-base__count').text()).toBe('100')
+    })
+
+    it('ignores a slow response for the previous note', async () => {
+      let resolveFirst
+      vi.spyOn(apiClient.graph, 'backlinks')
+        .mockReturnValueOnce(new Promise(resolve => { resolveFirst = resolve }))
+        .mockResolvedValueOnce([{ note_id: 'b2', title: 'Second' }])
+
+      wrapper = mount(BacklinksPanel, { props: { noteId: 'note-1' } })
+      await wrapper.setProps({ noteId: 'note-2' })
+      await flushPromises()
+      resolveFirst([{ note_id: 'b1', title: 'First' }])
+      await flushPromises()
+
+      expect(wrapper.text()).toContain('Second')
+      expect(wrapper.text()).not.toContain('First')
     })
 
     it('handles rapid noteId changes', async () => {

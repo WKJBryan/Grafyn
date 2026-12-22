@@ -113,7 +113,6 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_shell::init())
-        .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             // Load user settings first (fall back to defaults on error)
@@ -211,6 +210,10 @@ fn main() {
                 match warm_start_services(app_handle.clone(), state.clone()).await {
                     Ok(()) => {
                         start_link_discovery_worker(state.clone());
+                        let feedback = state.feedback_service.read().await.clone();
+                        if let Err(error) = feedback.retry_pending().await {
+                            log::warn!("Failed to send queued feedback: {}", error);
+                        }
                     }
                     Err(error) => {
                         publish_boot_status(
@@ -244,15 +247,12 @@ fn main() {
             commands::notes::create_note,
             commands::notes::update_note,
             commands::notes::delete_note,
+            commands::notes::list_note_versions,
+            commands::notes::get_note_version,
             // Search commands
             commands::search::search_notes,
-            commands::search::find_similar,
-            commands::search::reindex,
             // Graph commands
             commands::graph::get_backlinks,
-            commands::graph::get_outgoing,
-            commands::graph::get_neighbors,
-            commands::graph::get_unlinked,
             commands::graph::get_full_graph,
             commands::graph::rebuild_graph,
             // Canvas commands
@@ -276,12 +276,6 @@ fn main() {
             commands::canvas::add_models_to_tile,
             commands::canvas::regenerate_response,
             // Twin collector commands
-            commands::twin::list_user_records,
-            commands::twin::get_user_record,
-            commands::twin::create_user_record,
-            commands::twin::update_user_record,
-            commands::twin::get_session_trace,
-            commands::twin::run_twin_inference,
             commands::twin::get_twin_review,
             commands::twin::resolve_user_record_evidence,
             commands::twin::set_user_record_promotion,
@@ -289,14 +283,9 @@ fn main() {
             commands::twin::export_twin_data,
             commands::twin::list_decision_episodes,
             commands::twin::update_decision_outcome,
-            commands::twin::get_decision_mirror_config,
-            commands::twin::update_decision_mirror_config,
-            commands::twin::reset_decision_mirror_config,
             commands::twin::list_memory_digest,
             commands::twin::review_memory_digest_item,
             commands::twin::list_constitution_items,
-            commands::twin::create_constitution_item,
-            commands::twin::update_constitution_item,
             commands::twin::review_constitution_item,
             commands::twin::list_action_gaps,
             commands::twin::review_action_gap,
@@ -308,25 +297,18 @@ fn main() {
             commands::feedback::preview_feedback,
             commands::feedback::get_system_info,
             commands::feedback::feedback_status,
-            commands::feedback::get_pending_feedback,
-            commands::feedback::retry_pending_feedback,
-            commands::feedback::clear_pending_feedback,
             // Settings commands
             commands::settings::get_settings,
             commands::settings::get_settings_status,
             commands::settings::update_settings,
-            commands::settings::complete_setup,
             commands::settings::pick_vault_folder,
             commands::settings::validate_openrouter_key,
             commands::settings::get_openrouter_status,
-            commands::settings::get_ollama_status,
             commands::settings::list_ollama_models,
             // Distill commands
             commands::distill::distill_note,
-            commands::distill::normalize_tags,
             // MCP commands
             commands::mcp::get_mcp_status,
-            commands::mcp::get_mcp_config_snippet,
             // Zettelkasten commands
             commands::zettelkasten::apply_links,
             commands::zettelkasten::list_link_suggestion_queue,
@@ -335,13 +317,9 @@ fn main() {
             // Import commands
             commands::import::preview_import,
             commands::import::apply_import,
-            commands::import::get_supported_formats,
             // Retrieval commands
-            commands::retrieval::retrieve_relevant,
             commands::retrieval::recall_relevant,
             commands::retrieval::find_contradictions,
-            commands::retrieval::get_retrieval_config,
-            commands::retrieval::update_retrieval_config,
         ])
         .build(tauri::generate_context!())
         .unwrap_or_else(|e| {
@@ -374,7 +352,7 @@ fn flush_topic_hubs_on_exit(app: &tauri::AppHandle, event: tauri::RunEvent) {
     });
 }
 
-/// Checks the update endpoint, asks the user, then installs and restarts.
+/// Downloads a new version if there is one, asks the user, then installs and restarts.
 async fn check_for_update(app: tauri::AppHandle) -> Result<(), String> {
     use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
     use tauri_plugin_updater::UpdaterExt;
@@ -384,13 +362,19 @@ async fn check_for_update(app: tauri::AppHandle) -> Result<(), String> {
         return Ok(());
     };
 
+    // Downloaded first, so the restart follows the user's answer directly.
+    let installer = update
+        .download(|_, _| {}, || {})
+        .await
+        .map_err(|error| error.to_string())?;
+
     let (answer_tx, answer_rx) = tokio::sync::oneshot::channel();
     app.dialog()
         .message(format!(
-            "Grafyn {} is available. Install it now? Grafyn will restart.",
+            "Grafyn {} is ready to install. Save your open work first: Grafyn will restart.",
             update.version
         ))
-        .title("Update available")
+        .title("Update ready")
         .buttons(MessageDialogButtons::OkCancelCustom(
             "Install".to_string(),
             "Later".to_string(),
@@ -403,8 +387,7 @@ async fn check_for_update(app: tauri::AppHandle) -> Result<(), String> {
     }
 
     update
-        .download_and_install(|_, _| {}, || {})
-        .await
+        .install(installer)
         .map_err(|error| error.to_string())?;
     app.restart();
 }
@@ -420,20 +403,7 @@ async fn warm_start_services(app_handle: tauri::AppHandle, state: AppState) -> R
     )
     .await;
 
-    let full_notes = crate::commands::sync_topic_hubs(&state).await?;
-
-    publish_boot_phase(
-        &app_handle,
-        &state,
-        &boot_started,
-        BootStatus::new("building_graph", "Building graph from your notes"),
-    )
-    .await;
-
-    {
-        let mut graph = state.graph_index.write().await;
-        graph.build_from_notes(&full_notes);
-    }
+    commands::sync_topic_hubs(&state).await;
 
     publish_boot_phase(
         &app_handle,
@@ -443,10 +413,7 @@ async fn warm_start_services(app_handle: tauri::AppHandle, state: AppState) -> R
     )
     .await;
 
-    {
-        let mut search = state.search_service.write().await;
-        search.reindex_all(&full_notes).map_err(|e| e.to_string())?;
-    }
+    commands::reindex_search(&state).await?;
 
     publish_boot_phase(
         &app_handle,
@@ -456,12 +423,7 @@ async fn warm_start_services(app_handle: tauri::AppHandle, state: AppState) -> R
     )
     .await;
 
-    {
-        let mut chunks = state.chunk_index.write().await;
-        if let Err(e) = chunks.reindex_all(&full_notes) {
-            log::error!("Failed to build chunk index: {}", e);
-        }
-    }
+    commands::reindex_chunks(&state).await;
 
     publish_boot_phase(
         &app_handle,
@@ -519,28 +481,19 @@ fn start_link_discovery_worker(state: AppState) {
                 continue;
             };
 
-            let result = services::link_discovery::discover_for_note(
-                &state,
-                &job.note_id,
-                job.mode,
-                10,
-                false,
-            )
-            .await;
+            let result =
+                services::link_discovery::discover_for_note(&state, &job.note_id, 10).await;
 
             let mut discovery = state.link_discovery.write().await;
-            match result {
-                Ok(_) => discovery.complete_background_job(&job.note_id, None),
-                Err(error) => {
-                    log::warn!(
-                        "Background link discovery failed for '{}' ({}): {}",
-                        job.note_id,
-                        job.priority,
-                        error
-                    );
-                    discovery.complete_background_job(&job.note_id, Some("stale"));
-                }
+            if let Err(error) = result {
+                log::warn!(
+                    "Background link discovery failed for '{}' ({}): {}",
+                    job.note_id,
+                    job.priority,
+                    error
+                );
             }
+            discovery.complete_background_job(&job.note_id);
         }
     });
 }

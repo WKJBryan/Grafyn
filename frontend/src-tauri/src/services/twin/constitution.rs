@@ -1,13 +1,17 @@
-use super::shared::{excerpt, lexical_terms, load_or_quarantine, text_contains_any};
+use super::records::{is_fixed_sentence, last_promotion_was_manual};
+use super::shared::{
+    count_terms, excerpt, load_or_default, load_or_quarantine, shared_terms, text_contains_any,
+};
 use super::TwinStore;
-use super::AUTO_PROMOTE_SUPPORT_COUNT;
+use super::REVIEW_SUPPORT_COUNT;
 use crate::models::note::Note;
 use crate::models::twin::{
     ActionGap, ActionGapCreate, ConstitutionInferenceSummary, ConstitutionItem,
-    ConstitutionItemCreate, ConstitutionItemUpdate, ConstitutionReviewRequest, ConstitutionSetup,
-    ConstitutionStatus, EvidenceRef, MemoryDigestAction, PromotionState, RecordOrigin,
-    TraceEventType, UserRecord, UserRecordCreate, UserRecordKind,
+    ConstitutionItemCreate, ConstitutionReviewRequest, ConstitutionSetup, ConstitutionStatus,
+    DecisionEpisode, EvidenceRef, MemoryDigestAction, PromotionState, RecordOrigin, TraceEventType,
+    TwinContextRecord, UserRecord, UserRecordCreate, UserRecordKind,
 };
+use crate::services::canvas_block;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use serde_json::{json, Value};
@@ -15,10 +19,6 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
-
-/// Source tag for machine-seeded setup items; only these may be pruned by inference.
-/// `guided_setup` items are user-authored and must never be auto-deleted.
-const AUTO_SETUP_SOURCE: &str = "auto_setup";
 
 fn clean_setup_entries(entries: Vec<String>) -> Vec<String> {
     let mut seen = HashSet::new();
@@ -34,6 +34,16 @@ fn clean_optional_setup_entry(entry: Option<String>) -> Option<String> {
     entry
         .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty())
+}
+
+fn constitution_setup_groups(setup: &ConstitutionSetup) -> [(&'static str, &[String]); 5] {
+    [
+        ("values", &setup.values),
+        ("taste", &setup.tastes),
+        ("constraints", &setup.constraints),
+        ("somatic", &setup.somatic_cues),
+        ("action_tendency", &setup.action_tendencies),
+    ]
 }
 
 fn constitution_key(dimension: &str, claim: &str) -> String {
@@ -86,8 +96,8 @@ fn behavior_event_for_constitution(event_type: &TraceEventType) -> bool {
 fn constitution_status_from_record(record: &UserRecord) -> ConstitutionStatus {
     let support_count = record.evidence_refs.len();
     match record.promotion_state {
-        // Only human endorsement makes an item Active; AutoPromoted is machine-assigned.
-        PromotionState::Endorsed if support_count >= AUTO_PROMOTE_SUPPORT_COUNT => {
+        // Only the user's endorsement makes an item Active.
+        PromotionState::Endorsed if support_count >= REVIEW_SUPPORT_COUNT => {
             ConstitutionStatus::Active
         }
         _ => ConstitutionStatus::Candidate,
@@ -99,6 +109,65 @@ fn constitution_context_allowed(status: &ConstitutionStatus) -> bool {
         status,
         ConstitutionStatus::Active | ConstitutionStatus::Candidate | ConstitutionStatus::Softened
     )
+}
+
+fn constitution_status_is_private(status: &ConstitutionStatus) -> bool {
+    matches!(
+        status,
+        ConstitutionStatus::Private | ConstitutionStatus::NoTrain
+    )
+}
+
+/// Whether this item or gap keeps another with the same text from being made. A copy the
+/// twin cannot see does not; one the user closed by review does.
+fn blocks_same_text(status: &ConstitutionStatus, id: &str, hidden_ids: &HashSet<String>) -> bool {
+    !constitution_context_allowed(status) || !hidden_ids.contains(id)
+}
+
+/// The keys of the item claim and of the gap that inference makes from this text.
+fn copied_texts(content: &str) -> impl Iterator<Item = String> {
+    std::iter::once(normalize_key_text(content)).chain(
+        split_action_gap_claim(content).map(|(stated_value, revealed_behavior)| {
+            action_gap_key(&stated_value, &revealed_behavior)
+        }),
+    )
+}
+
+/// The app writes the text of a ranking, so many have the same one.
+fn is_ranking(record: &UserRecord) -> bool {
+    record.metadata.get("feedback_type").and_then(Value::as_str) == Some("ranking")
+}
+
+/// Whether the app wrote this text: records with an equal one then share nothing of the user's.
+fn has_app_text(record: &UserRecord) -> bool {
+    is_ranking(record) || is_fixed_sentence(record)
+}
+
+/// Adds the records with the same text. An item or gap without links has its own source.
+fn link_equal_records(linked_record_ids: &mut Vec<String>, equal: Option<&Vec<String>>) -> bool {
+    if linked_record_ids.is_empty() {
+        return false;
+    }
+    let missing = equal
+        .into_iter()
+        .flatten()
+        .filter(|id| !linked_record_ids.contains(id))
+        .cloned()
+        .collect::<Vec<_>>();
+    linked_record_ids.extend_from_slice(&missing);
+    !missing.is_empty()
+}
+
+/// What the user leaned towards and what they chose instead, as the text of an action gap.
+fn decision_gap_claim(decision: &DecisionEpisode) -> Option<(String, String)> {
+    let leaning = decision.initial_leaning.as_deref()?.trim();
+    let chosen = decision.chosen_option.as_deref()?.trim();
+    (!leaning.eq_ignore_ascii_case(chosen)).then(|| {
+        (
+            format!("Initial leaning: {leaning}"),
+            format!("Chosen option: {chosen}"),
+        )
+    })
 }
 
 fn constitution_status_for_action(action: &MemoryDigestAction) -> ConstitutionStatus {
@@ -173,8 +242,9 @@ enum InterviewExtraction {
 }
 
 fn extract_interview_note_evidence(note: &Note) -> InterviewExtraction {
-    let turns = extract_markdown_interview_turns(&note.content)
-        .or_else(|| extract_colon_labeled_interview_turns(&note.content));
+    let content = canvas_block::without_markers(&note.content);
+    let turns = extract_markdown_interview_turns(&content)
+        .or_else(|| extract_colon_labeled_interview_turns(&content));
     let Some(turns) = turns else {
         return InterviewExtraction::Unlabeled;
     };
@@ -318,7 +388,8 @@ fn constitution_claim_from_note(note: &Note) -> Option<(String, String)> {
     if note.is_topic_hub() {
         return None;
     }
-    let content = note.content.trim();
+    let content = canvas_block::without_markers(&note.content);
+    let content = content.trim();
     if content.len() < 24 {
         return None;
     }
@@ -373,162 +444,6 @@ fn note_evidence_ref(
     }
 }
 
-fn distill_constitution_setup_from_notes(notes: &[Note]) -> ConstitutionSetup {
-    let mut setup = ConstitutionSetup::default();
-    let mut saw_interview_question = false;
-    let mut saw_values_question = false;
-    let mut saw_tradeoff_question = false;
-    let mut saw_risk_question = false;
-    let mut saw_concrete_question = false;
-    let mut saw_followup_question = false;
-    let mut saw_user_note_preference = false;
-    let mut interviewer_question_count = 0_usize;
-
-    for note in notes {
-        if note.is_topic_hub() {
-            continue;
-        }
-
-        if note_is_interview(note) {
-            if let InterviewExtraction::Labeled {
-                interviewer_turns, ..
-            } = extract_interview_note_evidence(note)
-            {
-                for turn in interviewer_turns {
-                    let lower = turn.content.to_lowercase();
-                    if turn.content.split_whitespace().count() < 5 {
-                        continue;
-                    }
-                    saw_interview_question = true;
-                    interviewer_question_count += 1;
-                    if text_contains_any(&lower, &["value", "cultural", "drives your decision"]) {
-                        saw_values_question = true;
-                    }
-                    if text_contains_any(&lower, &["trade off", "trade-off", "balance"]) {
-                        saw_tradeoff_question = true;
-                    }
-                    if text_contains_any(&lower, &["risk", "comfortable taking", "actively avoid"])
-                    {
-                        saw_risk_question = true;
-                    }
-                    if text_contains_any(
-                        &lower,
-                        &[
-                            "example",
-                            "walk us through",
-                            "walk through",
-                            "concrete",
-                            "top two",
-                        ],
-                    ) {
-                        saw_concrete_question = true;
-                    }
-                    if text_contains_any(
-                        &lower,
-                        &["following up", "if i understand", "drill", "how would"],
-                    ) {
-                        saw_followup_question = true;
-                    }
-                }
-            }
-            continue;
-        }
-
-        if let Some((dimension, claim)) = constitution_claim_from_note(note) {
-            saw_user_note_preference = true;
-            match dimension.as_str() {
-                "preferences" => push_unique(&mut setup.tastes, claim),
-                "constraints" => push_unique(&mut setup.constraints, claim),
-                "action_tendency" => push_unique(&mut setup.action_tendencies, claim),
-                _ => push_unique(&mut setup.values, claim),
-            }
-        }
-    }
-
-    if saw_interview_question {
-        push_unique(
-            &mut setup.constraints,
-            "Keeps interviewee answers as research evidence rather than treating them as the user's own Constitution.".to_string(),
-        );
-        push_unique(
-            &mut setup.constraints,
-            "Requires speaker-labelled evidence before extracting Constitution or research findings.".to_string(),
-        );
-    }
-    if saw_values_question {
-        push_unique(
-            &mut setup.values,
-            "Probes for the values and cultural assumptions behind decisions, not only the visible decision outcome.".to_string(),
-        );
-    }
-    if saw_tradeoff_question {
-        push_unique(
-            &mut setup.values,
-            "Treats important choices as tradeoffs between innovation, stability, impact, and institutional responsibility.".to_string(),
-        );
-    }
-    if saw_risk_question {
-        push_unique(
-            &mut setup.constraints,
-            "Separates acceptable experiments from risks that harm people, courses, or institutional trust.".to_string(),
-        );
-    }
-    if saw_concrete_question {
-        push_unique(
-            &mut setup.tastes,
-            "Prefers concrete walkthroughs, examples, and decision stories over abstract positioning.".to_string(),
-        );
-    }
-    if saw_followup_question || (interviewer_question_count > 1 && saw_concrete_question) {
-        push_unique(
-            &mut setup.action_tendencies,
-            "Uses follow-up questions to move from broad narrative into specific decisions, assumptions, criteria, and consequences.".to_string(),
-        );
-    }
-    if saw_user_note_preference {
-        push_unique(
-            &mut setup.action_tendencies,
-            "Turns user-authored note evidence into reviewable Constitution candidates instead of accepting it silently.".to_string(),
-        );
-    }
-
-    setup
-}
-
-fn constitution_setup_entry_count(setup: &ConstitutionSetup) -> usize {
-    setup.values.len()
-        + setup.tastes.len()
-        + setup.constraints.len()
-        + setup.somatic_cues.len()
-        + setup.action_tendencies.len()
-}
-
-fn constitution_setup_claims(setup: &ConstitutionSetup) -> HashSet<String> {
-    setup
-        .values
-        .iter()
-        .chain(setup.tastes.iter())
-        .chain(setup.constraints.iter())
-        .chain(setup.somatic_cues.iter())
-        .chain(setup.action_tendencies.iter())
-        .map(|entry| entry.trim().to_string())
-        .filter(|entry| !entry.is_empty())
-        .collect()
-}
-
-fn push_unique(entries: &mut Vec<String>, entry: String) {
-    let normalized = entry.trim();
-    if normalized.is_empty() {
-        return;
-    }
-    if !entries
-        .iter()
-        .any(|existing| existing.eq_ignore_ascii_case(normalized))
-    {
-        entries.push(normalized.to_string());
-    }
-}
-
 fn constitution_item_is_vault_derived(item: &ConstitutionItem) -> bool {
     matches!(
         item.source.as_deref(),
@@ -557,8 +472,17 @@ fn record_is_vault_derived(record: &UserRecord) -> bool {
         })
 }
 
+/// Accept, reject and ranking records quote the prompt or model names, not the user's view.
+fn record_quotes_judged_response(record: &UserRecord) -> bool {
+    matches!(
+        record.metadata.get("feedback_type").and_then(Value::as_str),
+        Some("accept" | "reject" | "ranking")
+    )
+}
+
 fn split_action_gap_claim(content: &str) -> Option<(String, String)> {
-    let lowered = content.to_lowercase();
+    // ASCII only: full lowercasing can change the byte length and shift the split point.
+    let lowered = content.to_ascii_lowercase();
     for separator in [" but ", " however ", " yet ", " although "] {
         if let Some(index) = lowered.find(separator) {
             let left = content[..index].trim();
@@ -571,23 +495,16 @@ fn split_action_gap_claim(content: &str) -> Option<(String, String)> {
     None
 }
 
-fn constitution_item_relevance(item: &ConstitutionItem, query_terms: &HashSet<String>) -> usize {
-    if query_terms.is_empty() {
-        return 0;
-    }
+fn constitution_item_relevance(item: &ConstitutionItem, query: &str) -> usize {
     let mut haystack = format!("{} {} {}", item.claim, item.dimension, item.scope.join(" "));
     for tension in &item.tensions {
         haystack.push(' ');
         haystack.push_str(tension);
     }
-    let item_terms = lexical_terms(&haystack);
-    query_terms.intersection(&item_terms).count()
+    shared_terms(query, &haystack)
 }
 
-fn action_gap_relevance(gap: &ActionGap, query_terms: &HashSet<String>) -> usize {
-    if query_terms.is_empty() {
-        return 0;
-    }
+fn action_gap_relevance(gap: &ActionGap, query: &str) -> usize {
     let mut haystack = format!(
         "{} {} {}",
         gap.stated_value, gap.revealed_behavior, gap.decision_risk
@@ -600,8 +517,82 @@ fn action_gap_relevance(gap: &ActionGap, query_terms: &HashSet<String>) -> usize
         haystack.push(' ');
         haystack.push_str(signal);
     }
-    let gap_terms = lexical_terms(&haystack);
-    query_terms.intersection(&gap_terms).count()
+    shared_terms(query, &haystack)
+}
+
+/// Approved records, candidate records, Constitution items, action gaps and past decisions.
+type TwinContext = (
+    Vec<TwinContextRecord>,
+    Vec<TwinContextRecord>,
+    Vec<ConstitutionItem>,
+    Vec<ActionGap>,
+    Vec<DecisionEpisode>,
+);
+
+/// Every item and gap with the records its text is copied from.
+fn linked_records<'a>(
+    items: &'a [ConstitutionItem],
+    gaps: &'a [ActionGap],
+) -> impl Iterator<Item = (&'a String, &'a Vec<String>)> {
+    items
+        .iter()
+        .map(|item| (&item.id, &item.linked_record_ids))
+        .chain(gaps.iter().map(|gap| (&gap.id, &gap.linked_record_ids)))
+}
+
+/// Pass the decision being answered as `exclude_episode_id`: an action gap derived from
+/// it states the option the user chose.
+fn select_constitution_context(
+    items: Vec<ConstitutionItem>,
+    gaps: Vec<ActionGap>,
+    hidden_ids: &HashSet<String>,
+    query: &str,
+    exclude_episode_id: Option<&str>,
+) -> (Vec<ConstitutionItem>, Vec<ActionGap>) {
+    let mut items = items
+        .into_iter()
+        .filter(|item| constitution_context_allowed(&item.status) && !hidden_ids.contains(&item.id))
+        .map(|item| (constitution_item_relevance(&item, query), item))
+        .filter(|(score, item)| *score > 0 || item.status == ConstitutionStatus::Active)
+        .collect::<Vec<_>>();
+    items.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| {
+                b.1.priority
+                    .partial_cmp(&a.1.priority)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
+    });
+
+    let mut gaps = gaps
+        .into_iter()
+        .filter(|gap| {
+            constitution_context_allowed(&gap.status)
+                && !hidden_ids.contains(&gap.id)
+                && !exclude_episode_id.is_some_and(|id| {
+                    gap.evidence_refs
+                        .iter()
+                        .any(|evidence| evidence.source_id.as_deref() == Some(id))
+                })
+        })
+        .map(|gap| (action_gap_relevance(&gap, query), gap))
+        .filter(|(score, gap)| *score > 0 || gap.status == ConstitutionStatus::Active)
+        .collect::<Vec<_>>();
+    gaps.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| {
+                b.1.confidence
+                    .partial_cmp(&a.1.confidence)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
+    });
+
+    (
+        items.into_iter().take(8).map(|(_, item)| item).collect(),
+        gaps.into_iter().take(4).map(|(_, gap)| gap).collect(),
+    )
 }
 
 impl TwinStore {
@@ -640,6 +631,26 @@ impl TwinStore {
         Ok(items)
     }
 
+    /// The items the user can review and export.
+    pub fn list_shown_constitution_items(&mut self) -> Result<Vec<ConstitutionItem>> {
+        self.ensure_record_cache()?;
+        let mut items = self.list_constitution_items()?;
+        items.retain(|item| !self.is_retired_copy(item));
+        Ok(items)
+    }
+
+    /// An unreviewed copy of a fixed sentence that no longer counts. Inference makes some copies
+    /// Active, so the status does not tell; only the user's review moves `updated_at`. Such a
+    /// sentence never made an action gap.
+    pub(super) fn is_retired_copy(&self, item: &ConstitutionItem) -> bool {
+        item.updated_at == item.created_at
+            && !item.linked_record_ids.is_empty()
+            && item
+                .linked_record_ids
+                .iter()
+                .all(|id| self.retired_record_ids.contains(id))
+    }
+
     pub fn create_constitution_item(
         &self,
         create: ConstitutionItemCreate,
@@ -660,40 +671,6 @@ impl TwinStore {
             created_at: now,
             updated_at: now,
         };
-        self.write_constitution_file(&item)?;
-        Ok(item)
-    }
-
-    pub fn update_constitution_item(
-        &self,
-        id: &str,
-        update: ConstitutionItemUpdate,
-    ) -> Result<ConstitutionItem> {
-        Self::validate_file_id(id)?;
-        let path = self.constitution_file_path(id);
-        let mut item = self.read_constitution_file(&path)?;
-        if let Some(claim) = update.claim {
-            item.claim = claim;
-        }
-        if let Some(dimension) = update.dimension {
-            item.dimension = dimension;
-        }
-        if let Some(scope) = update.scope {
-            item.scope = scope;
-        }
-        if let Some(priority) = update.priority {
-            item.priority = priority.clamp(0.0, 1.0);
-        }
-        if let Some(confidence) = update.confidence {
-            item.confidence = confidence.clamp(0.0, 1.0);
-        }
-        if let Some(status) = update.status {
-            item.status = status;
-        }
-        if let Some(tensions) = update.tensions {
-            item.tensions = tensions;
-        }
-        item.updated_at = Utc::now();
         self.write_constitution_file(&item)?;
         Ok(item)
     }
@@ -796,22 +773,7 @@ impl TwinStore {
     }
 
     pub fn get_constitution_setup(&self) -> Result<ConstitutionSetup> {
-        if !self.setup_path.exists() {
-            return Ok(ConstitutionSetup::default());
-        }
-
-        let content = std::fs::read_to_string(&self.setup_path).with_context(|| {
-            format!(
-                "Failed to read constitution setup file: {}",
-                self.setup_path.display()
-            )
-        })?;
-        serde_json::from_str(&content).with_context(|| {
-            format!(
-                "Failed to parse constitution setup file: {}",
-                self.setup_path.display()
-            )
-        })
+        load_or_default(&self.setup_path, "constitution setup")
     }
 
     pub fn save_constitution_setup(
@@ -827,6 +789,8 @@ impl TwinStore {
         setup.somatic_cues = clean_setup_entries(setup.somatic_cues);
         setup.action_tendencies = clean_setup_entries(setup.action_tendencies);
         setup.updated_at = Some(Utc::now());
+        // Before the write: if this fails, the saved setup still lists the lines to retry.
+        self.remove_dropped_setup_items(&self.get_constitution_setup()?, &setup)?;
         self.write_pretty_json(&self.setup_path, &setup)?;
 
         let event = self.append_trace_event(
@@ -861,6 +825,7 @@ impl TwinStore {
         Ok(setup)
     }
 
+    #[cfg(test)]
     pub fn run_constitution_inference(&mut self) -> Result<ConstitutionInferenceSummary> {
         self.run_constitution_inference_with_notes(&[])
     }
@@ -875,19 +840,15 @@ impl TwinStore {
             .map(|note| note.id.clone())
             .collect::<HashSet<_>>();
         let pruned_stale_records = self.prune_stale_note_records(&current_note_ids)?;
-        let distilled_setup = distill_constitution_setup_from_notes(notes);
-        let updated_setup_entries = constitution_setup_entry_count(&distilled_setup);
-        let pruned_stale_constitution_items = self
-            .prune_stale_note_constitution_items(&current_note_ids)?
-            + self.prune_stale_setup_constitution_items(&distilled_setup)?;
-        if updated_setup_entries > 0 || self.setup_path.exists() {
-            self.write_auto_constitution_setup(distilled_setup.clone())?;
-        }
-        self.ensure_record_cache()?;
+        let pruned_stale_constitution_items =
+            self.prune_stale_note_constitution_items(&current_note_ids)?;
+        let existing_items = self.list_constitution_items()?;
+        let existing_gaps = self.list_action_gaps()?;
+        let hidden_ids = self.hidden_ids(&existing_items, &existing_gaps)?;
         let records = self
             .record_cache
             .values()
-            .filter(|record| constitution_allows_record(record))
+            .filter(|record| constitution_allows_record(record) && !hidden_ids.contains(&record.id))
             .cloned()
             .collect::<Vec<_>>();
         let traces = self.list_session_traces()?;
@@ -897,15 +858,23 @@ impl TwinStore {
             .filter(|event| behavior_event_for_constitution(&event.event_type))
             .count();
         let decisions = self.list_decision_episodes()?;
-        let existing_items = self.list_constitution_items()?;
-        let existing_gaps = self.list_action_gaps()?;
         let mut item_keys = existing_items
             .iter()
+            .filter(|item| blocks_same_text(&item.status, &item.id, &hidden_ids))
             .map(|item| constitution_key(&item.dimension, &item.claim))
             .collect::<HashSet<_>>();
         let mut gap_keys = existing_gaps
             .iter()
+            .filter(|gap| blocks_same_text(&gap.status, &gap.id, &hidden_ids))
             .map(|gap| action_gap_key(&gap.stated_value, &gap.revealed_behavior))
+            .collect::<HashSet<_>>();
+
+        // A note claim quotes the note's opening, so its key changes with every edit there.
+        let reviewed_source_ids = existing_items
+            .iter()
+            .filter(|item| item.status != ConstitutionStatus::Candidate)
+            .flat_map(|item| &item.evidence_refs)
+            .filter_map(|evidence| evidence.source_id.clone())
             .collect::<HashSet<_>>();
 
         let mut created_constitution_items = 0_usize;
@@ -918,7 +887,7 @@ impl TwinStore {
         for record in &records {
             let dimension = infer_constitution_dimension(&record.content, &record.kind);
             let claim = record.content.trim().to_string();
-            if claim.is_empty() {
+            if claim.is_empty() || is_ranking(record) {
                 continue;
             }
             let key = constitution_key(&dimension, &claim);
@@ -949,6 +918,9 @@ impl TwinStore {
                 created_constitution_items += 1;
             }
 
+            if record_quotes_judged_response(record) {
+                continue;
+            }
             if let Some((stated_value, revealed_behavior)) = split_action_gap_claim(&record.content)
             {
                 let key = action_gap_key(&stated_value, &revealed_behavior);
@@ -973,21 +945,33 @@ impl TwinStore {
             }
         }
 
-        for decision in &decisions {
-            let Some(initial_leaning) = decision.initial_leaning.as_ref() else {
-                continue;
-            };
-            let Some(chosen_option) = decision.chosen_option.as_ref() else {
-                continue;
-            };
-            if initial_leaning
-                .trim()
-                .eq_ignore_ascii_case(chosen_option.trim())
-            {
-                continue;
+        let mut ids_by_text: HashMap<String, Vec<String>> = HashMap::new();
+        for record in records.iter().filter(|record| !has_app_text(record)) {
+            for text in copied_texts(&record.content) {
+                ids_by_text.entry(text).or_default().push(record.id.clone());
             }
-            let stated_value = format!("Initial leaning: {}", initial_leaning.trim());
-            let revealed_behavior = format!("Chosen option: {}", chosen_option.trim());
+        }
+        for mut item in self.list_constitution_items()? {
+            let equal = ids_by_text.get(&normalize_key_text(&item.claim));
+            if !hidden_ids.contains(&item.id)
+                && link_equal_records(&mut item.linked_record_ids, equal)
+            {
+                self.write_constitution_file(&item)?;
+            }
+        }
+        for mut gap in self.list_action_gaps()? {
+            let equal = ids_by_text.get(&action_gap_key(&gap.stated_value, &gap.revealed_behavior));
+            if !hidden_ids.contains(&gap.id)
+                && link_equal_records(&mut gap.linked_record_ids, equal)
+            {
+                self.write_action_gap_file(&gap)?;
+            }
+        }
+
+        for decision in &decisions {
+            let Some((stated_value, revealed_behavior)) = decision_gap_claim(decision) else {
+                continue;
+            };
             let key = action_gap_key(&stated_value, &revealed_behavior);
             if gap_keys.insert(key) {
                 self.create_action_gap(ActionGapCreate {
@@ -1060,7 +1044,7 @@ impl TwinStore {
 
             if let Some((dimension, claim)) = constitution_claim_from_note(note) {
                 let key = constitution_key(&dimension, &claim);
-                if item_keys.insert(key) {
+                if !reviewed_source_ids.contains(&note.id) && item_keys.insert(key) {
                     self.create_constitution_item(ConstitutionItemCreate {
                         claim,
                         dimension,
@@ -1073,7 +1057,7 @@ impl TwinStore {
                             "note",
                             "Vault note",
                             Some("user"),
-                            &note.content,
+                            &canvas_block::without_markers(&note.content),
                         )],
                         tensions: Vec::new(),
                         linked_record_ids: Vec::new(),
@@ -1101,7 +1085,6 @@ impl TwinStore {
             extracted_research_findings,
             pruned_stale_constitution_items,
             pruned_stale_records,
-            updated_setup_entries,
             generated_at: Utc::now(),
         };
         self.append_trace_event(
@@ -1149,41 +1132,16 @@ impl TwinStore {
         Ok(true)
     }
 
-    fn write_auto_constitution_setup(&self, mut setup: ConstitutionSetup) -> Result<()> {
-        // Union distilled entries into the saved setup: user-typed priors must survive inference.
-        if let Ok(existing) = self.get_constitution_setup() {
-            setup.twin_name = existing.twin_name;
-            setup.twin_role = existing.twin_role;
-            setup.source_boundaries = existing.source_boundaries;
-            for (saved, distilled) in [
-                (existing.values, &mut setup.values),
-                (existing.tastes, &mut setup.tastes),
-                (existing.constraints, &mut setup.constraints),
-                (existing.somatic_cues, &mut setup.somatic_cues),
-                (existing.action_tendencies, &mut setup.action_tendencies),
-            ] {
-                let new_entries = std::mem::replace(distilled, saved);
-                distilled.extend(new_entries);
-            }
-        }
-        setup.twin_name = clean_optional_setup_entry(setup.twin_name);
-        setup.twin_role = clean_optional_setup_entry(setup.twin_role);
-        setup.source_boundaries = clean_setup_entries(setup.source_boundaries);
-        setup.values = clean_setup_entries(setup.values);
-        setup.tastes = clean_setup_entries(setup.tastes);
-        setup.constraints = clean_setup_entries(setup.constraints);
-        setup.somatic_cues = clean_setup_entries(setup.somatic_cues);
-        setup.action_tendencies = clean_setup_entries(setup.action_tendencies);
-        setup.updated_at = Some(Utc::now());
-        self.write_pretty_json(&self.setup_path, &setup)
-    }
-
     fn prune_stale_note_records(&mut self, current_note_ids: &HashSet<String>) -> Result<usize> {
         self.ensure_record_cache()?;
         let stale_ids = self
             .record_cache
             .values()
-            .filter(|record| record_is_vault_derived(record))
+            .filter(|record| {
+                record.promotion_state == PromotionState::Candidate
+                    && record_is_vault_derived(record)
+                    && !last_promotion_was_manual(record)
+            })
             .filter(|record| {
                 record
                     .metadata
@@ -1214,7 +1172,10 @@ impl TwinStore {
         let stale_items = self
             .list_constitution_items()?
             .into_iter()
-            .filter(constitution_item_is_vault_derived)
+            .filter(|item| {
+                item.status == ConstitutionStatus::Candidate
+                    && constitution_item_is_vault_derived(item)
+            })
             .filter(|item| {
                 item.evidence_refs
                     .iter()
@@ -1238,73 +1199,151 @@ impl TwinStore {
         Ok(stale_items.len())
     }
 
-    fn prune_stale_setup_constitution_items(&self, setup: &ConstitutionSetup) -> Result<usize> {
-        let setup_claims = constitution_setup_claims(setup);
-        let stale_items = self
-            .list_constitution_items()?
-            .into_iter()
-            .filter(|item| item.source.as_deref() == Some(AUTO_SETUP_SOURCE))
-            .filter(|item| !setup_claims.contains(item.claim.trim()))
-            .collect::<Vec<_>>();
-
-        for item in &stale_items {
-            let path = self.constitution_path.join(format!("{}.json", item.id));
-            if path.exists() {
-                std::fs::remove_file(&path).with_context(|| {
-                    format!(
-                        "Failed to remove stale setup Constitution item: {}",
-                        path.display()
-                    )
-                })?;
+    /// Ids of everything whose text must not leave the machine or reach a model: Private and
+    /// NoTrain records, items and gaps, every record or decision such an item or gap has its
+    /// text from, every copy of a private record, and records whose file is damaged, because
+    /// their state is unknown.
+    pub(super) fn private_ids(
+        &mut self,
+        items: &[ConstitutionItem],
+        gaps: &[ActionGap],
+    ) -> Result<HashSet<String>> {
+        self.ensure_record_cache()?;
+        let damaged_ids = self.damaged_record_ids()?;
+        // The text of a damaged record is known only from the items and gaps made from it.
+        let is_private = |status: &ConstitutionStatus, linked_record_ids: &[String]| {
+            constitution_status_is_private(status)
+                || linked_record_ids.iter().any(|id| damaged_ids.contains(id))
+        };
+        // Links alone are not enough: items and gaps from before equal records were linked
+        // name only the first one, and a newer record is linked at the next inference.
+        let mut private_texts = HashSet::new();
+        let mut ids = damaged_ids.clone();
+        for record in self.record_cache.values() {
+            if matches!(
+                record.promotion_state,
+                PromotionState::Private | PromotionState::NoTrain
+            ) {
+                ids.insert(record.id.clone());
+                private_texts.extend(copied_texts(&record.content));
             }
         }
+        for item in items {
+            if is_private(&item.status, &item.linked_record_ids) {
+                private_texts.insert(normalize_key_text(&item.claim));
+                ids.insert(item.id.clone());
+                ids.extend(item.linked_record_ids.iter().cloned());
+            }
+        }
+        let mut private_gaps = Vec::new();
+        for gap in gaps {
+            if is_private(&gap.status, &gap.linked_record_ids) {
+                private_texts.insert(action_gap_key(&gap.stated_value, &gap.revealed_behavior));
+                ids.insert(gap.id.clone());
+                ids.extend(gap.linked_record_ids.iter().cloned());
+                private_gaps.push(gap);
+            }
+        }
+        if !private_texts.is_empty() {
+            ids.extend(
+                self.record_cache
+                    .values()
+                    .filter(|record| !has_app_text(record))
+                    .filter(|record| {
+                        copied_texts(&record.content).any(|text| private_texts.contains(&text))
+                    })
+                    .map(|record| record.id.clone()),
+            );
+        }
+        let decisions = if private_gaps.is_empty() {
+            Vec::new()
+        } else {
+            self.list_decision_episodes()?
+        };
+        for gap in private_gaps {
+            let gap_key = action_gap_key(&gap.stated_value, &gap.revealed_behavior);
+            let cited_ids = gap
+                .evidence_refs
+                .iter()
+                .filter(|evidence| evidence.source_type.as_deref() == Some("decision"))
+                .filter_map(|evidence| evidence.source_id.clone())
+                .collect::<HashSet<_>>();
+            let questions = decisions
+                .iter()
+                .filter(|decision| cited_ids.contains(&decision.id))
+                .map(|decision| normalize_key_text(&decision.decision))
+                .collect::<HashSet<_>>();
+            // A gap names one of the decisions it stands for. "Yes" then "No" fits many others,
+            // so with so few words only those that repeat its question are copies.
+            let is_copy = |decision: &&DecisionEpisode| {
+                let Some((stated, revealed)) = decision_gap_claim(decision) else {
+                    return false;
+                };
+                let options = [&decision.initial_leaning, &decision.chosen_option];
+                let options = options.map(|option| option.as_deref().unwrap_or_default());
+                action_gap_key(&stated, &revealed) == gap_key
+                    && (questions.is_empty()
+                        || questions.contains(&normalize_key_text(&decision.decision))
+                        || count_terms(&options.join(" ")) >= 3)
+            };
+            let copies = decisions.iter().filter(is_copy);
+            ids.extend(copies.map(|decision| decision.id.clone()));
+            ids.extend(cited_ids);
+        }
 
-        Ok(stale_items.len())
+        let copies = linked_records(items, gaps)
+            .filter(|(_, linked_record_ids)| linked_record_ids.iter().any(|id| ids.contains(id)))
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        ids.extend(copies);
+        Ok(ids)
     }
 
-    pub fn select_constitution_context(
-        &self,
+    /// The private ids plus the Rejected records, the items and gaps copied from nothing else,
+    /// and the copies of retired records: the twin must not see these.
+    fn hidden_ids(
+        &mut self,
+        items: &[ConstitutionItem],
+        gaps: &[ActionGap],
+    ) -> Result<HashSet<String>> {
+        let mut ids = self.private_ids(items, gaps)?;
+        let rejected = self
+            .record_cache
+            .values()
+            .filter(|record| record.promotion_state == PromotionState::Rejected)
+            .map(|record| record.id.clone())
+            .collect::<HashSet<_>>();
+        ids.extend(
+            linked_records(items, gaps)
+                .filter(|(_, linked_record_ids)| {
+                    !linked_record_ids.is_empty()
+                        && linked_record_ids.iter().all(|id| rejected.contains(id))
+                })
+                .map(|(id, _)| id.clone()),
+        );
+        ids.extend(rejected);
+        let retired_copies = items.iter().filter(|item| self.is_retired_copy(item));
+        ids.extend(retired_copies.map(|item| item.id.clone()));
+        Ok(ids)
+    }
+
+    /// What one twin prompt can hold, from a single read of the items and gaps.
+    pub fn select_twin_context(
+        &mut self,
+        record_query: &str,
         query: &str,
-    ) -> Result<(Vec<ConstitutionItem>, Vec<ActionGap>)> {
-        let query_terms = lexical_terms(query);
-        let mut items = self
-            .list_constitution_items()?
-            .into_iter()
-            .filter(|item| constitution_context_allowed(&item.status))
-            .map(|item| (constitution_item_relevance(&item, &query_terms), item))
-            .filter(|(score, item)| *score > 0 || item.status == ConstitutionStatus::Active)
-            .collect::<Vec<_>>();
-        items.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| {
-                    b.1.priority
-                        .partial_cmp(&a.1.priority)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
-        });
-
-        let mut gaps = self
-            .list_action_gaps()?
-            .into_iter()
-            .filter(|gap| constitution_context_allowed(&gap.status))
-            .map(|gap| (action_gap_relevance(&gap, &query_terms), gap))
-            .filter(|(score, gap)| *score > 0 || gap.status == ConstitutionStatus::Active)
-            .collect::<Vec<_>>();
-        gaps.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| {
-                    b.1.confidence
-                        .partial_cmp(&a.1.confidence)
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                })
-                .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
-        });
-
-        Ok((
-            items.into_iter().take(8).map(|(_, item)| item).collect(),
-            gaps.into_iter().take(4).map(|(_, gap)| gap).collect(),
-        ))
+        exclude_episode_id: Option<&str>,
+        max_cases: usize,
+    ) -> Result<TwinContext> {
+        let items = self.list_constitution_items()?;
+        let gaps = self.list_action_gaps()?;
+        let hidden_ids = self.hidden_ids(&items, &gaps)?;
+        let (approved, candidates) = self.select_context_records(record_query, &hidden_ids);
+        let (items, gaps) =
+            select_constitution_context(items, gaps, &hidden_ids, query, exclude_episode_id);
+        let cases =
+            self.select_decision_cases(query, exclude_episode_id, max_cases, &hidden_ids)?;
+        Ok((approved, candidates, items, gaps, cases))
     }
 
     pub(super) fn constitution_file_path(&self, item_id: &str) -> PathBuf {
@@ -1339,27 +1378,54 @@ impl TwinStore {
         self.write_pretty_json(&path, gap)
     }
 
-    fn seed_constitution_setup_items(
+    /// Removes the principles seeded from lines the user has taken out of the setup form.
+    fn remove_dropped_setup_items(
         &self,
+        previous: &ConstitutionSetup,
+        setup: &ConstitutionSetup,
+    ) -> Result<()> {
+        let keys = |setup: &ConstitutionSetup| {
+            constitution_setup_groups(setup)
+                .into_iter()
+                .flat_map(|(dimension, entries)| {
+                    entries
+                        .iter()
+                        .map(move |entry| constitution_key(dimension, entry))
+                })
+                .collect::<HashSet<_>>()
+        };
+        let kept = keys(setup);
+        let previous = keys(previous);
+        for item in self.list_constitution_items()? {
+            let key = constitution_key(&item.dimension, &item.claim);
+            if item.source.as_deref() == Some("guided_setup")
+                && constitution_context_allowed(&item.status)
+                && previous.contains(&key)
+                && !kept.contains(&key)
+            {
+                let path = self.constitution_file_path(&item.id);
+                std::fs::remove_file(&path).with_context(|| {
+                    format!("Failed to remove setup principle: {}", path.display())
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    fn seed_constitution_setup_items(
+        &mut self,
         setup: &ConstitutionSetup,
         evidence_ref: EvidenceRef,
     ) -> Result<()> {
-        let existing_keys = self
-            .list_constitution_items()?
-            .into_iter()
+        let items = self.list_constitution_items()?;
+        let hidden_ids = self.hidden_ids(&items, &self.list_action_gaps()?)?;
+        let mut created_keys = items
+            .iter()
+            .filter(|item| blocks_same_text(&item.status, &item.id, &hidden_ids))
             .map(|item| constitution_key(&item.dimension, &item.claim))
             .collect::<HashSet<_>>();
-        let mut created_keys = existing_keys;
 
-        let groups: &[(&str, &[String])] = &[
-            ("values", &setup.values),
-            ("taste", &setup.tastes),
-            ("constraints", &setup.constraints),
-            ("somatic", &setup.somatic_cues),
-            ("action_tendency", &setup.action_tendencies),
-        ];
-
-        for (dimension, entries) in groups {
+        for (dimension, entries) in constitution_setup_groups(setup) {
             for entry in entries.iter().filter(|entry| !entry.trim().is_empty()) {
                 let claim = entry.trim().to_string();
                 let key = constitution_key(dimension, &claim);
@@ -1368,7 +1434,7 @@ impl TwinStore {
                 }
                 self.create_constitution_item(ConstitutionItemCreate {
                     claim,
-                    dimension: (*dimension).to_string(),
+                    dimension: dimension.to_string(),
                     scope: vec!["setup".to_string()],
                     priority: 0.9,
                     confidence: 0.9,
@@ -1386,457 +1452,4 @@ impl TwinStore {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::models::note::{Note, NoteStatus};
-    use crate::models::twin::{PromotionState, UserRecordKind};
-    use tempfile::tempdir;
-
-    use crate::models::twin::ConstitutionStatus;
-    fn test_note(id: &str, title: &str, content: &str, source_type: Option<&str>) -> Note {
-        let now = Utc::now();
-        let mut properties = HashMap::new();
-        if let Some(source_type) = source_type {
-            properties.insert(
-                "source_type".to_string(),
-                Value::String(source_type.to_string()),
-            );
-        }
-        Note {
-            id: id.to_string(),
-            title: title.to_string(),
-            content: content.to_string(),
-            relative_path: format!("{}.md", id),
-            aliases: Vec::new(),
-            status: NoteStatus::Evidence,
-            tags: Vec::new(),
-            created_at: now,
-            updated_at: now,
-            schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
-            migration_source: None,
-            optimizer_managed: false,
-            wikilinks: Vec::new(),
-            parsed_links: Vec::new(),
-            properties,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn constitution_inference_uses_repeated_behavior_as_primary_evidence() {
-        let temp_dir = tempdir().expect("temp dir should be created");
-        let mut store = TwinStore::new(temp_dir.path().to_path_buf());
-
-        for index in 0..3 {
-            store
-                .append_trace_event(
-                    "session-1",
-                    TraceEventType::PromptSubmitted,
-                    serde_json::json!({
-                        "tile_id": format!("tile-{}", index),
-                        "prompt": "Please implement this with exact files, commands, and tests.",
-                        "models": ["openai/gpt-4o"],
-                    }),
-                )
-                .expect("trace event should append");
-        }
-
-        store
-            .run_twin_inference()
-            .expect("record inference should run");
-        let summary = store
-            .run_constitution_inference_with_notes(&[])
-            .expect("constitution inference should run");
-        let items = store
-            .list_constitution_items()
-            .expect("constitution should list");
-        let item = items
-            .iter()
-            .find(|item| item.claim.contains("concrete implementation details"))
-            .expect("behavior-derived constitution item should exist");
-
-        assert_eq!(summary.scanned_behavior_events, 3);
-        // AutoPromoted is machine-assigned, so the derived item awaits review.
-        assert_eq!(summary.auto_active_items, 0);
-        assert_eq!(item.status, ConstitutionStatus::Candidate);
-        assert_eq!(item.source.as_deref(), Some("behavior_inference"));
-        assert!(item
-            .evidence_refs
-            .iter()
-            .all(|evidence| evidence.source_type.as_deref() == Some("behavior")));
-    }
-
-    #[test]
-    fn interviewee_answers_become_research_findings_not_personal_constitution() {
-        let temp_dir = tempdir().expect("temp dir should be created");
-        let mut store = TwinStore::new(temp_dir.path().to_path_buf());
-        let notes = vec![test_note(
-            "interview-1",
-            "Interview: onboarding",
-            "### Message 1: User\n\nHow do you decide whether an AI workflow is useful?\n\n### Message 2: Interviewee\n\nI need to see a working demo before I trust the system.\n\n### Message 3: User\n\nCan you give a concrete example and compare it with your current workflow?",
-            Some("interview"),
-        )];
-
-        let summary = store
-            .run_constitution_inference_with_notes(&notes)
-            .expect("constitution inference should run");
-        let items = store
-            .list_constitution_items()
-            .expect("constitution should list");
-        let records = store.list_user_records().expect("records should list");
-
-        assert_eq!(summary.scanned_interviews, 1);
-        assert_eq!(summary.extracted_research_findings, 1);
-        assert!(items
-            .iter()
-            .any(|item| item.claim.contains("concrete examples")));
-        assert!(!items
-            .iter()
-            .any(|item| item.claim.contains("working demo before I trust")));
-        assert!(records.iter().any(|record| {
-            record.kind == UserRecordKind::Fact
-                && record.content.contains("working demo before I trust")
-                && record.metadata.get("source_type").and_then(Value::as_str)
-                    == Some("interview_answer")
-        }));
-    }
-
-    #[test]
-    fn unlabeled_interview_notes_import_but_do_not_extract() {
-        let temp_dir = tempdir().expect("temp dir should be created");
-        let mut store = TwinStore::new(temp_dir.path().to_path_buf());
-        let notes = vec![test_note(
-            "interview-2",
-            "Unlabeled interview",
-            "How do you decide whether an AI workflow is useful?\nI need a working demo.",
-            Some("interview"),
-        )];
-
-        let summary = store
-            .run_constitution_inference_with_notes(&notes)
-            .expect("constitution inference should run");
-
-        assert_eq!(summary.scanned_interviews, 1);
-        assert_eq!(summary.extracted_research_findings, 0);
-        assert_eq!(summary.skipped_domain_claims, 1);
-        assert!(store
-            .list_constitution_items()
-            .expect("constitution should list")
-            .is_empty());
-    }
-
-    #[test]
-    fn constitution_inference_prunes_stale_vault_derived_items_and_records() {
-        let temp_dir = tempdir().expect("temp dir should be created");
-        let mut store = TwinStore::new(temp_dir.path().to_path_buf());
-
-        store
-            .create_constitution_item(ConstitutionItemCreate {
-                claim: "Old note-backed claim".to_string(),
-                dimension: "reasoning".to_string(),
-                scope: vec!["note".to_string()],
-                priority: 0.58,
-                confidence: 0.58,
-                status: ConstitutionStatus::Candidate,
-                evidence_refs: vec![EvidenceRef {
-                    trace_id: "note-old-note".to_string(),
-                    event_id: "old-note".to_string(),
-                    session_id: "vault-note".to_string(),
-                    tile_id: None,
-                    model_id: None,
-                    note: Some("Old note".to_string()),
-                    source_type: Some("note".to_string()),
-                    source_id: Some("old-note".to_string()),
-                    source_label: Some("Vault note".to_string()),
-                    excerpt: Some("old evidence".to_string()),
-                    speaker_role: Some("user".to_string()),
-                }],
-                tensions: Vec::new(),
-                linked_record_ids: Vec::new(),
-                source: Some("note_inference".to_string()),
-            })
-            .expect("old constitution item should be created");
-        store
-            .create_user_record(UserRecordCreate {
-                kind: UserRecordKind::Fact,
-                content: "Interview finding: old vault finding".to_string(),
-                origin: RecordOrigin::Inferred,
-                evidence_refs: Vec::new(),
-                confidence: 0.66,
-                promotion_state: Some(PromotionState::Candidate),
-                valid_from: None,
-                valid_until: None,
-                links: Vec::new(),
-                metadata: HashMap::from([
-                    ("source_type".to_string(), json!("interview_answer")),
-                    ("source_note_id".to_string(), json!("old-note")),
-                ]),
-            })
-            .expect("old record should be created");
-        store
-            .create_constitution_item(ConstitutionItemCreate {
-                claim: "Old auto setup claim".to_string(),
-                dimension: "values".to_string(),
-                scope: vec!["setup".to_string()],
-                priority: 0.9,
-                confidence: 0.9,
-                status: ConstitutionStatus::Active,
-                evidence_refs: Vec::new(),
-                tensions: Vec::new(),
-                linked_record_ids: Vec::new(),
-                source: Some(AUTO_SETUP_SOURCE.to_string()),
-            })
-            .expect("old setup constitution item should be created");
-
-        let current_notes = vec![test_note(
-            "current-interview",
-            "Current interview",
-            "### Message 1: User\n\nCan you give a concrete example of how you make tradeoffs?\n\n### Message 2: Interviewee\n\nI compare impact and risk before deciding.",
-            Some("interview"),
-        )];
-        let summary = store
-            .run_constitution_inference_with_notes(&current_notes)
-            .expect("constitution inference should run");
-
-        assert_eq!(summary.pruned_stale_constitution_items, 2);
-        assert_eq!(summary.pruned_stale_records, 1);
-        assert!(store
-            .list_constitution_items()
-            .expect("constitution should list")
-            .iter()
-            .all(|item| !item.claim.contains("Old note-backed claim")
-                && !item.claim.contains("Old auto setup claim")));
-        assert!(store
-            .list_user_records()
-            .expect("records should list")
-            .iter()
-            .all(|record| !record.content.contains("old vault finding")));
-    }
-
-    #[test]
-    fn constitution_inference_rewrites_setup_from_current_interview_questions() {
-        let temp_dir = tempdir().expect("temp dir should be created");
-        let mut store = TwinStore::new(temp_dir.path().to_path_buf());
-        let notes = vec![test_note(
-            "interview-setup",
-            "Interview: strategy",
-            "### Message 1: User\n\nWhat are some personal values or cultural values that drive your decisions?\n\n### Message 2: Interviewee\n\nI want work to make something better and different.\n\n### Message 3: User\n\nCan you walk us through a concrete example and how you balance innovation and stability?",
-            Some("interview"),
-        )];
-
-        let summary = store
-            .run_constitution_inference_with_notes(&notes)
-            .expect("constitution inference should run");
-        let setup = store
-            .get_constitution_setup()
-            .expect("setup should load after inference");
-
-        assert!(summary.updated_setup_entries >= 4);
-        assert!(setup
-            .values
-            .iter()
-            .any(|entry| entry.contains("values and cultural assumptions")));
-        assert!(setup
-            .tastes
-            .iter()
-            .any(|entry| entry.contains("concrete walkthroughs")));
-        assert!(setup
-            .constraints
-            .iter()
-            .any(|entry| entry.contains("interviewee answers as research evidence")));
-        assert!(setup
-            .action_tendencies
-            .iter()
-            .any(|entry| entry.contains("follow-up questions")));
-    }
-
-    #[test]
-    fn constitution_setup_accepts_legacy_json_without_identity() {
-        let setup: ConstitutionSetup = serde_json::from_str(
-            r#"{
-                "values": ["evidence-backed work"],
-                "tastes": ["clean UX"],
-                "constraints": [],
-                "somatic_cues": [],
-                "action_tendencies": []
-            }"#,
-        )
-        .expect("legacy setup should parse");
-
-        assert_eq!(setup.twin_name, None);
-        assert_eq!(setup.twin_role, None);
-        assert!(setup.source_boundaries.is_empty());
-        assert_eq!(setup.values, vec!["evidence-backed work"]);
-    }
-
-    #[test]
-    fn save_constitution_setup_trims_identity_fields() {
-        let temp_dir = tempdir().expect("temp dir should be created");
-        let mut store = TwinStore::new(temp_dir.path().to_path_buf());
-
-        let saved = store
-            .save_constitution_setup(ConstitutionSetup {
-                twin_name: Some("  Alex Chen  ".to_string()),
-                twin_role: Some("  founder deciding from product evidence  ".to_string()),
-                source_boundaries: vec![
-                    "  Use reviewed notes only.  ".to_string(),
-                    "".to_string(),
-                    " Uploaded interviews define domain context. ".to_string(),
-                ],
-                values: vec![" evidence-backed work ".to_string()],
-                ..ConstitutionSetup::default()
-            })
-            .expect("setup should save");
-
-        assert_eq!(saved.twin_name.as_deref(), Some("Alex Chen"));
-        assert_eq!(
-            saved.twin_role.as_deref(),
-            Some("founder deciding from product evidence")
-        );
-        assert_eq!(
-            saved.source_boundaries,
-            vec![
-                "Use reviewed notes only.".to_string(),
-                "Uploaded interviews define domain context.".to_string()
-            ]
-        );
-        assert_eq!(saved.values, vec!["evidence-backed work"]);
-    }
-
-    #[test]
-    fn constitution_inference_preserves_configured_identity() {
-        let temp_dir = tempdir().expect("temp dir should be created");
-        let mut store = TwinStore::new(temp_dir.path().to_path_buf());
-        store
-            .save_constitution_setup(ConstitutionSetup {
-                twin_name: Some("Alex Chen".to_string()),
-                twin_role: Some("founder deciding from product evidence".to_string()),
-                source_boundaries: vec!["Use reviewed notes only.".to_string()],
-                values: vec!["evidence-backed work".to_string()],
-                ..ConstitutionSetup::default()
-            })
-            .expect("identity setup should save");
-
-        let notes = vec![test_note(
-            "interview-setup",
-            "Interview: strategy",
-            "### Message 1: User\n\nCan you walk us through a concrete example and how you balance innovation and stability?",
-            Some("interview"),
-        )];
-        store
-            .run_constitution_inference_with_notes(&notes)
-            .expect("constitution inference should run");
-        let setup = store
-            .get_constitution_setup()
-            .expect("setup should load after inference");
-
-        assert_eq!(setup.twin_name.as_deref(), Some("Alex Chen"));
-        assert_eq!(
-            setup.twin_role.as_deref(),
-            Some("founder deciding from product evidence")
-        );
-        assert_eq!(
-            setup.source_boundaries,
-            vec!["Use reviewed notes only.".to_string()]
-        );
-    }
-
-    #[test]
-    fn constitution_inference_preserves_user_setup_values_and_guided_items() {
-        let temp_dir = tempdir().expect("temp dir should be created");
-        let mut store = TwinStore::new(temp_dir.path().to_path_buf());
-        store
-            .save_constitution_setup(ConstitutionSetup {
-                values: vec!["Family before career moves".to_string()],
-                tastes: vec!["Plain-spoken writing".to_string()],
-                constraints: vec!["Never relocate abroad".to_string()],
-                somatic_cues: vec!["Tight chest means slow down".to_string()],
-                action_tendencies: vec!["Sleep on big decisions".to_string()],
-                ..ConstitutionSetup::default()
-            })
-            .expect("setup should save");
-
-        let notes = vec![test_note(
-            "interview-setup",
-            "Interview: strategy",
-            "### Message 1: User\n\nWhat are some personal values or cultural values that drive your decisions?\n\n### Message 2: Interviewee\n\nI want work to make something better.\n\n### Message 3: User\n\nCan you walk us through a concrete example and how you balance innovation and stability?",
-            Some("interview"),
-        )];
-        store
-            .run_constitution_inference_with_notes(&notes)
-            .expect("constitution inference should run");
-        store
-            .run_constitution_inference_with_notes(&[])
-            .expect("second inference should run");
-
-        let setup = store.get_constitution_setup().expect("setup should load");
-        assert!(setup
-            .values
-            .contains(&"Family before career moves".to_string()));
-        assert!(setup
-            .values
-            .iter()
-            .any(|entry| entry.contains("values and cultural assumptions")));
-        assert!(setup.tastes.contains(&"Plain-spoken writing".to_string()));
-        assert!(setup
-            .constraints
-            .contains(&"Never relocate abroad".to_string()));
-        assert!(setup
-            .somatic_cues
-            .contains(&"Tight chest means slow down".to_string()));
-        assert!(setup
-            .action_tendencies
-            .contains(&"Sleep on big decisions".to_string()));
-
-        let guided = store
-            .list_constitution_items()
-            .expect("constitution should list")
-            .into_iter()
-            .filter(|item| item.source.as_deref() == Some("guided_setup"))
-            .count();
-        assert_eq!(guided, 5);
-    }
-
-    #[test]
-    fn auto_promoted_records_become_candidate_constitution_items() {
-        let mut record = UserRecord {
-            id: "r1".to_string(),
-            kind: UserRecordKind::Preference,
-            content: "Prefers exact commands".to_string(),
-            evidence_refs: vec![
-                EvidenceRef {
-                    trace_id: "t".to_string(),
-                    event_id: "e".to_string(),
-                    session_id: "s".to_string(),
-                    tile_id: None,
-                    model_id: None,
-                    note: None,
-                    source_type: None,
-                    source_id: None,
-                    source_label: None,
-                    excerpt: None,
-                    speaker_role: None,
-                };
-                AUTO_PROMOTE_SUPPORT_COUNT
-            ],
-            confidence: 0.9,
-            origin: RecordOrigin::Inferred,
-            promotion_state: PromotionState::AutoPromoted,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            valid_from: None,
-            valid_until: None,
-            links: Vec::new(),
-            metadata: HashMap::new(),
-        };
-        assert_eq!(
-            constitution_status_from_record(&record),
-            ConstitutionStatus::Candidate
-        );
-        record.promotion_state = PromotionState::Endorsed;
-        assert_eq!(
-            constitution_status_from_record(&record),
-            ConstitutionStatus::Active
-        );
-    }
-}
+mod tests;

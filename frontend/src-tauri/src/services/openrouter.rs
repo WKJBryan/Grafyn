@@ -8,10 +8,17 @@ use std::time::Duration;
 
 const OPENROUTER_API_URL: &str = "https://openrouter.ai/api/v1";
 
+/// Room for thinking, on top of the answer's own limit.
+const THINKING_TOKENS: u32 = 4000;
+
+/// Long enough for a slow model to fill `THINKING_TOKENS`.
+const CHAT_TIMEOUT: Duration = Duration::from_secs(120);
+
 /// Service for interacting with OpenRouter API
 #[derive(Debug, Clone)]
 pub struct OpenRouterService {
     client: Client,
+    base_url: String,
     api_key: String,
 }
 
@@ -19,6 +26,14 @@ pub struct OpenRouterService {
 pub struct StreamUpdate {
     pub content: String,
     pub cost_usd: Option<f64>,
+}
+
+/// A finished non-streaming answer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ChatCompletion {
+    pub content: String,
+    /// The effort OpenRouter accepted. `None` when no reasoning field was sent.
+    pub reasoning_effort: Option<String>,
 }
 
 /// Inputs for one OpenRouter chat completion.
@@ -30,6 +45,7 @@ pub struct OpenRouterChatRequest<'a> {
     pub messages: Vec<ChatMessage>,
     pub system_prompt: Option<&'a str>,
     pub temperature: Option<f64>,
+    /// Limit for the answer. `chat` adds room for thinking, unless it is off.
     pub max_tokens: Option<u32>,
     pub reasoning_effort: Option<&'a str>,
     pub web_search: bool,
@@ -43,28 +59,22 @@ impl OpenRouterService {
                 .connect_timeout(Duration::from_secs(10))
                 .build()
                 .unwrap_or_else(|_| Client::new()),
+            base_url: OPENROUTER_API_URL.to_string(),
             api_key,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_base_url(base_url: String) -> Self {
+        Self {
+            base_url,
+            ..Self::new("key".to_string())
         }
     }
 
     /// Update the API key (called when user updates settings)
     pub fn set_api_key(&mut self, api_key: String) {
         self.api_key = api_key;
-    }
-
-    /// Get the current API key (masked for display)
-    pub fn get_api_key_masked(&self) -> Option<String> {
-        if self.api_key.is_empty() {
-            None
-        } else if self.api_key.len() <= 8 {
-            Some("****".to_string())
-        } else {
-            Some(format!(
-                "{}...{}",
-                &self.api_key[..4],
-                &self.api_key[self.api_key.len() - 4..]
-            ))
-        }
     }
 
     /// Check if the service is configured
@@ -80,7 +90,7 @@ impl OpenRouterService {
 
         let response = self
             .client
-            .get(format!("{}/models", OPENROUTER_API_URL))
+            .get(format!("{}/models", self.base_url))
             .header("Authorization", format!("Bearer {}", self.api_key))
             .timeout(Duration::from_secs(15))
             .send()
@@ -115,75 +125,86 @@ impl OpenRouterService {
         Ok(models)
     }
 
-    /// Send a chat completion request (non-streaming)
-    pub async fn chat(&self, request: OpenRouterChatRequest<'_>) -> Result<String> {
-        let OpenRouterChatRequest {
-            model,
-            messages,
-            system_prompt,
-            temperature,
-            max_tokens,
-            reasoning_effort,
-            web_search,
-            web_search_max_results,
-        } = request;
+    fn post_chat(&self, body: &ChatRequest) -> reqwest::RequestBuilder {
+        self.client
+            .post(format!("{}/chat/completions", self.base_url))
+            .header("Authorization", format!("Bearer {}", self.api_key))
+            .header("HTTP-Referer", "https://grafyn.app")
+            .header("X-Title", "Grafyn")
+            .json(body)
+    }
 
+    /// Send a chat completion request (non-streaming)
+    pub async fn chat(&self, request: OpenRouterChatRequest<'_>) -> Result<ChatCompletion> {
         if !self.is_configured() {
             return Err(anyhow::anyhow!("OpenRouter API key not configured"));
         }
 
-        let mut all_messages = Vec::new();
+        let efforts = match request.reasoning_effort {
+            // Models that always think refuse "none", and some take no effort at all.
+            Some("none") => vec![Some("none"), Some("low"), None],
+            // Some thinking models have no "medium".
+            Some("medium") => vec![Some("medium"), Some("high")],
+            effort => vec![effort],
+        };
+        let answer_tokens = request.max_tokens;
+        let mut body = build_chat_request(request, false, None);
+        let mut refusals: Vec<String> = Vec::new();
 
-        if let Some(system) = system_prompt {
-            all_messages.push(ChatMessage {
-                role: "system".to_string(),
-                content: system.to_string(),
+        for effort in efforts {
+            body.reasoning = build_reasoning(effort, false);
+            body.max_tokens = match effort {
+                Some("none") => answer_tokens,
+                _ => answer_tokens.map(|tokens| tokens + THINKING_TOKENS),
+            };
+            let response = self
+                .post_chat(&body)
+                .timeout(CHAT_TIMEOUT)
+                .send()
+                .await
+                .context("Failed to send chat request")?;
+
+            let status = response.status();
+            if !status.is_success() {
+                let error_text = response.text().await.unwrap_or_default();
+                if status == reqwest::StatusCode::BAD_REQUEST {
+                    // Any of them can be about the effort only, so all are reported.
+                    if !refusals.contains(&error_text) {
+                        refusals.push(error_text);
+                    }
+                    continue;
+                }
+                return Err(anyhow::anyhow!("OpenRouter API error: {}", error_text));
+            }
+
+            let chat_response: ChatResponse = response
+                .json()
+                .await
+                .context("Failed to parse chat response")?;
+            let choice = chat_response
+                .choices
+                .into_iter()
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("No response from model"))?;
+            let content = choice.message.content.unwrap_or_default();
+            // An Err, so a sealed prediction is marked failed, not sealed blank or cut off.
+            if content.trim().is_empty() {
+                return Err(anyhow::anyhow!("Model returned an empty answer"));
+            }
+            if let Some(reason @ ("length" | "content_filter" | "error")) =
+                choice.finish_reason.as_deref()
+            {
+                return Err(anyhow::anyhow!("Model answer was cut off ({reason})"));
+            }
+            return Ok(ChatCompletion {
+                content,
+                reasoning_effort: body.reasoning.map(|reasoning| reasoning.effort),
             });
         }
-
-        all_messages.extend(messages);
-
-        let plugins = build_web_plugins(web_search, web_search_max_results);
-        let reasoning = build_reasoning(reasoning_effort);
-
-        let request = ChatRequest {
-            model: model.to_string(),
-            messages: all_messages,
-            stream: Some(false),
-            temperature,
-            max_tokens,
-            reasoning,
-            plugins,
-            session_id: None,
-        };
-
-        let response = self
-            .client
-            .post(format!("{}/chat/completions", OPENROUTER_API_URL))
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("HTTP-Referer", "https://grafyn.app")
-            .header("X-Title", "Grafyn")
-            .json(&request)
-            .timeout(Duration::from_secs(60))
-            .send()
-            .await
-            .context("Failed to send chat request")?;
-
-        if !response.status().is_success() {
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(anyhow::anyhow!("OpenRouter API error: {}", error_text));
-        }
-
-        let chat_response: ChatResponse = response
-            .json()
-            .await
-            .context("Failed to parse chat response")?;
-
-        chat_response
-            .choices
-            .first()
-            .map(|c| c.message.content.clone())
-            .ok_or_else(|| anyhow::anyhow!("No response from model"))
+        Err(anyhow::anyhow!(
+            "OpenRouter API error: {}",
+            refusals.join("; ")
+        ))
     }
 
     /// Send a streaming chat completion request
@@ -192,53 +213,12 @@ impl OpenRouterService {
         request: OpenRouterChatRequest<'_>,
         session_id: Option<&str>,
     ) -> Result<impl futures::Stream<Item = Result<StreamUpdate>>> {
-        let OpenRouterChatRequest {
-            model,
-            messages,
-            system_prompt,
-            temperature,
-            max_tokens,
-            reasoning_effort,
-            web_search,
-            web_search_max_results,
-        } = request;
-
         if !self.is_configured() {
             return Err(anyhow::anyhow!("OpenRouter API key not configured"));
         }
 
-        let mut all_messages = Vec::new();
-
-        if let Some(system) = system_prompt {
-            all_messages.push(ChatMessage {
-                role: "system".to_string(),
-                content: system.to_string(),
-            });
-        }
-
-        all_messages.extend(messages);
-
-        let plugins = build_web_plugins(web_search, web_search_max_results);
-        let reasoning = build_reasoning(reasoning_effort);
-
-        let request = ChatRequest {
-            model: model.to_string(),
-            messages: all_messages,
-            stream: Some(true),
-            temperature,
-            max_tokens,
-            reasoning,
-            plugins,
-            session_id: session_id.map(str::to_string),
-        };
-
         let response = self
-            .client
-            .post(format!("{}/chat/completions", OPENROUTER_API_URL))
-            .header("Authorization", format!("Bearer {}", self.api_key))
-            .header("HTTP-Referer", "https://grafyn.app")
-            .header("X-Title", "Grafyn")
-            .json(&request)
+            .post_chat(&build_chat_request(request, true, session_id))
             .send()
             .await
             .context("Failed to send streaming chat request")?;
@@ -306,6 +286,32 @@ impl OpenRouterService {
     }
 }
 
+fn build_chat_request(
+    request: OpenRouterChatRequest<'_>,
+    stream: bool,
+    session_id: Option<&str>,
+) -> ChatRequest {
+    let mut messages = Vec::new();
+    if let Some(system) = request.system_prompt {
+        messages.push(ChatMessage {
+            role: "system".to_string(),
+            content: system.to_string(),
+        });
+    }
+    messages.extend(request.messages);
+
+    ChatRequest {
+        model: request.model.to_string(),
+        messages,
+        stream: Some(stream),
+        temperature: request.temperature,
+        max_tokens: request.max_tokens,
+        reasoning: build_reasoning(request.reasoning_effort, stream),
+        plugins: build_web_plugins(request.web_search, request.web_search_max_results),
+        session_id: session_id.map(str::to_string),
+    }
+}
+
 fn build_web_plugins(web_search: bool, web_search_max_results: u32) -> Option<Vec<WebPlugin>> {
     if !web_search {
         return None;
@@ -317,9 +323,11 @@ fn build_web_plugins(web_search: bool, web_search_max_results: u32) -> Option<Ve
     }])
 }
 
-fn build_reasoning(reasoning_effort: Option<&str>) -> Option<ReasoningRequest> {
+fn build_reasoning(reasoning_effort: Option<&str>, stream: bool) -> Option<ReasoningRequest> {
     match reasoning_effort {
-        Some(effort @ ("minimal" | "low" | "medium" | "high" | "xhigh")) => {
+        // On visible answers "none" means the model's default, not reasoning off.
+        Some("none") if stream => None,
+        Some(effort @ ("none" | "minimal" | "low" | "medium" | "high" | "xhigh")) => {
             Some(ReasoningRequest {
                 effort: effort.to_string(),
             })
@@ -331,12 +339,10 @@ fn build_reasoning(reasoning_effort: Option<&str>) -> Option<ReasoningRequest> {
 /// Parse SSE chunk to extract content.
 ///
 /// OpenRouter can emit a mid-stream error as a `data:` payload shaped like
-/// `{"error": {"message": ..., "code": ...}}` instead of the normal
-/// `StreamChunk` shape. That payload previously failed to parse as
-/// `StreamChunk` and was silently ignored, so a truncated response was
-/// classified as a normal `Completed` stream with no indication anything
-/// went wrong. Such payloads are now detected and surfaced as an `Err` so
-/// the caller can mark the response as errored instead.
+/// `{"error": {"message": ..., "code": ...}}`, with or without the normal
+/// `choices` beside it. The error is checked first, because a payload with
+/// both also parses as an empty `StreamChunk` and the truncated response
+/// would count as completed.
 fn parse_sse_chunk(chunk: &str) -> Result<StreamUpdate> {
     let mut update = StreamUpdate { content: String::new(), cost_usd: None };
 
@@ -344,6 +350,14 @@ fn parse_sse_chunk(chunk: &str) -> Result<StreamUpdate> {
         if let Some(data) = line.strip_prefix("data: ") {
             if data == "[DONE]" {
                 continue;
+            }
+
+            if let Ok(error_payload) = serde_json::from_str::<StreamErrorPayload>(data) {
+                let message = error_payload
+                    .error
+                    .message
+                    .unwrap_or_else(|| "Unknown streaming error".to_string());
+                return Err(anyhow::anyhow!("OpenRouter stream error: {}", message));
             }
 
             if let Ok(parsed) = serde_json::from_str::<StreamChunk>(data) {
@@ -355,15 +369,6 @@ fn parse_sse_chunk(chunk: &str) -> Result<StreamUpdate> {
                 if let Some(usage) = parsed.usage {
                     update.cost_usd = usage.cost;
                 }
-                continue;
-            }
-
-            if let Ok(error_payload) = serde_json::from_str::<StreamErrorPayload>(data) {
-                let message = error_payload
-                    .error
-                    .message
-                    .unwrap_or_else(|| "Unknown streaming error".to_string());
-                return Err(anyhow::anyhow!("OpenRouter stream error: {}", message));
             }
         }
     }
@@ -371,7 +376,21 @@ fn parse_sse_chunk(chunk: &str) -> Result<StreamUpdate> {
     Ok(update)
 }
 
-/// Extract provider name from model ID (e.g., "openai/gpt-4" -> "OpenAI")
+/// OpenRouter ids are `provider/model`, some with a variant. An Ollama id with a
+/// slash starts with a registry host (`hf.co/...`) or ends in a tag (`user/model:8b`).
+pub fn is_openrouter_model_id(id: &str) -> bool {
+    const VARIANTS: [&str; 8] = [
+        "beta", "exacto", "extended", "floor", "free", "nitro", "online", "thinking",
+    ];
+    id.split_once('/').is_some_and(|(provider, model)| {
+        !provider.contains('.')
+            && model
+                .rsplit_once(':')
+                .is_none_or(|(_, variant)| VARIANTS.contains(&variant))
+    })
+}
+
+/// Extract provider name from model ID (e.g., "openai/gpt-4" -> "Openai")
 fn extract_provider(model_id: &str) -> String {
     model_id
         .split('/')
@@ -407,27 +426,35 @@ fn get_default_models() -> Vec<AvailableModel> {
             pricing: None,
         },
         AvailableModel {
-            id: "anthropic/claude-3.5-sonnet".to_string(),
-            name: "Claude 3.5 Sonnet".to_string(),
+            id: "mistralai/mistral-5-flash".to_string(),
+            name: "Mistral 5 Flash".to_string(),
+            provider: "Mistral".to_string(),
+            description: Some("Fast and affordable Mistral model".to_string()),
+            context_length: Some(1048576),
+            pricing: None,
+        },
+        AvailableModel {
+            id: "anthropic/claude-haiku-4.5".to_string(),
+            name: "Claude Haiku 4.5".to_string(),
             provider: "Anthropic".to_string(),
-            description: Some("Balanced performance and speed".to_string()),
+            description: Some("Fast and affordable Claude model".to_string()),
             context_length: Some(200000),
             pricing: None,
         },
         AvailableModel {
-            id: "anthropic/claude-3-opus".to_string(),
-            name: "Claude 3 Opus".to_string(),
+            id: "anthropic/claude-opus-5.6".to_string(),
+            name: "Claude Opus 5.6".to_string(),
             provider: "Anthropic".to_string(),
-            description: Some("Most capable Claude model".to_string()),
-            context_length: Some(200000),
-            pricing: None,
-        },
-        AvailableModel {
-            id: "google/gemini-pro-1.5".to_string(),
-            name: "Gemini Pro 1.5".to_string(),
-            provider: "Google".to_string(),
-            description: Some("Google's latest model".to_string()),
+            description: Some("Flagship Claude model".to_string()),
             context_length: Some(1000000),
+            pricing: None,
+        },
+        AvailableModel {
+            id: "google/gemini-3.8-flash".to_string(),
+            name: "Gemini 3.8 Flash".to_string(),
+            provider: "Google".to_string(),
+            description: Some("Fast Google model".to_string()),
+            context_length: Some(1048576),
             pricing: None,
         },
         AvailableModel {
@@ -486,7 +513,14 @@ struct ChatResponse {
 
 #[derive(Debug, Deserialize)]
 struct ChatChoice {
-    message: ChatMessage,
+    message: ChatAnswer,
+    finish_reason: Option<String>,
+}
+
+/// `content` is null when a model spends all its tokens on reasoning.
+#[derive(Debug, Deserialize)]
+struct ChatAnswer {
+    content: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -548,9 +582,162 @@ struct PricingInfo {
     completion: String,
 }
 
+/// Canned local HTTP server for provider tests.
+#[cfg(test)]
+pub(crate) mod test_http {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    /// Answer one connection per `(status, body)` reply. Returns the base URL
+    /// and a handle that joins to the request bodies received.
+    pub(crate) fn serve(
+        replies: Vec<(u16, &'static str)>,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (status, body) in replies {
+                let mut stream = BufReader::new(listener.accept().unwrap().0);
+                let mut length = 0;
+                loop {
+                    let mut line = String::new();
+                    stream.read_line(&mut line).unwrap();
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut request = vec![0; length];
+                stream.read_exact(&mut request).unwrap();
+                requests.push(String::from_utf8(request).unwrap());
+                write!(
+                    stream.get_mut(),
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+            requests
+        });
+        (url, handle)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    fn request_with_effort(effort: &str) -> OpenRouterChatRequest<'_> {
+        OpenRouterChatRequest {
+            model: "openai/gpt-5",
+            messages: Vec::new(),
+            system_prompt: None,
+            temperature: None,
+            max_tokens: Some(600),
+            reasoning_effort: Some(effort),
+            web_search: false,
+            web_search_max_results: 0,
+        }
+    }
+
+    #[test]
+    fn effort_none_is_sent_only_by_non_streaming_requests() {
+        let hidden =
+            serde_json::to_value(build_chat_request(request_with_effort("none"), false, None))
+                .unwrap();
+        let visible =
+            serde_json::to_value(build_chat_request(request_with_effort("none"), true, None))
+                .unwrap();
+
+        assert_eq!(hidden["reasoning"]["effort"], "none");
+        assert!(visible.get("reasoning").is_none());
+    }
+
+    const REFUSED: (u16, &str) = (400, r#"{"error":{"message":"Reasoning is mandatory"}}"#);
+    const ANSWER: (u16, &str) = (
+        200,
+        r#"{"choices":[{"message":{"role":"assistant","content":"answer"}}]}"#,
+    );
+
+    /// Runs one `chat`. Returns the accepted effort and the effort and token
+    /// limit of every request sent.
+    async fn efforts_tried(
+        effort: &str,
+        replies: Vec<(u16, &'static str)>,
+    ) -> (Option<String>, Vec<serde_json::Value>) {
+        let (url, server) = test_http::serve(replies);
+        let service = OpenRouterService::with_base_url(url);
+        let completion = service.chat(request_with_effort(effort)).await.unwrap();
+        let sent = server.join().unwrap().into_iter().map(|body| {
+            let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+            json!([body["reasoning"]["effort"], body["max_tokens"]])
+        });
+        (completion.reasoning_effort, sent.collect())
+    }
+
+    #[tokio::test]
+    async fn a_model_that_always_thinks_gets_low_effort_and_room_to_think() {
+        let (effort, sent) = efforts_tried("none", vec![REFUSED, ANSWER]).await;
+        assert_eq!(effort.as_deref(), Some("low"));
+        assert_eq!(sent, [json!(["none", 600]), json!(["low", 4600])]);
+
+        let (effort, sent) = efforts_tried("none", vec![REFUSED, REFUSED, ANSWER]).await;
+        assert_eq!(effort, None);
+        assert_eq!(sent[2], json!([null, 4600]));
+
+        let (effort, sent) = efforts_tried("medium", vec![REFUSED, ANSWER]).await;
+        assert_eq!(effort.as_deref(), Some("high"));
+        assert_eq!(sent, [json!(["medium", 4600]), json!(["high", 4600])]);
+    }
+
+    #[tokio::test]
+    async fn chat_reports_every_refusal_but_only_a_later_failure_of_another_kind() {
+        let bad_model = vec![
+            (400, "no such model"),
+            (400, "bad effort"),
+            (400, "bad effort"),
+        ];
+        let too_long = vec![
+            (400, "reasoning is mandatory"),
+            (400, "too long"),
+            (400, "too long"),
+        ];
+        let rate_limited = vec![REFUSED, (429, "rate limited")];
+        for (replies, reported) in [
+            (bad_model, "no such model; bad effort"),
+            (too_long, "reasoning is mandatory; too long"),
+            (rate_limited, "rate limited"),
+        ] {
+            let (url, _server) = test_http::serve(replies);
+            let service = OpenRouterService::with_base_url(url);
+            let error = service.chat(request_with_effort("none")).await.unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("OpenRouter API error: {reported}")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_reports_the_effort_it_sent_and_rejects_null_content() {
+        let (url, _server) = test_http::serve(vec![
+            ANSWER,
+            (
+                200,
+                r#"{"choices":[{"message":{"role":"assistant","content":null}}]}"#,
+            ),
+        ]);
+        let service = OpenRouterService::with_base_url(url);
+
+        let completion = service.chat(request_with_effort("none")).await.unwrap();
+        let error = service.chat(request_with_effort("none")).await.unwrap_err();
+
+        assert_eq!(completion.reasoning_effort.as_deref(), Some("none"));
+        assert!(error.to_string().contains("empty answer"));
+    }
 
     #[test]
     fn chat_request_serializes_reasoning_effort_without_max_tokens() {
@@ -610,6 +797,19 @@ mod tests {
             "mid-stream error payload must surface as Err, not be silently dropped"
         );
         assert!(result.unwrap_err().to_string().contains("rate limited"));
+    }
+
+    #[test]
+    fn parse_sse_chunk_surfaces_error_that_also_carries_choices() {
+        let chunk = r#"data: {"error":{"code":"server_error","message":"Provider disconnected"},"choices":[{"index":0,"delta":{"content":""},"finish_reason":"error"}]}"#;
+        let error = parse_sse_chunk(chunk).unwrap_err();
+        assert!(error.to_string().contains("Provider disconnected"));
+    }
+
+    #[test]
+    fn parse_sse_chunk_keeps_content_when_error_is_null() {
+        let chunk = r#"data: {"error":null,"choices":[{"delta":{"content":"hello"}}]}"#;
+        assert_eq!(parse_sse_chunk(chunk).unwrap().content, "hello");
     }
 
     #[test]

@@ -60,6 +60,7 @@
           <button
             v-if="!isPinned(note.id)"
             class="pin-btn"
+            :disabled="saving"
             @click="pinNote(note)"
           >
             Pin
@@ -87,6 +88,7 @@
           <span class="pinned-title">{{ note.title }}</span>
           <button
             class="unpin-btn"
+            :disabled="saving"
             title="Unpin"
             @click="unpinNote(note.id)"
           >
@@ -113,13 +115,16 @@ import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import GIcon from '@/components/ui/GIcon.vue'
 import { search as searchApi, notes as notesApi } from '@/api/client'
 import { useCanvasStore } from '@/stores/canvas'
+import { useToast } from '@/composables/useToast'
 
 const canvasStore = useCanvasStore()
+const toast = useToast()
 
 const showPanel = ref(false)
 const searchQuery = ref('')
 const searchResults = ref([])
 const pinnedNotes = ref([])
+const saving = ref(false)
 let searchTimer = null
 let pinnedNotesSyncToken = 0
 
@@ -198,19 +203,27 @@ function handleSearch() {
   }, 250)
 }
 
-async function pinNote(note) {
-  const currentIds = canvasStore.currentSession?.pinned_note_ids || []
-  if (currentIds.includes(note.id)) return
-  const newIds = [...currentIds, note.id]
-  pinnedNotes.value.push({ id: note.id, title: note.title })
-  await canvasStore.updatePinnedNotes(newIds)
+async function savePinnedNotes(ids) {
+  saving.value = true
+  try {
+    await canvasStore.updatePinnedNotes(ids)
+  } catch (err) {
+    console.error('Failed to update pinned notes:', err)
+    toast.error(`Failed to save pinned notes: ${err.message || err}`)
+  } finally {
+    saving.value = false
+  }
 }
 
-async function unpinNote(noteId) {
+function pinNote(note) {
   const currentIds = canvasStore.currentSession?.pinned_note_ids || []
-  const newIds = currentIds.filter(id => id !== noteId)
-  pinnedNotes.value = pinnedNotes.value.filter(n => n.id !== noteId)
-  await canvasStore.updatePinnedNotes(newIds)
+  if (currentIds.includes(note.id)) return
+  return savePinnedNotes([...currentIds, note.id])
+}
+
+function unpinNote(noteId) {
+  const currentIds = canvasStore.currentSession?.pinned_note_ids || []
+  return savePinnedNotes(currentIds.filter(id => id !== noteId))
 }
 
 onBeforeUnmount(() => {

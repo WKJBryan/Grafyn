@@ -6,11 +6,13 @@ const {
   searchQuery,
   getNote,
   updatePinnedNotes,
+  toastError,
   canvasStore
 } = vi.hoisted(() => ({
   searchQuery: vi.fn(),
   getNote: vi.fn(),
   updatePinnedNotes: vi.fn().mockResolvedValue(),
+  toastError: vi.fn(),
   canvasStore: {
     hasSession: true,
     currentSession: {
@@ -28,6 +30,10 @@ vi.mock('@/api/client', () => ({
   notes: {
     get: getNote
   }
+}))
+
+vi.mock('@/composables/useToast', () => ({
+  useToast: () => ({ error: toastError })
 }))
 
 vi.mock('@/stores/canvas', () => ({
@@ -99,5 +105,30 @@ describe('PinnedNotesPanel', () => {
     expect(searchQuery).toHaveBeenCalledWith('third', { limit: 8 })
     expect(wrapper.text()).toContain('Third note')
     expect(wrapper.find('.pin-btn').exists()).toBe(true)
+  })
+
+  it('keeps the list as saved and says so when a change cannot be saved', async () => {
+    let failSave
+    updatePinnedNotes.mockImplementationOnce(() => new Promise((_resolve, reject) => { failSave = reject }))
+    const wrapper = mount(PinnedNotesPanel, {
+      global: {
+        stubs: {
+          GIcon: { template: '<span />' }
+        }
+      }
+    })
+    await flushPromises()
+    await wrapper.find('button').trigger('click')
+
+    await wrapper.find('.unpin-btn').trigger('click')
+    expect(updatePinnedNotes).toHaveBeenCalledWith(['note-2'])
+    // A second change would start from the list that is still being saved over.
+    expect(wrapper.findAll('.unpin-btn').every(button => button.element.disabled)).toBe(true)
+    failSave('disk full')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('Pinned NOTE-1')
+    expect(toastError).toHaveBeenCalledWith(expect.stringContaining('disk full'))
+    expect(wrapper.find('.unpin-btn').element.disabled).toBe(false)
   })
 })

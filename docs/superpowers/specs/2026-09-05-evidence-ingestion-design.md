@@ -12,7 +12,7 @@ The first release establishes trustworthy ingestion. Better decision accuracy mu
 
 - The configured KingWang store contains 148 decision JSON files with no chosen options and no sealed predictions. `select_decision_cases` excludes these entries. Historical answers exist separately in the workbook.
 - The store has 37 active Constitution items, including 11 navigation claims beginning with `Previous:`, `Next:`, or `Part of:`. Some other claims describe the interviewer.
-- `services/twin/constitution.rs::distill_constitution_setup_from_notes` derives setup from interviewer questions. `constitution_claim_from_note` searches the whole note for a preference cue but excerpts the beginning, where imported navigation lives.
+- `services/twin/constitution.rs::distill_constitution_setup_from_notes` (removed since) derived setup from interviewer questions. `constitution_claim_from_note` searches the whole note for a preference cue but excerpts the beginning, where imported navigation lives.
 - Transcript import recognizes a fixed list of role labels. It puts the original speaker label in `ParsedMessage.model`; no stable person attribution is carried through the evidence pipeline.
 - Document import generates section/index notes with Previous/Next/Part-of links. `topic_hub.rs::build_graph_cluster_adjacency` gives all parsed links weight 5, including structural navigation. `document` and `interview` are absent from `is_structural_tag`.
 - Desktop import writes notes and synchronizes indexes but does not populate a verified decision-case library. MCP has a separate import orchestration path.

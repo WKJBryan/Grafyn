@@ -34,10 +34,6 @@ pub struct UserSettings {
     #[serde(default = "default_theme")]
     pub theme: String,
 
-    /// Whether MCP sidecar is enabled
-    #[serde(default)]
-    pub mcp_enabled: bool,
-
     /// LLM model for distillation & link discovery (OpenRouter model ID)
     #[serde(default = "default_llm_model")]
     pub llm_model: String,
@@ -67,17 +63,6 @@ pub struct UserSettings {
     #[serde(default = "default_background_link_discovery_enabled")]
     pub background_link_discovery_enabled: bool,
 
-    /// Whether background discovery may use LLM reranking for high-priority notes
-    #[serde(default)]
-    pub background_link_discovery_llm_enabled: bool,
-
-
-
-
-
-
-
-
     /// Saved model presets for canvas prompts
     #[serde(default = "default_canvas_model_presets")]
     pub canvas_model_presets: Vec<CanvasModelPreset>,
@@ -92,7 +77,7 @@ fn default_theme() -> String {
 }
 
 pub fn default_llm_model() -> String {
-    "anthropic/claude-3.5-haiku".to_string()
+    "mistralai/mistral-5-flash".to_string()
 }
 
 fn default_twin_llm_provider() -> String {
@@ -126,7 +111,6 @@ impl Default for UserSettings {
             openrouter_api_key: None,
             setup_completed: false,
             theme: default_theme(),
-            mcp_enabled: false,
             llm_model: default_llm_model(),
             twin_llm_provider: default_twin_llm_provider(),
             ollama_base_url: default_ollama_base_url(),
@@ -134,7 +118,6 @@ impl Default for UserSettings {
             smart_web_search: true,
             twin_shadow_predictions_enabled: false,
             background_link_discovery_enabled: default_background_link_discovery_enabled(),
-            background_link_discovery_llm_enabled: false,
             canvas_model_presets: default_canvas_model_presets(),
             canvas_compact_token_threshold: default_canvas_compact_token_threshold(),
         }
@@ -206,7 +189,6 @@ pub struct SettingsUpdate {
     pub openrouter_api_key: Option<String>,
     pub setup_completed: Option<bool>,
     pub theme: Option<String>,
-    pub mcp_enabled: Option<bool>,
     pub llm_model: Option<String>,
     pub twin_llm_provider: Option<String>,
     pub ollama_base_url: Option<String>,
@@ -214,30 +196,18 @@ pub struct SettingsUpdate {
     pub smart_web_search: Option<bool>,
     pub twin_shadow_predictions_enabled: Option<bool>,
     pub background_link_discovery_enabled: Option<bool>,
-    pub background_link_discovery_llm_enabled: Option<bool>,
     pub canvas_model_presets: Option<Vec<CanvasModelPreset>>,
     pub canvas_compact_token_threshold: Option<usize>,
 }
 
 /// Response for settings status check
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct SettingsStatus {
     pub needs_setup: bool,
     pub has_vault_path: bool,
     pub has_openrouter_key: bool,
-    pub vault_path: Option<String>,
-    pub theme: String,
-    pub mcp_enabled: bool,
-    pub llm_model: String,
-    pub twin_llm_provider: String,
-    pub ollama_base_url: String,
-    pub ollama_model: String,
-    pub smart_web_search: bool,
-    pub twin_shadow_predictions_enabled: bool,
-    pub background_link_discovery_enabled: bool,
-    pub background_link_discovery_llm_enabled: bool,
-    pub canvas_model_presets: Vec<CanvasModelPreset>,
-    pub canvas_compact_token_threshold: usize,
+    #[serde(flatten)]
+    pub settings: UserSettings,
 }
 
 impl From<&UserSettings> for SettingsStatus {
@@ -246,19 +216,7 @@ impl From<&UserSettings> for SettingsStatus {
             needs_setup: settings.needs_setup(),
             has_vault_path: settings.vault_path.is_some(),
             has_openrouter_key: settings.has_openrouter_key(),
-            vault_path: settings.vault_path.clone(),
-            theme: settings.theme.clone(),
-            mcp_enabled: settings.mcp_enabled,
-            llm_model: settings.llm_model.clone(),
-            twin_llm_provider: settings.twin_llm_provider.clone(),
-            ollama_base_url: settings.ollama_base_url.clone(),
-            ollama_model: settings.ollama_model.clone(),
-            smart_web_search: settings.smart_web_search,
-            twin_shadow_predictions_enabled: settings.twin_shadow_predictions_enabled,
-            background_link_discovery_enabled: settings.background_link_discovery_enabled,
-            background_link_discovery_llm_enabled: settings.background_link_discovery_llm_enabled,
-            canvas_model_presets: settings.canvas_model_presets.clone(),
-            canvas_compact_token_threshold: settings.canvas_compact_token_threshold,
+            settings: settings.clone(),
         }
     }
 }
@@ -275,7 +233,6 @@ mod tests {
         assert_eq!(settings.ollama_base_url, "http://localhost:11434");
         assert!(settings.ollama_model.is_empty());
         assert!(settings.background_link_discovery_enabled);
-        assert!(!settings.background_link_discovery_llm_enabled);
         assert_eq!(settings.canvas_compact_token_threshold, 32_000);
         assert!(!settings.twin_shadow_predictions_enabled);
     }
@@ -320,7 +277,6 @@ mod tests {
         assert!(settings.canvas_model_presets.is_empty());
         assert_eq!(settings.llm_model, "openai/gpt-4o");
         assert!(settings.background_link_discovery_enabled);
-        assert!(!settings.background_link_discovery_llm_enabled);
         assert_eq!(settings.twin_llm_provider, "openrouter");
         assert_eq!(settings.ollama_base_url, "http://localhost:11434");
         assert!(settings.ollama_model.is_empty());
@@ -328,16 +284,33 @@ mod tests {
     }
 
     #[test]
-    fn settings_with_removed_vault_optimizer_fields_still_deserialize() {
+    fn settings_status_lists_the_settings_without_the_api_key() {
+        let settings = UserSettings {
+            openrouter_api_key: Some("sk-secret".to_string()),
+            ..Default::default()
+        };
+        let status = serde_json::to_value(SettingsStatus::from(&settings)).unwrap();
+        assert_eq!(status["needs_setup"], true);
+        assert_eq!(status["has_openrouter_key"], true);
+        assert_eq!(status["smart_web_search"], true);
+        assert_eq!(status["twin_llm_provider"], "openrouter");
+        assert!(!status.to_string().contains("sk-secret"));
+    }
+
+    #[test]
+    fn settings_with_removed_fields_still_deserialize() {
         let json = r#"{
             "vault_path": "C:\\Vault",
             "setup_completed": true,
+            "mcp_enabled": true,
+            "background_link_discovery_llm_enabled": true,
             "background_vault_optimizer_enabled": true,
             "background_vault_optimizer_edit_mode": "sidecar_first",
             "vault_optimizer_program_path": "_grafyn/program.md"
         }"#;
         let settings: UserSettings =
             serde_json::from_str(json).expect("legacy settings should deserialize");
+        serde_json::from_str::<SettingsUpdate>(json).expect("legacy update should deserialize");
         assert_eq!(settings.vault_path.as_deref(), Some("C:\\Vault"));
     }
 

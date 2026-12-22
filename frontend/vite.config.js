@@ -23,17 +23,17 @@ export default defineConfig({
     // Tauri expects a fixed port
     strictPort: true,
   },
-  // Env variables starting with TAURI_ are exposed to Tauri's API
-  envPrefix: ['VITE_', 'TAURI_'],
+  // Not a bare TAURI_: that would also expose TAURI_SIGNING_PRIVATE_KEY to the bundle
+  envPrefix: ['VITE_', 'TAURI_ENV_'],
   build: {
     // Tauri uses Chromium on Windows and WebKit on macOS/Linux
-    target: process.env.TAURI_PLATFORM === 'windows' ? 'chrome105' : 'safari13',
+    target: process.env.TAURI_ENV_PLATFORM === 'windows' ? 'chrome105' : 'safari13',
     // Don't minify for debug builds. vite 8 bundles with Rolldown and keeps
     // esbuild out of the default tree, so use the built-in (oxc) minifier
     // rather than 'esbuild' (which would pull a still-flagged esbuild back in).
-    minify: !process.env.TAURI_DEBUG,
+    minify: !process.env.TAURI_ENV_DEBUG,
     // Produce sourcemaps for debug builds
-    sourcemap: !!process.env.TAURI_DEBUG,
+    sourcemap: !!process.env.TAURI_ENV_DEBUG,
     rollupOptions: {
       output: {
         // vite 8 bundles with Rolldown, which only accepts the function form of

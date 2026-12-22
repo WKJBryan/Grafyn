@@ -5,7 +5,10 @@ use crate::models::twin::{
     ActionGapCreate, ConstitutionItemCreate, ConstitutionStatus, DecisionEpisodeCreate,
     PrimitiveDecisionAssessment, RecordOrigin, ReflectionCardCreate, UserRecord,
 };
-use crate::models::twin::{TraceEvent, TraceEventType};
+#[cfg(test)]
+use crate::models::twin::TraceEventType;
+use crate::services::words::{distinct_words, is_filler, lone_characters, pieces};
+use anyhow::Result;
 #[cfg(test)]
 use chrono::Utc;
 use serde::de::DeserializeOwned;
@@ -33,11 +36,11 @@ pub(super) enum FileLoadOutcome<T> {
 }
 
 pub(super) fn load_json_file<T: DeserializeOwned>(path: &Path) -> FileLoadOutcome<T> {
-    let content = match std::fs::read_to_string(path) {
+    let content = match std::fs::read(path) {
         Ok(content) => content,
         Err(e) => return FileLoadOutcome::ReadFailed(anyhow::Error::new(e)),
     };
-    match serde_json::from_str::<T>(&content) {
+    match serde_json::from_slice::<T>(&content) {
         Ok(value) => FileLoadOutcome::Loaded(value),
         Err(e) => FileLoadOutcome::ParseFailed(anyhow::Error::new(e)),
     }
@@ -107,9 +110,24 @@ pub(super) fn load_or_quarantine<T: DeserializeOwned>(path: &Path, kind: &str) -
     }
 }
 
+/// Load a file the store has exactly one of. A missing or quarantined file gives the
+/// default. An unreadable one is an error: a default would look blank, and the next save
+/// would overwrite the user's data with it.
+pub(super) fn load_or_default<T: DeserializeOwned + Default>(path: &Path, kind: &str) -> Result<T> {
+    if path.exists() {
+        if let Some(value) = load_or_quarantine(path, kind) {
+            return Ok(value);
+        }
+        if path.exists() {
+            anyhow::bail!("Failed to read {} file: {}", kind, path.display());
+        }
+    }
+    Ok(T::default())
+}
+
 /// FNV-1a 64-bit: specified and toolchain-independent, unlike `DefaultHasher`.
 /// Detects accidental drift only; it is not adversarial integrity protection.
-pub(super) fn fnv1a64(key: &str) -> u64 {
+pub(crate) fn fnv1a64(key: &str) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in key.bytes() {
         hash ^= u64::from(byte);
@@ -127,7 +145,7 @@ pub(super) fn sealed_payload_hash(decision: &str, options: &[String]) -> String 
     )
 }
 
-pub(super) fn lexical_terms(text: &str) -> HashSet<String> {
+fn lexical_term(word: &str) -> Option<String> {
     const STOPWORDS: &[&str] = &[
         "a", "an", "and", "are", "as", "at", "be", "by", "can", "do", "for", "from", "how", "i",
         "if", "in", "into", "is", "it", "its", "me", "my", "of", "on", "or", "our", "so", "that",
@@ -135,50 +153,35 @@ pub(super) fn lexical_terms(text: &str) -> HashSet<String> {
         "which", "who", "why", "with", "would", "you", "your",
     ];
 
-    text.split(|ch: char| !ch.is_alphanumeric())
-        .filter_map(|token| {
-            let token = token.trim().to_lowercase();
-            if token.len() < 3 || STOPWORDS.contains(&token.as_str()) {
-                None
-            } else {
-                Some(token)
-            }
-        })
+    let term = word.to_lowercase();
+    (term.len() >= 3 && !STOPWORDS.contains(&term.as_str())).then_some(term)
+}
+
+pub(super) fn lexical_terms(text: &str) -> HashSet<String> {
+    pieces(text)
+        .filter(|word| !is_filler(word))
+        .filter_map(lexical_term)
         .collect()
 }
 
-pub(super) fn evidence_note(event: &TraceEvent) -> Option<String> {
-    match &event.event_type {
-        TraceEventType::NoteExported => payload_string(&event.payload, &["title"]),
-        TraceEventType::FeedbackRecorded
-        | TraceEventType::RankingRecorded
-        | TraceEventType::InsightCaptured
-        | TraceEventType::DebateVerdictRecorded => payload_string(&event.payload, &["rationale"]),
-        _ => None,
-    }
+/// How many words of `query` are also in `text`.
+pub(super) fn shared_terms(query: &str, text: &str) -> usize {
+    let terms = lexical_terms(text);
+    let shared = distinct_words(query, |word| {
+        lexical_term(word).filter(|term| terms.contains(term))
+    });
+    let alone = lone_characters(query);
+    shared.len() + alone.iter().filter(|c| text.contains(**c)).count()
 }
 
-pub(super) fn event_text(event: &TraceEvent) -> String {
-    let mut parts = Vec::new();
-    collect_strings(&event.payload, &mut parts);
-    parts.join("\n").to_lowercase()
-}
-
-pub(super) fn collect_strings(value: &Value, out: &mut Vec<String>) {
-    match value {
-        Value::String(value) => out.push(value.clone()),
-        Value::Array(items) => {
-            for item in items {
-                collect_strings(item, out);
-            }
-        }
-        Value::Object(map) => {
-            for value in map.values() {
-                collect_strings(value, out);
-            }
-        }
-        _ => {}
-    }
+/// How many different words `text` has. A run between spaces counts at least once: `A方案 B方案`
+/// share their only pair, and too low a count would show a private decision.
+pub(super) fn count_terms(text: &str) -> usize {
+    let runs: HashSet<String> = text
+        .split(|ch: char| !ch.is_alphanumeric())
+        .filter_map(lexical_term)
+        .collect();
+    runs.len().max(distinct_words(text, lexical_term).len())
 }
 
 pub(super) fn extract_event_tile_id(payload: &Value) -> Option<String> {
@@ -233,22 +236,12 @@ pub(super) fn payload_string(payload: &Value, path: &[&str]) -> Option<String> {
         })
 }
 
-pub(super) fn value_contains_key(value: &Value, key: &str) -> bool {
-    match value {
-        Value::Object(map) => {
-            map.contains_key(key) || map.values().any(|value| value_contains_key(value, key))
-        }
-        Value::Array(items) => items.iter().any(|value| value_contains_key(value, key)),
-        _ => false,
-    }
-}
-
 pub(super) fn text_contains_any(text: &str, needles: &[&str]) -> bool {
     let text = text.to_lowercase();
     needles.iter().any(|needle| text.contains(needle))
 }
 
-pub(super) fn excerpt(content: &str) -> String {
+pub(crate) fn excerpt(content: &str) -> String {
     if content.chars().count() <= EXCERPT_MAX_CHARS {
         return content.to_string();
     }
@@ -264,11 +257,28 @@ mod tests {
     use crate::models::twin::{default_record_confidence, PromotionState, UserRecordKind};
     use tempfile::tempdir;
 
-    /// Corrupt-file quarantine sweep (Task 1.5): a directory listing must never brick
-    /// entirely because of one unparsable file. Covers the two sites named in the audit
-    /// (`ensure_record_cache`, `list_session_traces`) plus every sibling loop found with
-    /// the same `?`-propagate-on-per-file-parse-failure pattern (`list_decision_episodes`,
-    /// `list_constitution_items`, `list_action_gaps`, `list_reflection_cards`).
+    #[test]
+    fn specific_cjk_options_count_as_many_words_and_yes_or_no_does_not() {
+        for text in [
+            "Yes No",
+            "네 아니요",
+            "はい いいえ",
+            "接受 不接受",
+            "する しない",
+        ] {
+            assert!(count_terms(text) < 3, "{text}");
+        }
+        for text in [
+            "Take the job, stay home",
+            "去北京工作 留在上海",
+            "A方案 B方案 C方案",
+            "3月 4月 5月",
+        ] {
+            assert!(count_terms(text) >= 3, "{text}");
+        }
+    }
+
+    /// Corrupt-file quarantine: one unparsable file must never stop a directory listing.
     mod corrupt_file_quarantine {
         use super::*;
 
@@ -302,6 +312,33 @@ mod tests {
                 "a read failure may be transient (permissions, AV lock) — the path must be left untouched"
             );
             assert!(quarantined_siblings(temp_dir.path()).is_empty());
+        }
+
+        #[test]
+        fn single_files_quarantine_corruption_but_report_read_errors() {
+            for corrupt in [&b"{ not json"[..], b"{\xff\xfe\0"] {
+                let temp_dir = tempdir().expect("temp dir should be created");
+                let mut store = TwinStore::new(temp_dir.path().to_path_buf());
+                let paths = [store.setup_path.clone(), store.digest_path.clone()];
+                for path in &paths {
+                    std::fs::write(path, corrupt).expect("write corrupt file");
+                }
+                let setup = store.get_constitution_setup().expect("setup should load");
+                assert_eq!(setup.twin_name, None);
+                assert!(store
+                    .list_memory_digest()
+                    .expect("digest should load")
+                    .is_empty());
+                assert_eq!(quarantined_siblings(temp_dir.path()).len(), 2);
+
+                // A directory in place of the file gives a real read error.
+                for path in &paths {
+                    let _ = std::fs::remove_file(path);
+                    std::fs::create_dir(path).expect("create directory standing in for a file");
+                }
+                assert!(store.get_constitution_setup().is_err());
+                assert!(store.list_memory_digest().is_err());
+            }
         }
 
         #[test]

@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 | Component | Stack | Entry Point | Port |
 |-----------|-------|-------------|------|
-| **Backend (Rust)** | Tauri, Tantivy, petgraph, reqwest | `frontend/src-tauri/src/main.rs` | N/A |
+| **Backend (Rust)** | Tauri, Tantivy, reqwest | `frontend/src-tauri/src/main.rs` | N/A |
 | **MCP Server** | rmcp, Tantivy, stdio transport | `frontend/src-tauri/src/mcp.rs` (entry) + `mcp_tools.rs` (tool impls) | stdio |
 | **Frontend** | Vue 3, Vite, Pinia, D3.js | `frontend/src/main.js` | 5173 |
 
@@ -76,9 +76,10 @@ Grafyn is a **desktop-only** app — a single Tauri binary with a Vue frontend a
 │  │   settings, feedback, mcp, import,         │  │
 │  │   retrieval, zettelkasten, twin, boot)     │  │
 │  └──────────────────────────────────────────┘  │
-│  ~/Documents/Grafyn/                          │
-│  ├── vault/  (markdown notes)                   │
-│  └── data/   (search index, canvas, settings)   │
+│  Vault:  ~/Documents/Grafyn/vault (notes)      │
+│  Data:   OS local data folder, Grafyn/data     │
+│          (indexes, canvas, twin)               │
+│  Config: OS config folder, Grafyn/settings.json│
 └────────────────────────────────────────────────┘
 ```
 
@@ -93,25 +94,25 @@ Grafyn is a **desktop-only** app — a single Tauri binary with a Vue frontend a
 
 | Module | Purpose |
 |--------|---------|
-| `notes.rs` | Note CRUD |
-| `search.rs` | Full-text search, find-similar, reindex |
-| `graph.rs` | Link graph: backlinks, outgoing, neighbors, unlinked, full graph, rebuild |
-| `canvas/` | Multi-LLM canvas (20 commands) with note context; streaming via `canvas-stream` Tauri events. Split across `session.rs` (session/tile CRUD), `streaming.rs` (`send_prompt`/`add_models_to_tile`/`regenerate_response`), `debate.rs` (`start_debate`/`continue_debate`/`record_debate_verdict`), `context.rs` (retrieval + twin-context prompt assembly, incl. `build_twin_context_prompt()`), `working_memory.rs` (compiled session memory, real compaction, query rewrite), `shared.rs` (common helpers), and `mod.rs` (re-exports) |
-| `distill.rs` | LLM + rules-based distillation, tag normalization |
-| `settings.rs` | Settings, first-run setup, OpenRouter key validation, Ollama status/models |
+| `notes.rs` | Note CRUD, earlier versions of a note |
+| `search.rs` | Full-text search |
+| `graph.rs` | Link graph: backlinks, full graph, and `rebuild_graph`, which the UI calls on window focus to pull edits made outside the app into every index |
+| `canvas/` | Multi-LLM canvas (19 commands) with note context; streaming via `canvas-stream` Tauri events. Split across `session.rs` (session/tile CRUD), `streaming.rs` (`send_prompt`/`add_models_to_tile`/`regenerate_response`), `debate.rs` (`start_debate`/`continue_debate`/`record_debate_verdict`), `context.rs` (retrieval + twin-context prompt assembly, incl. `build_twin_context_prompt()`), `working_memory.rs` (compiled session memory, real compaction, query rewrite), `shared.rs` (provider routing, `ModelClient`), `shadow_predictions.rs`, and `mod.rs` (re-exports) |
+| `distill.rs` | Rules-based distillation |
+| `settings.rs` | Settings, first-run setup, OpenRouter key validation, Ollama models |
 | `feedback.rs` | Feedback with offline queue |
-| `mcp.rs` | MCP status + config snippet for Claude Desktop |
-| `retrieval.rs` | Temporal + graph-aware retrieval pipeline + config, `recall_relevant` (search bar), `find_contradictions` |
+| `mcp.rs` | MCP status, including the config snippet for Claude Desktop |
+| `retrieval.rs` | `recall_relevant` (temporal + graph-aware retrieval, search bar), `find_contradictions` |
 | `zettelkasten.rs` | Background link-suggestion queue: list, accept (`apply_links`), dismiss, status |
 | `import.rs` | Conversation + document import (`preview_import` → `apply_import`) |
-| `twin.rs` | 27 commands: user records, review, inference, Decision Mirror, Constitution, action gaps, setup, export, memory digest, session trace. Naming quirks: list commands are plural (`list_constitution_items`, `list_action_gaps`) and the digest review command is `review_memory_digest_item` |
+| `twin.rs` | 16 commands: record review, decisions, Constitution and its inference, action gaps, setup, export, memory digest. Naming quirks: list commands are plural (`list_constitution_items`, `list_action_gaps`) and the digest review command is `review_memory_digest_item` |
 | `boot.rs` | App startup state (index ready) |
 
 ### Frontend
 
 - `src/api/client.js` — all backend calls go through Tauri `invoke()`; exports one namespace per command module plus `isDesktopApp`
-- **Pinia stores (4):** `canvas.js`, `theme.js`, `boot.js`, `twin.js` — twin state (records, review, Constitution, action gaps, decisions, Decision Mirror config, setup) lives in the store; components read/act through it rather than holding local copies
-- `components/twin/` — the Twin Workspace's tab components (`TwinOverviewTab.vue`, `TwinSetupTab.vue`, `TwinConfigTab.vue`, `TwinConstitutionTab.vue`, `TwinActionGapsTab.vue`, `TwinDecisionsTab.vue`, `TwinMemoryTab.vue`, `TwinGuideTab.vue`) plus shared pieces (`ReviewActions.vue`, `SetupField.vue`, `ActionGapRow.vue`, `DecisionRow.vue`, `EvidenceDrawer.vue`) and `twin-workspace.css`. `views/TwinReviewView.vue` is now a ~150-line shell that wires the store to these tabs — do not add Twin Workspace logic directly to the view.
+- **Pinia stores (4):** `canvas.js`, `theme.js`, `boot.js`, `twin.js` — twin state (records, review, Constitution, action gaps, decisions, setup) lives in the store; components read/act through it rather than holding local copies
+- `components/twin/` — the Twin Workspace's tab components (`TwinOverviewTab.vue`, `TwinSetupTab.vue`, `TwinConstitutionTab.vue`, `TwinActionGapsTab.vue`, `TwinDecisionsTab.vue`, `TwinMemoryTab.vue`, `TwinGuideTab.vue`) plus shared pieces (`ReviewActions.vue`, `SetupField.vue`, `ActionGapRow.vue`, `DecisionRow.vue`, `EvidenceDrawer.vue`) and `twin-workspace.css`. `views/TwinReviewView.vue` is now a ~150-line shell that wires the store to these tabs — do not add Twin Workspace logic directly to the view.
 - **Routes:** `/` (notes), `/canvas`, `/canvas/:id`, `/import`, `/twin` (component: `TwinReviewView.vue`, thin shell over `components/twin/`), plus catch-all → `NotFoundView.vue`
 - **Tests:** `src/__tests__/{unit,integration,fixtures}/` + `setup.js` (Vitest)
 
@@ -126,7 +127,7 @@ Grafyn is a **desktop-only** app — a single Tauri binary with a Vue frontend a
 
 **Typed links:** Wikilinks support relationship annotations: `- [[Target]] (supports)`. Nine `RelationType` variants: `related`, `supports`, `contradicts`, `expands`, `questions`, `answers`, `example`, `part_of`, `untyped`. Bare `[[wikilinks]]` get `Untyped`. The graph index stores `TypedEdge` with relation types; backlinks get the reverse relation via `RelationType::reverse()`.
 
-**Graph Index:** Parses all notes on `build_index()` to construct typed adjacency lists (`Vec<TypedEdge>`). Backlinks are reverse edges: if A links to B, B has backlink from A. Methods: `get_outgoing()`/`get_backlinks()` return `Vec<NoteMeta>`; `get_typed_outgoing()`/`get_typed_backlinks()` return `Vec<(NoteMeta, RelationType)>`.
+**Graph Index:** Built from the cached notes (`build_from_notes()`, or `update_notes()` for the changed ones) as typed adjacency lists (`Vec<TypedEdge>`). Backlinks are reverse edges: if A links to B, B has backlink from A. Methods: `get_backlinks()` returns `Vec<NoteMeta>`; `get_typed_outgoing()`/`get_typed_backlinks()` return `Vec<(NoteMeta, RelationType)>`.
 
 ### Note Status Workflow
 
@@ -150,7 +151,9 @@ updated_at: 2025-01-07T12:00:00Z
 Markdown content here with [[wikilinks]].
 ```
 
-Additional frontmatter fields for provenance: `source`, `source_id`, `container_of`, `created_via`, `mcp_created_at`.
+Additional frontmatter fields for provenance: `source`, `source_id`, `source_hash` (imported document sections only), `container_of`, `distilled_from`, `created_via`, `mcp_created_at`.
+
+A save replaces only the frontmatter lines whose value changed. Keys Grafyn does not know, comments, key order, and the file's line endings stay as the user wrote them. Exceptions: a copied file gets its own `note_id`, and a block with YAML anchors or in `{...}` form is written whole.
 
 ### Container → Atomic → Hub Workflow
 
@@ -160,28 +163,37 @@ Distillation splits large "container" notes into focused "atomic" notes:
 Container (evidence) → Atomic Notes (draft) → Hub (topic index)
 ```
 
-- **Extraction modes:** `rules` (H2/H3 splitting), `llm` (structured JSON via OpenRouter, model configurable via settings), `auto` (LLM with rules fallback)
-- **Hub creation policy:** `auto` (tag frequency ≥3), `always`, `never`
-- **Deduplication:** `skip` (default — skips matching titles), `merge`, `create`
+- **Extraction:** H2/H3 splitting when the note has at least two H2 headings, otherwise TextTiling. There is no LLM step.
+- **Hubs:** a candidate gets its hub tag when at least 3 candidates share one of its tags
+- **Deduplication:** a candidate is skipped when this container already has an atomic note with that title. Atomic notes are titled `Atomic: <container> - <heading>` and keep the container's note id in the `distilled_from` property; older ones without it count only when the container's list links to them.
 - Tag normalization: `#Tag` → `tag` (lowercase, strip #, spaces→hyphens)
 - Inline `#tag` parsing (ignores headings and code blocks)
-- Canvas exports use protected section markers to preserve user edits
+- Distilling again rewrites only the lines distill wrote in `## Extracted Atomic Notes`; text the user adds there stays, and text below the list, up to the next H2, is not distilled
+- Write links with `Note::link_target()`, not `[[title]]`: it falls back to the file path when a title contains `[ ] | #` or is not unique
 
 ### Zettelkasten Link Discovery
 
-The background worker (`services/link_discovery.rs`) finds link candidates for changed notes. Three methods: **Semantic** (cosine similarity > threshold), **LLM** (OpenRouter analyzes content), **Hybrid** (semantic candidates + LLM ranking). Suggestions land in the inbox (`LinkSuggestionInbox.vue`), where the user accepts or dismisses them.
+The background worker (`services/link_discovery.rs`) finds link candidates for changed notes with keyword extraction and cosine similarity, without an LLM. Suggestions land in the inbox (`LinkSuggestionInbox.vue`), where the user accepts or dismisses them. A dismissed pair is not suggested again.
 
 ### Multi-LLM Canvas (with Note Context)
 
 Compare responses from multiple LLM models simultaneously via OpenRouter. Features: parallel model streaming, infinite canvas with D3.js zoom/pan, model debate mode, session persistence in `data/canvas/`, **semantic note context** (retrieves relevant notes as LLM system prompt).
 
-**Semantic context mode:** When `context_mode == Semantic` / `knowledge_search` (the default), `send_prompt` sends the full parent-chain transcript until estimated conversation tokens reach `canvas_compact_token_threshold` (default 32k, clamp 8k–150k), then injects the branch dream plus the last two turns. Vault retrieval is a **second stage**: notes are fetched only if this hop needs them (`should_fetch_vault`); pins always merge. If `chunk_retrieval_enabled` (default: `true`), chunk-level retrieval fills relevant paragraphs within `default_token_budget` (default: 4000 tokens). Falls back to whole-note truncation (1500 chars) if chunks are empty or disabled. Retrieval queries are rewritten from the parent branch dream (`retrieval_cues` + `goal`, else `question`) plus the prompt — not open questions/constraints. **Pinned notes are always included**, even when vault fetch is skipped or the quality gate rejects retrieved hits. Context notes are stored on the tile and emitted via `ContextNotes`.
+**Context modes** (`ContextMode`, default `none`): `none`, `full_history`, `compact`, `knowledge_search` (old sessions call it `semantic`), and `twin`. `send_prompt` sends the full parent-chain transcript until estimated conversation tokens reach `canvas_compact_token_threshold` (default 32k, clamp 8k–150k), then injects the branch dream plus the last two turns. In `knowledge_search`, vault retrieval is a **second stage**: notes are fetched only if this hop needs them (`should_fetch_vault`). If `chunk_retrieval_enabled` (default: `true`), chunk-level retrieval fills relevant paragraphs within `default_token_budget` (default: 4000 tokens). Falls back to whole-note truncation (1500 chars) if chunks are empty or disabled. Retrieval queries are rewritten from the parent branch dream (`retrieval_cues` + `goal`, else `question`) plus the prompt — not open questions/constraints.
 
-**Session working memory and compaction:** Compiled working memory lives per branch in `session.branch_memories` keyed by `{tile_id}::{model_id}` — production compile does **not** write `session.working_memory`. Compact is **on demand** at `canvas_compact_token_threshold` (default 32k, clamp 8k–150k), or immediately in Compact mode even if the branch is short. Under the threshold, Knowledge Search / Twin / Semantic send the full parent chain with no compile LLM call. Over the threshold, a cheap compile writes a dreamed goal / discussed / nuances document at the **parent** key; follow-ups inject that dream plus the last two turns. Twin reads the parent branch key (`memory_for_follow_up`), not `session.working_memory`. Compact mode does **not** truncate older turns to 240 characters. `context_mode=none` remains an escape hatch.
+**Relevance rule:** `retain_relevant` in `context.rs` keeps a passage that shares two content words with the query, or half of a shorter query's content words, or one word plus a score of at least 25% of the best passing passage. When no passage passes on words, one shared word is enough if it is in the note's title, or is a name that at most two of the found notes have (a name is capitalized in both the query and the passage, and either stands inside a sentence in one of them or is never written small in the found notes). In Chinese, Japanese and Korean one shared word anywhere is enough when nothing shares more, and half of the one-character words (`猫`) always is. **Pinned notes are always included:** each sends its opening 1500 characters. The openings share one cap (`PINNED_NOTES_TOKEN_BUDGET`, 4000 tokens); above it, long openings are shortened and none is dropped. Matching passages of pinned notes are sent as found passages, on the retrieval token budget. The notes that were really sent are stored on the tile and emitted via `ContextNotes`, for regenerate and add-model too.
 
-**Debate:** Moderated turn-taking (`format: "turns"`). The chair model (`llm_model`, or `ollama_model` on the Ollama route; not a participant) frames the question and assigns each speaker a side drawn from their first answer. Speakers go one at a time; each turn must name one opponent, quote one claim, and attack or concede it in under 150 words, ending with a `POSITION: held|moved|conceded` line that is parsed and stripped. Between rounds the moderator names the crux, asks a pointed question, and picks the next opener. Stops when nobody moved for a full round (from round 2), when one side is left standing, or at `max_rounds` (default 4, max 6); then the chair writes `Debate.recap` without picking a winner. Continue adds one steered round. The user picks the side that convinced them (`record_debate_verdict`), stored on `Debate.verdict`, as a `DebateVerdictRecorded` trace event, and as a Candidate `ReasoningPattern` twin record (review-gated). Prompts, parsing, and the stopping rule are pure functions in `services/debate.rs`. Reply from the debate node parents a new prompt on `parent_debate_id` and injects the recap. Legacy debates (empty `format`) still render; continuing one converts it. Do not use `services/memory.rs` for this path.
+**Save as Note:** `export_to_note` keeps one note per canvas, found by its `canvas_session_id` property. The canvas text sits between `<!-- GRAFYN:CANVAS:START -->` and `<!-- GRAFYN:CANVAS:END -->` (`services/canvas_block.rs`). A later save replaces only that part; the title, status, tags, location and all other text stay. Before a save changes the note, its file is copied to `data/note_versions/<hash of note id and created_at>/<UTC time>.md` (`services/note_versions.rs`); the time is the note's `updated_at`. If the copy fails, the note is not changed; if the note cannot be written, the copy is removed. Versions are not indexed or sent to models. The note editor lists them under **Earlier versions**, read-only.
+
+**Provider routing:** `route_prompt` in `commands/canvas/shared.rs` decides where a prompt runs. A reply stays on the runtime of the answer it follows, so a conversation answered by Ollama never goes to OpenRouter, including compaction, debates, regenerate, and add-model. New model calls must go through `ModelClient`. Hidden calls ask for reasoning effort `none`; `OpenRouterService::chat` retries a model that always thinks with `low`, then with no effort, and adds room for thinking to `max_tokens`. An empty or cut-off answer is an error.
+
+**Session working memory and compaction:** Compiled working memory lives per branch in `session.branch_memories` keyed by `{tile_id}::{model_id}`. Compact is **on demand** at `canvas_compact_token_threshold` (default 32k, clamp 8k–150k), or immediately in Compact mode even if the branch is short. Under the threshold, Knowledge Search and Twin send the full parent chain with no compile LLM call. Over the threshold, a cheap compile writes a dreamed goal / discussed / nuances document at the **parent** key; follow-ups inject that dream plus the last two turns. Twin reads the parent branch key (`memory_for_follow_up`). Compact mode does **not** truncate older turns to 240 characters. `context_mode=none` remains an escape hatch.
+
+**Debate:** Moderated turn-taking (`format: "turns"`). The chair model (`llm_model`, or `ollama_model` on the Ollama route; not a participant) frames the question and assigns each speaker a side drawn from their first answer. Speakers go one at a time; each turn must name one opponent, quote one claim, and attack or concede it in under 150 words, ending with a `POSITION: held|moved|conceded` line that is parsed and stripped. Between rounds the moderator names the crux, asks a pointed question, and picks the next opener. Stops when nobody moved for a full round (from round 2), when one side is left standing, or at `max_rounds` (default 4, max 6); then the chair writes `Debate.recap` without picking a winner. Continue adds one steered round. The user picks the side that convinced them (`record_debate_verdict`), stored on `Debate.verdict`, as a `DebateVerdictRecorded` trace event, and as a Candidate `ReasoningPattern` twin record (review-gated). Prompts, parsing, and the stopping rule are pure functions in `services/debate.rs`. Reply from the debate node parents a new prompt on `parent_debate_id` and injects the recap. Legacy debates (empty `format`) still render; continuing one converts it.
 
 **Streaming architecture:** Commands return immediately, spawn async tasks, stream via `canvas-stream` Tauri events (`TileCreated`, `ContextNotes`, `Chunk`, `Complete`, `Error`, `SessionSaved`, `WorkingMemoryUpdated`, debate variants). Frontend listens via `@tauri-apps/api/event`.
+
+**Event order contract:** for each model, the answer is saved first, then `ContextNotes` (completed answers only) and `SessionSaved` are emitted, and `Complete` or `Error` is that model's **last** event. `DebateComplete` is always the last event of a debate, also after a failure. The store has no idle timer and waits for these events, so every backend path must end with one. Opening a stream is limited to 5 minutes and silence inside a stream to 60 seconds. The store takes the models to wait for from `TileCreated`, because the backend can swap the requested ones for the local model.
 
 Streaming commands: `send_prompt`, `start_debate`, `continue_debate`, `add_models_to_tile`, `regenerate_response` (debates also emit `DebateUpdated`, `DebateTurnStart`, `DebateModerating`)
 
@@ -195,11 +207,11 @@ Canvas cognitive-fit and UI-simplicity evaluation is external development toolin
 
 Twin context mode is a native RAG path, not model-weight training. `frontend/src-tauri/src/commands/canvas/context.rs` assembles the model-facing prompt through `build_twin_context_prompt()`.
 
-`TwinStore` itself is defined in `services/twin/mod.rs` (struct + shared state) with its methods split by concern across sibling files in `services/twin/`: `records.rs` (user records, inference, promotion), `constitution.rs` (Constitution items + review), `decisions.rs` (decision episodes, outcomes, Decision Mirror), `digest.rs` (memory digest), `traces.rs` (session traces, reflection cards), `export.rs` (JSONL export bundles), and `shared.rs` (corrupt-file quarantine + common helpers). There is no single `twin_store.rs` file — treat `services/twin/` as one logical module split across files, the same pattern as `commands/canvas/`.
+`TwinStore` itself is defined in `services/twin/mod.rs` (struct + shared state) with its methods split by concern across sibling files in `services/twin/`: `records.rs` (user records, promotion, selection for a prompt), `constitution.rs` (Constitution items + review), `decisions.rs` (decision episodes, outcomes, Decision Mirror), `digest.rs` (memory digest), `traces.rs` (session traces, reflection cards), `export.rs` (JSONL export bundles), and `shared.rs` (corrupt-file quarantine + common helpers). There is no single `twin_store.rs` file — treat `services/twin/` as one logical module split across files, the same pattern as `commands/canvas/`.
 
 The prompt order is:
 
-1. Parent branch dream from `branch_memories` (when present; omitted if empty)
+1. Parent branch dream from `branch_memories` (when present; omitted if empty). Only in the visible prompt: sealed and shadow predictions are built without it, because it can carry the user's own leaning
 2. Twin Operating Contract
 3. Twin Identity
 4. Past Decision Cases (always present; placeholder line when none selected)
@@ -215,13 +227,15 @@ Twin Identity lives in `ConstitutionSetup` and is persisted in `constitution_set
 
 Simulation mode uses first-person model-facing instructions such as `I am {twin_name}` and is tuned for mimicry from supplied Knowledge materials, reviewed Constitution, selected evidence, and reviewed twin records. Disclosure that this is a configured twin simulation belongs in the app UI and docs, not inside the Simulation system prompt. Advisor mode remains a decision-support assistant and may use Twin Identity as role/context without speaking as the twin.
 
-Twin Workspace (`/twin`) owns review and setup: user records, memory digest, Constitution items, action gaps, decision episodes/outcomes, Decision Mirror config, and guided setup. `Save Setup` writes guided setup Constitution items for operating priors; the identity fields are setup metadata and should not become normal Constitution items.
+Twin Workspace (`/twin`) owns review and setup: user records, memory digest, Constitution items, action gaps, decision episodes/outcomes, benchmark export, and guided setup. Only the user approves a record: `auto_promoted` in old files loads as Candidate, and `cache_record` in `records.rs` leaves out the fixed sentences older versions wrote (`local-signal-v1`) unless the user endorsed them or set them to Private, No Train or Rejected. Their files stay on disk. `Save Setup` writes guided setup Constitution items for operating priors; the identity fields are setup metadata and should not become normal Constitution items.
 
 See `TWIN_RAG_SPEC.md` for the full twin RAG specification and `WORKING_GUIDE.md` for release workflow details.
 
 **Proposed ingestion redesign (2026-09-05; not implemented):** `docs/superpowers/specs/2026-09-05-evidence-ingestion-design.md` describes target-person attribution, source-grounded decision extraction, automatic processing, content-based clustering, and reversible repair of existing derived data. Its graph extensions add local semantic similarity, link length representing relational closeness, source-backed link explanations, and concurrent person-specific goals with measurable targets, counting rules, timeframes, constraints, and first-/second-order consequence paths. Goals and contextual priorities can change; retain effective/recorded times and the goal revisions available for each prediction. Missing goal quantities and deadlines stay unresolved. Goal paths distinguish the person's causal beliefs from empirically supported effects; quantitative causal simulation is not yet specified. Keep proposed behavior distinct from the current implementation until the corresponding changes land.
 
-**Twin accuracy evaluation is external by design (owner decision, 2026-06-10):** Do NOT build in-app accuracy scoring, benchmark dashboards, or eval-result UIs. This is a public repo and the owner does not want to impose a specific evaluation format on users. The app's responsibility is **capture + export only**: sealed twin predictions at decision time, decision outcomes, feedback/ranking traces, and the JSONL export bundles (train/eval/holdout splits). Export is `bundle_schema_version: 4`: sealed predictions carry the full per-option probability vector (never renormalized), the exact elicitation prompt and temperature, and a payload hash that voids the episode on post-seal drift; episodes carry answer-render/visibility timestamps and `repeat_of`. v4 adds `shadow_predictions` (comparators sealed at the same moment, variants `no_context` and `reasoning_on`, only when the `twin_shadow_predictions_enabled` setting is on; stubbed pre-outcome like the primary) plus `variant` and `reasoning_effort` on every prediction. Scoring, holdout replay, calibration analysis, and accuracy dashboards live in the owner's external evaluation harness (separate lab environment), consuming the exported data. See `TWIN_ACCURACY_ROADMAP.md`.
+**Twin accuracy evaluation is external by design (owner decision, 2026-06-10):** Do NOT build in-app accuracy scoring, benchmark dashboards, or eval-result UIs. This is a public repo and the owner does not want to impose a specific evaluation format on users. The app's responsibility is **capture + export only**: sealed twin predictions at decision time, decision outcomes, feedback/ranking traces, and the JSONL export bundles (train/eval/holdout splits). Export is `bundle_schema_version: 6`: sealed predictions carry the full per-option probability vector (never renormalized), the exact elicitation prompt and temperature, and a payload hash that voids the episode on post-seal drift; episodes carry answer-render/visibility timestamps and `repeat_of`. v4 adds `shadow_predictions` (comparators sealed at the same moment, variants `no_context` and `reasoning_on`, only when the `twin_shadow_predictions_enabled` setting is on; stubbed pre-outcome like the primary) plus `variant` and `reasoning_effort` (the effort the model accepted) on every prediction. v5 adds `context_refs` (ids of the notes, records, and cases in the primary prediction's prompt), `text_withheld` marks, and an `excluded_counts` entry for everything left out or blanked for privacy. v6 has no `config`, `scores`, `weight` or `config_snapshot` in the benchmark lines, and its approved records are only those the user endorsed.
+
+**Export privacy:** `TwinStore::private_ids` is the one definition of private, for the export and for twin prompts: records, Constitution items and action gaps marked Private or No-train; the records such an item or gap has its text from, and the decision episodes it cites or that repeat its leaning and choice (with short options such as Yes and No only if the question is the same too); records with the same text as a private record, item or gap, except texts the app writes itself (rankings, and the fixed sentences of older versions); and records whose file is damaged. All of these are left out. Model text that may quote one is removed and marked `text_withheld`: a prediction's `rationale` (and its `predicted_option` if `matched_option_index` is null), and the answers and reasons in feedback events and their records. What an answer may quote comes from `context_refs`, the tile's reflection cards, and the ids in its `prompt_submitted` trace event and those of its parent tiles; when that is unknown and anything is private, the text is withheld. The `no_context` comparator is never blanked. Scoring, holdout replay, calibration analysis, and accuracy dashboards live in the owner's external evaluation harness (separate lab environment), consuming the exported data. See `TWIN_ACCURACY_ROADMAP.md`.
 
 **Web search:** When `web_search: true`, OpenRouter's `plugins: [{"id": "web", "max_results": 5}]` is added to the API request (~$0.02/query per model). The `web_search` flag is threaded through the full stack and persisted on the `PromptTile` struct (`models/canvas.rs`) for regenerate/add-model replay.
 
@@ -229,55 +243,63 @@ See `TWIN_RAG_SPEC.md` for the full twin RAG specification and `WORKING_GUIDE.md
 
 ### Conversation & Document Import
 
-Import external content as evidence notes. Six parsers in `services/import/`: `chatgpt`, `claude`, `grok`, `gemini`, `transcript` (plain transcript/Codex-style exports), and `document` (DOCX/PDF). A seventh module, `services/import/semantic_links.rs`, runs an optional LLM semantic-link-suggestion pass over imports (own default model constant `DEFAULT_IMPORT_LINK_MODEL`). Conversation formats auto-detect via platform-specific JSON keys; each parser implements `can_parse()` + `parse()`. Document imports split DOCX/PDF files into linked section notes (PDF heading detection, with optional outline titles) and add structural wikilinks. Imported content becomes evidence-status container notes with provenance metadata (`source`, `source_id`, `created_via`). Both conversation and document paths flow through the same `preview_import` → `apply_import` commands.
+Import external content as evidence notes. Six parsers in `services/import/`: `chatgpt`, `claude`, `grok`, `gemini`, `transcript` (plain transcript/Codex-style exports), and `document` (Markdown/text/DOCX/PDF). `plan.rs` turns parsed content into note drafts for both the app and `grafyn-mcp`, and skips what the vault already has (by `source_id`, and by `source_hash` for document sections). Conversation formats auto-detect via platform-specific JSON keys; each parser implements `can_parse()` + `parse()`. Document imports split DOCX/PDF files into linked section notes (PDF heading detection, with optional outline titles) and add structural wikilinks. Imported content becomes evidence-status container notes with provenance metadata (`source`, `source_id`, `created_via`). Both conversation and document paths flow through the same `preview_import` → `apply_import` commands.
 
 ### Temporal + Graph-Aware Retrieval
 
 **Note-level pipeline:** Tantivy keyword search → timestamp enrichment from GraphIndex → priority scoring (recency/status/tags) → N-hop graph expansion (bidirectional, with relation-type weighting) → hub boost (highly-connected notes) → top-K results with relevance reasons. Graph expansion uses `get_typed_outgoing()`/`get_typed_backlinks()` and multiplies proximity boost by `RelationWeights` (e.g., `supports: 1.5x`, `contradicts: 1.2x`, `untyped: 1.0x`).
 
-**Chunk-level pipeline:** `retrieve_chunks()` searches the `ChunkIndex` (paragraph-level Tantivy index built via TextTiling), applies the same graph/hub/priority boosts via parent note, then greedily fills a token budget. Used by canvas semantic mode for precise context injection.
+**Chunk-level pipeline:** `retrieve_chunks()` searches the `ChunkIndex` (paragraph-level Tantivy index built via TextTiling), applies the same graph/hub/priority boosts via parent note, then greedily fills a token budget. Used by canvas semantic mode for precise context injection. TextTiling counts words between spaces, so `split_long_cjk` then cuts segments with more than 500 Chinese, Japanese or Korean characters into even parts at sentence ends.
 
-Configurable via `RetrievalConfig` (persisted in `data/retrieval_config.json`): `graph_hop_depth`, `graph_proximity_weight`, `hub_boost_weight`, `hub_threshold`, `base_search_limit`, `default_token_budget`, `chunk_retrieval_enabled`, `relation_weights`, `priority` (recency/status/tag weights; formerly a separate priority service). `services/retrieval/` is a directory module: `mod.rs` (pipeline), `priority.rs` (scoring), `contradictions.rs`.
+**Chinese, Japanese and Korean (CJK):** `services/words.rs` is the one place that knows what a word is. In both Tantivy indexes each CJK character is its own token (`register_tokenizer` replaces Tantivy's "default", so the schema is unchanged; every new way to open an index must call it). `cut_query` cuts CJK runs of a query into overlapping pairs and adds one-character words (`猫` in `猫怎么养`), except in quotes, in a word with an operator, and in queries with AND, OR or NOT. The relevance filters (`retain_relevant`, `should_fetch_vault`, twin record and decision picking, TF similarity) use `pieces`, skip pairs that say nothing about the topic (`is_filler`), count overlapping pairs as one word (`distinct_words`) and, except TF similarity, also look for one-character words (`lone_characters`). Text without CJK is split as Tantivy and the old filters did. YAKE keywords and titles, distillation's 30-word minimum and TextTiling's topic borders still need spaces between words.
+
+Configurable via `RetrievalConfig` (read once at start from `data/retrieval_config.json`; no screen or command writes it): `graph_hop_depth`, `graph_proximity_weight`, `hub_boost_weight`, `hub_threshold`, `base_search_limit`, `default_token_budget`, `chunk_retrieval_enabled`, `relation_weights`, `priority` (recency/status/tag weights; formerly a separate priority service). `services/retrieval/` is a directory module: `mod.rs` (pipeline), `priority.rs` (scoring), `contradictions.rs`.
 
 ### Topic Hub Auto-Management
 
-`services/topic_hub.rs` automatically manages topic hub notes that act as tag-keyed index pages. Called via `sync_topic_hubs()` in `commands/mod.rs`. **This is the gateway to all index rebuilds** — `rebuild_all_indexes()` calls `sync_topic_hubs()` first, so hub state is always consistent before search/graph/chunk indexes are rebuilt.
+`services/topic_hub.rs` automatically manages topic hub notes that act as tag-keyed index pages. Called via `sync_topic_hubs()` in `commands/mod.rs`. **This is the gateway to all index rebuilds** — `rebuild_all_indexes()` calls `sync_topic_hubs()` first, so hub state is always consistent before search/graph/chunk indexes are rebuilt. It writes nothing when nothing changed. It may only rewrite or delete pages it made itself (`is_auto_topic_hub`: `migration_source: topic_hub` **and** a path under `_grafyn/hubs/`); an empty one is deleted.
 
 Hub clustering rules: label-propagation over linked note groups; noise filtering suppresses model names, provider names, and transcript artifacts from becoming hubs; minor themes are grouped under a parent hub's `Subtopics` section rather than creating new hubs.
 
 ### Note Write & Delete Chokepoints
 
-Any note write or delete that must stay consistent with the search index, chunk index, and topic hubs goes through two chokepoints in `commands/mod.rs`: **`commit_note_write`/`commit_note_writes`** (single/batch write — indexes the note, syncs the chunk index, runs `sync_topic_hubs`) and **`commit_note_delete`** (the delete-side equivalent). **New cross-cutting write paths must call these** rather than writing a note and re-indexing ad hoc.
+Any note write or delete that must stay consistent with the search index, chunk index, and topic hubs goes through two chokepoints in `commands/mod.rs`: **`commit_note_write`/`commit_note_writes`** (single/batch write — indexes the note, syncs the chunk index, runs `sync_topic_hubs`) and **`commit_note_delete`** (the delete-side equivalent). `KnowledgeStore::delete_note` also deletes the note's earlier versions, for the app and the MCP server. **New cross-cutting write paths must call these** rather than writing a note and re-indexing ad hoc.
 
-Underlying atomic file I/O is `services/atomic_io.rs::write_atomic` (temp-file-then-rename, so a crash mid-write never leaves a half-written note on disk). `services/index_commit.rs` holds the shared search-index-write helpers (`index_note_for_search`, `commit_search`) used by both chokepoints and any other direct index writer.
+Underlying atomic file I/O is `services/atomic_io.rs::write_atomic` (temp-file-then-rename, so a crash mid-write never leaves a half-written note on disk). `services/index_commit.rs` holds the shared search-index-write helpers (`index_note_for_search`, `commit_search`) used by both chokepoints and any other direct index writer. Commit a Tantivy index only through `commit_and_reload` there: it retries when Windows briefly locks the index files.
+
+**Lock order:** in the app, take a search or chunk index lock before `knowledge_store`, and never wait for an index lock while holding the store. The module comment in `commands/mod.rs` has the details. (`headless.rs` takes the store first; it is a separate process with its own locks.)
 
 ### Background Services
 
 These services run automatically in the background and have dedicated queue/dismiss APIs. Do not re-implement any of these — they already exist.
 
-**`services/link_discovery.rs`** — background link-discovery worker, the only link-discovery path (the on-demand `discover_links` command was removed). Uses YAKE keyword extraction (`services/yake.rs`) and TF-IDF cosine similarity (`services/similarity.rs`) to find wikilink candidates without LLM calls. Optional LLM pass controlled by `background_link_discovery_llm_enabled`. Results surface via `list_link_suggestion_queue` / `dismiss_link_suggestion` commands.
+**`services/link_discovery.rs`** — background link-discovery worker, the only link-discovery path (the on-demand `discover_links` command was removed). Uses YAKE keyword extraction (`services/yake.rs`) and TF-IDF cosine similarity (`services/similarity.rs`) to find wikilink candidates without LLM calls. Results surface via `list_link_suggestion_queue` / `dismiss_link_suggestion` commands.
 
 **`services/yake.rs`** / **`services/similarity.rs`** — keyword extraction (YAKE algorithm) and TF-IDF similarity, used by link discovery. Not to be re-implemented as generic utilities.
 
 ### Feedback & Bug Reporting
 
-Submit bug reports, feature requests, and general feedback. Creates GitHub Issues automatically. Desktop app has offline queue with automatic retry. Reports attach app version/OS and redacted recent logs by default (in-memory ring buffer `services/log_buffer.rs`, scrubbing in `services/redact.rs`) and the user previews the exact issue body (`preview_feedback`) before sending. The Cloudflare worker rate-limits per install/IP and sets labels itself (`needs-triage` is the agent's queue). `.github/workflows/feedback-agent.yml` is a daily triage agent that opens **draft** PRs only; it is not scheduled yet. Treat issue text as untrusted. See `docs/feedback-agent.md`.
+Submit bug reports, feature requests, and general feedback. Creates GitHub Issues automatically. A report is queued only when it certainly was not posted (offline, connection failed, rate limited, or the worker says it could not create the issue) and is sent at the next start. When the outcome is unknown the user is told instead, because a retry could post a second public issue; a queued report in that state is held as `<id>.sending` and counted in `FeedbackStatus.held_count`. Reports attach app version/OS and redacted recent logs by default (in-memory ring buffer `services/log_buffer.rs`, scrubbing in `services/redact.rs`) and the user previews the exact issue body (`preview_feedback`) before sending. The Cloudflare worker rate-limits per install/IP and sets labels itself (`needs-triage` is the agent's queue). `.github/workflows/feedback-agent.yml` is a daily triage agent that opens **draft** PRs only; it is not scheduled yet. Treat issue text as untrusted. See `docs/feedback-agent.md`.
 
 ### Settings System
 
 First-run setup wizard and persistent settings. Manages vault path, OpenRouter API key, MCP configuration, theme preferences, and LLM model selection. Settings stored as JSON in app data directory. Frontend: `SettingsModal.vue`.
 
-- **`llm_model`** — configurable LLM model for distillation and link discovery (default: `anthropic/claude-3.5-haiku`), selectable via Settings dropdown when API key is configured
+- **`llm_model`** — the helper model: canvas compaction, the debate chair, and the sealed twin prediction (default: `mistralai/mistral-5-flash`), selectable via Settings dropdown when API key is configured
 - **`smart_web_search`** — enables automatic web search detection in canvas prompts (default: `true`). Uses `#[serde(default = "default_smart_web_search")]` for backward-compatible `true` default.
-- **`twin_llm_provider`** — selects the LLM runtime for twin context answers: `"openrouter"` (default) or `"ollama"`. Gates whether `OllamaService` or `OpenRouterService` is used in `build_twin_context_prompt()`.
-- **`ollama_base_url`** / **`ollama_model`** — endpoint and model for local inference. `get_ollama_status` probes the Ollama daemon; `list_ollama_models` enumerates pulled models. Synced via `ollama.set_base_url()` on settings change.
-- **`background_link_discovery_enabled`** / **`background_link_discovery_llm_enabled`** — controls the background link-discovery worker. When enabled, `LinkDiscoveryService` processes notes in the background using YAKE keyword extraction and TF-IDF similarity.
+- **`twin_llm_provider`** — selects the LLM runtime for twin context answers: `"openrouter"` (default) or `"ollama"`. A default for new prompts; replies follow their parent (see Provider routing).
+- **`ollama_base_url`** / **`ollama_model`** — endpoint and model for local inference. `list_ollama_models` enumerates pulled models. Synced via `ollama.set_base_url()` on settings change.
+- **`twin_shadow_predictions_enabled`** — also seals the comparator predictions.
+- **`canvas_compact_token_threshold`** — when a branch is compacted.
+- **`background_link_discovery_enabled`** — controls the background link-discovery worker. When enabled, `LinkDiscoveryService` processes notes in the background using YAKE keyword extraction and TF-IDF similarity.
 - **`canvas_model_presets`** — saved canvas model combinations (`CanvasModelPreset` struct in `models/settings.rs`).
 
 **Runtime sync pattern:** When settings change via `update_settings`, dependent services are updated in-place — no restart required. The pattern (in `commands/settings.rs`): capture changed fields before moving the update, apply settings, then sync each affected service:
 - **OpenRouter API key** → `openrouter.set_api_key()`
 - **Ollama base URL** → `ollama.set_base_url()`
-- **Vault path** → `knowledge_store.set_vault_path()` + rebuild search index + rebuild graph index + reinitialize `TwinStore`
+- **Vault path** → `switch_vault`: `knowledge_store.set_vault_path()` and a new `TwinStore` under the same lock, then rebuild all indexes
+
+A keychain or disk failure is returned to the user and changes no setting.
 
 ## Configuration
 
@@ -285,9 +307,7 @@ Environment variables for the desktop app:
 
 | Variable | Notes |
 |----------|-------|
-| `OPENROUTER_API_KEY` | Required for Multi-LLM Canvas (including note context), distillation, link discovery |
-| `GITHUB_FEEDBACK_REPO` | Target repo for feedback issues (format: `owner/repo`) |
-| `GITHUB_FEEDBACK_TOKEN` | GitHub PAT with `issues:write` scope |
+| `OPENROUTER_API_KEY` | Fallback when no key is saved in Settings. OpenRouter models need a key; Ollama does not |
 | `RUST_LOG` | Logging level (default: `info`) |
 
 ## MCP Server (Desktop + Claude Desktop)
@@ -302,7 +322,7 @@ Claude Desktop → launches grafyn-mcp (stdio) → reads/writes vault files
 
 **Architecture:** The `grafyn-mcp` binary is a second `[[bin]]` target in the same `Cargo.toml`, compiled with `--no-default-features --features mcp` (no Tauri). It shares `services/` and `models/` modules with the Tauri app. `mcp.rs` is the thin binary entry point; all tool implementations live in `mcp_tools.rs` (`#[tool_router]` on `GrafynMcpServer`).
 
-**Concurrent access:** The MCP binary tries to acquire the Tantivy writer lock. If the Tauri app holds it, it falls back to read-only search (queries work, index updates are skipped). File I/O to the vault is always safe.
+**Concurrent access:** The MCP binary searches read-only and takes the Tantivy writer lock only while it saves a note or an import. If the app holds the lock, the note file is still written, the index update is skipped, and the tool result carries a warning; the app picks the file up on its next focus. Both share one index per data folder, so results are checked against the vault before they are returned.
 
 **Building locally:**
 ```bash
@@ -354,8 +374,8 @@ prepare-release → build (4-platform matrix: MCP binary + tauri-action) → ver
 Grafyn runs on Tauri v2 (since 2026-12). Linux builds need `libwebkit2gtk-4.1-dev` (available on Ubuntu 22.04 and 24.04). Release builds stay on `ubuntu-22.04` so the AppImage and DEB link against an older glibc.
 
 - Permissions live in `src-tauri/capabilities/default.json`; add a permission there when the frontend needs a new plugin API.
-- Plugins (dialog, shell, process, updater) are optional dependencies enabled by the `tauri-app` feature, so the MCP binary never pulls them in.
-- The updater is `tauri-plugin-updater`, checked at startup in `main.rs::check_for_update` (release builds only). `bundle.createUpdaterArtifacts` is `"v1Compatible"` so users still on v1 builds can update; switch it to `true` once they are on v2.
+- Plugins (dialog, shell, updater) are optional dependencies enabled by the `tauri-app` feature, so the MCP binary never pulls them in.
+- The updater is `tauri-plugin-updater`, checked at startup in `main.rs::check_for_update` (release builds only). It downloads first and asks before it restarts. `bundle.createUpdaterArtifacts` is `"v1Compatible"` so users still on v1 builds can update; switch it to `true` once they are on v2.
 - A hidden WebKitGTK window may never fire `requestAnimationFrame`, so `main.js` calls `getCurrentWindow().show()` directly.
 
 ### Rust CI Requires MCP Binary + Stub dist/
@@ -415,7 +435,10 @@ From `frontend/`:
 
 **Build output:** `frontend/src-tauri/target/release/bundle/` (NSIS `.exe`, DMG, DEB, or AppImage)
 
-**Data location:** `~/Documents/Grafyn/` (`vault/` for notes, `data/` for indexes)
+**Data location:** three places. Only the vault can be moved in Settings.
+- Notes: `~/Documents/Grafyn/vault`
+- Indexes, canvas sessions, twin records: `%LOCALAPPDATA%\Grafyn\data` (macOS `~/Library/Application Support/Grafyn/data`, Linux `~/.local/share/Grafyn/data`)
+- `settings.json`: `%APPDATA%\Grafyn` (macOS `~/Library/Application Support/Grafyn`, Linux `~/.config/Grafyn`); the API key is in the OS keychain
 
 ## Working conventions (added 2026-07-02 from session-friction audit)
 

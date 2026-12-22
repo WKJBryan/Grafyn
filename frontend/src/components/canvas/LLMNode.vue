@@ -7,7 +7,6 @@
   >
     <div
       class="node-header"
-      :style="headerStyle"
     >
       <span class="model-badge">{{ modelName }}</span>
       <div class="header-right">
@@ -68,17 +67,21 @@
         class="response-text"
         v-html="renderedContent"
       />
-      <div
-        v-else-if="hasError"
-        class="error-message"
-      >
-        <GIcon
-          name="alert-triangle"
-          :size="16"
-          class="error-icon"
+      <template v-else-if="hasError">
+        <div
+          v-if="response.content"
+          class="response-text"
+          v-html="renderedContent"
         />
-        <span>{{ response.error_message || 'Error occurred' }}</span>
-      </div>
+        <div class="error-message">
+          <GIcon
+            name="alert-triangle"
+            :size="16"
+            class="error-icon"
+          />
+          <span>{{ response.error || 'Error occurred' }}</span>
+        </div>
+      </template>
       <div
         v-else
         class="pending-message"
@@ -98,14 +101,14 @@
       v-if="isDecisionMirror && isCompleted"
       class="decision-feedback-bar"
     >
-      <a
+      <router-link
         v-if="decisionEpisodeId"
         class="open-twin-link"
-        :href="`/twin?decision=${encodeURIComponent(decisionEpisodeId)}&trace=1`"
+        :to="{ path: '/twin', query: { decision: decisionEpisodeId, trace: 1 } }"
         @click.stop
       >
         Open in Twin
-      </a>
+      </router-link>
       <button @click.stop="emitDecisionFeedback('useful')">
         Useful
       </button>
@@ -145,7 +148,7 @@
       </button>
       <button 
         class="regenerate-btn" 
-        :disabled="!isCompleted"
+        :disabled="!isCompleted && !hasError"
         title="Regenerate response"
         @click.stop="$emit('regenerate', { tileId, modelId })"
       >
@@ -185,7 +188,6 @@
     <!-- Connection point (left side - input from prompt) -->
     <div
       class="connection-point in"
-      :style="{ borderColor: response.color }"
     />
     <!-- Connection point (right side - output for branching) -->
     <div
@@ -415,7 +417,8 @@
 </template>
 
 <script setup>
-import { ref, computed, onBeforeUnmount, watch, nextTick } from 'vue'
+import { ref, computed, watch, nextTick } from 'vue'
+import { useNodeDrag } from '@/composables/useNodeDrag'
 import { renderMarkdown } from '@/utils/markdown'
 import GIcon from '@/components/ui/GIcon.vue'
 
@@ -468,10 +471,12 @@ const contentRef = ref(null)
 const branchInputRef = ref(null)
 const followupInputRef = ref(null)
 
-// Dragging state
-const isDragging = ref(false)
-const isResizing = ref(false)
-const dragStart = ref({ x: 0, y: 0, nodeX: 0, nodeY: 0 })
+const { isDragging, isResizing, startDrag, startResize } = useNodeDrag({
+  getPosition: () => props.response.position,
+  minWidth: MIN_WIDTH,
+  minHeight: MIN_HEIGHT,
+  onChange: (position) => emit('drag', props.tileId, props.modelId, position)
+})
 
 // Follow-up state
 const showFollowup = ref(false)
@@ -501,13 +506,7 @@ const nodeStyle = computed(() => ({
   left: `${props.response.position.x}px`,
   top: `${props.response.position.y}px`,
   width: `${props.response.position.width || 280}px`,
-  minHeight: `${props.response.position.height || 200}px`,
-  '--node-color': props.response.color || '#7c5cff'
-}))
-
-const headerStyle = computed(() => ({
-  background: `linear-gradient(135deg, ${props.response.color || '#7c5cff'}22 0%, ${props.response.color || '#7c5cff'}11 100%)`,
-  borderBottomColor: `${props.response.color || '#7c5cff'}33`
+  minHeight: `${props.response.position.height || 200}px`
 }))
 
 const renderedContent = computed(() => {
@@ -526,8 +525,6 @@ function formatCost(cost) {
 // Watch for branch input focus
 watch(showBranch, async (isShowing) => {
   if (isShowing) {
-    // Initialize with current model
-    branchModels.value = [props.modelId]
     modelSearchQuery.value = ''
     showModelPicker.value = false
     await nextTick()
@@ -549,7 +546,7 @@ const filteredModels = computed(() => {
 function getShortModelName(modelId) {
   const model = props.availableModels.find(m => m.id === modelId)
   if (model) {
-    const parts = model.name.split(':')
+    const parts = model.name.split(': ')
     return parts.length > 1 ? parts[1].trim() : model.name
   }
   const parts = modelId.split('/')
@@ -579,95 +576,32 @@ function handleMouseDown(e) {
   startDrag(e)
 }
 
-function startDrag(e) {
-  isDragging.value = true
-  dragStart.value = {
-    x: e.clientX,
-    y: e.clientY,
-    nodeX: props.response.position.x,
-    nodeY: props.response.position.y
-  }
-
-  e.preventDefault()
-  e.stopPropagation()
-
-  document.addEventListener('mousemove', onDrag)
-  document.addEventListener('mouseup', stopDrag)
-  document.body.classList.add('tile-dragging')
-}
-
-function onDrag(e) {
-  if (!isDragging.value) return
-  
-  const deltaX = e.clientX - dragStart.value.x
-  const deltaY = e.clientY - dragStart.value.y
-  
-  emit('drag', props.tileId, props.modelId, {
-    x: dragStart.value.nodeX + deltaX,
-    y: dragStart.value.nodeY + deltaY,
-    width: props.response.position.width,
-    height: props.response.position.height
-  })
-}
-
-function stopDrag() {
-  isDragging.value = false
-  document.removeEventListener('mousemove', onDrag)
-  document.removeEventListener('mouseup', stopDrag)
-  document.body.classList.remove('tile-dragging')
-}
-
-// Tracks the resize listeners registered by the most recent startResize() call so
-// onBeforeUnmount can remove them if the component is torn down mid-resize (e.g. a
-// canvas reconcile replacing this tile before the user releases the mouse).
-let activeResizeListeners = null
-
-function startResize(e) {
-  isResizing.value = true
-  const startX = e.clientX
-  const startY = e.clientY
-  const startWidth = props.response.position.width || MIN_WIDTH
-  const startHeight = props.response.position.height || MIN_HEIGHT
-
-  e.preventDefault()
-  e.stopPropagation()
-
-  function onResize(moveEvent) {
-    const newWidth = Math.max(MIN_WIDTH, startWidth + (moveEvent.clientX - startX))
-    const newHeight = Math.max(MIN_HEIGHT, startHeight + (moveEvent.clientY - startY))
-
-    emit('drag', props.tileId, props.modelId, {
-      x: props.response.position.x,
-      y: props.response.position.y,
-      width: newWidth,
-      height: newHeight
-    })
-  }
-
-  function stopResize() {
-    isResizing.value = false
-    document.removeEventListener('mousemove', onResize)
-    document.removeEventListener('mouseup', stopResize)
-    activeResizeListeners = null
-  }
-
-  document.addEventListener('mousemove', onResize)
-  document.addEventListener('mouseup', stopResize)
-  activeResizeListeners = { onResize, stopResize }
-}
-
 function toggleBranch() {
   showThinkHarder.value = false
   showBranch.value = !showBranch.value
-  if (!showBranch.value) {
+  if (showBranch.value) {
+    branchModels.value = [props.modelId]
+  } else {
     branchPrompt.value = ''
   }
+}
+
+// A rejected prompt exists nowhere else, and the user may have typed a new one meanwhile.
+function withDraft(prompt, draft) {
+  return draft ? `${prompt}\n\n${draft}` : prompt
 }
 
 function submitBranch() {
   if (!branchPrompt.value.trim() || branchModels.value.length === 0) return
 
-  emit('branch', props.tileId, props.modelId, branchPrompt.value.trim(), branchContextMode.value, branchModels.value)
+  const prompt = branchPrompt.value.trim()
+  const models = branchModels.value
+  emit('branch', props.tileId, props.modelId, prompt, branchContextMode.value, models, () => {
+    const draft = branchPrompt.value.trim()
+    branchPrompt.value = withDraft(prompt, draft)
+    if (!draft) branchModels.value = models
+    showBranch.value = true
+  })
   showBranch.value = false
   branchPrompt.value = ''
   branchModels.value = []
@@ -712,10 +646,10 @@ function emitDecisionFeedback(action) {
 function submitFollowup() {
   if (!followupPrompt.value.trim()) return
 
-  emit('follow-up', {
-    tileId: props.tileId,
-    modelId: props.modelId,
-    prompt: followupPrompt.value.trim()
+  const prompt = followupPrompt.value.trim()
+  emit('follow-up', { tileId: props.tileId, modelId: props.modelId, prompt }, () => {
+    followupPrompt.value = withDraft(prompt, followupPrompt.value.trim())
+    showFollowup.value = true
   })
   showFollowup.value = false
   followupPrompt.value = ''
@@ -729,25 +663,13 @@ watch(showFollowup, async (isShowing) => {
   }
 })
 
-// Cleanup on unmount
-onBeforeUnmount(() => {
-  document.removeEventListener('mousemove', onDrag)
-  document.removeEventListener('mouseup', stopDrag)
-  document.body.classList.remove('tile-dragging')
-
-  if (activeResizeListeners) {
-    document.removeEventListener('mousemove', activeResizeListeners.onResize)
-    document.removeEventListener('mouseup', activeResizeListeners.stopResize)
-    activeResizeListeners = null
-  }
-})
 </script>
 
 <style scoped>
 .llm-node {
   position: absolute;
   background: var(--bg-secondary);
-  border: 2px solid var(--node-color, #7c5cff);
+  border: 2px solid #7c5cff;
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-md);
   display: flex;
@@ -799,7 +721,8 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   padding: var(--spacing-xs) var(--spacing-sm);
-  border-bottom: 1px solid;
+  background: linear-gradient(135deg, #7c5cff22 0%, #7c5cff11 100%);
+  border-bottom: 1px solid #7c5cff33;
   cursor: grab;
 }
 
@@ -849,11 +772,6 @@ onBeforeUnmount(() => {
   color: var(--accent-cyan);
   font-size: 0.625rem;
   font-weight: 700;
-  line-height: 1;
-}
-
-.web-search-icon {
-  font-size: 0.6875rem;
   line-height: 1;
 }
 
@@ -912,7 +830,7 @@ onBeforeUnmount(() => {
   padding: 2px 4px;
   border-radius: 3px;
   font-size: 0.75rem;
-  font-family: 'Fira Code', monospace;
+  font-family: var(--font-mono);
 }
 
 .node-content :deep(pre) {
@@ -1087,7 +1005,7 @@ onBeforeUnmount(() => {
   width: 10px;
   height: 10px;
   background: var(--bg-primary);
-  border: 2px solid var(--node-color, #7c5cff);
+  border: 2px solid #7c5cff;
   border-radius: 50%;
 }
 
@@ -1101,7 +1019,7 @@ onBeforeUnmount(() => {
   right: -6px;
   top: 50%;
   transform: translateY(-50%);
-  background: var(--node-color, #7c5cff);
+  background: #7c5cff;
 }
 
 /* Regenerate button */
@@ -1598,8 +1516,8 @@ onBeforeUnmount(() => {
   bottom: 6px;
   width: 14px;
   height: 14px;
-  border-right: 2px solid color-mix(in srgb, var(--node-color, #7c5cff) 75%, white);
-  border-bottom: 2px solid color-mix(in srgb, var(--node-color, #7c5cff) 75%, white);
+  border-right: 2px solid color-mix(in srgb, #7c5cff 75%, white);
+  border-bottom: 2px solid color-mix(in srgb, #7c5cff 75%, white);
   opacity: 0.7;
   cursor: se-resize;
 }

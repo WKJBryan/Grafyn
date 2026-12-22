@@ -1,4 +1,4 @@
-import { mount } from '@vue/test-utils'
+import { mount, RouterLinkStub } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { afterEach, describe, expect, it } from 'vitest'
 import PromptNode from '@/components/canvas/PromptNode.vue'
@@ -10,7 +10,8 @@ const mountedWrappers = []
 function mountAttached(component, options) {
   const wrapper = mount(component, {
     attachTo: document.body,
-    ...options
+    ...options,
+    global: { stubs: { RouterLink: RouterLinkStub }, ...options.global }
   })
   mountedWrappers.push(wrapper)
   return wrapper
@@ -40,7 +41,6 @@ describe('Canvas Nodes', () => {
           status: 'completed',
           content,
           model_name: 'GPT-4',
-          color: '#7c5cff',
           position: { x: 10, y: 20, width: 280, height: 200 }
         },
         isStreaming: false,
@@ -73,7 +73,6 @@ describe('Canvas Nodes', () => {
           status: 'completed',
           content: 'Response',
           model_name: 'GPT-4',
-          color: '#7c5cff',
           position: { x: 0, y: 0, width: 280, height: 200 }
         },
         availableModels: []
@@ -129,7 +128,6 @@ describe('Canvas Nodes', () => {
           status: 'completed',
           content: 'Copy this response from the canvas tile.',
           model_name: 'GPT-4',
-          color: '#7c5cff',
           position: { x: 0, y: 0, width: 280, height: 200 }
         },
         availableModels: []
@@ -159,6 +157,31 @@ describe('Canvas Nodes', () => {
     const [[tileId, position]] = wrapper.emitted('drag')
     expect(tileId).toBe('prompt-1')
     expect(position).toEqual({ x: 15, y: 25, width: 260, height: 160 })
+  })
+
+  const position = { x: 10, y: 20, width: 400, height: 300 }
+  it.each([
+    ['prompt', PromptNode, { tile: { id: 'prompt-1', prompt: 'Prompt', responses: {}, position } }],
+    ['response', LLMNode, { tileId: 'tile-1', modelId: 'm', response: { status: 'completed', content: '', position } }],
+    ['debate', DebateNode, { debate: { id: 'debate-1', status: 'completed', participating_models: [], rounds: [], position } }]
+  ])('a %s node follows the mouse at any zoom', (_kind, component, props) => {
+    const wrapper = mountAttached(component, { props, global: { provide: { canvasZoom: () => 0.5 } } })
+    const lastPosition = () => wrapper.emitted('drag').at(-1).at(-1)
+
+    mouse(wrapper.find('.node-header').element, 'mousedown', { clientX: 0, clientY: 0, button: 0 })
+    mouse(document, 'mousemove', { clientX: 50, clientY: 25 })
+    expect(lastPosition()).toEqual({ x: 110, y: 70, width: 400, height: 300 })
+    mouse(document, 'mouseup')
+    expect(document.body.classList.contains('tile-dragging')).toBe(false)
+
+    mouse(wrapper.find('.resize-handle').element, 'mousedown', { clientX: 0, clientY: 0, button: 0 })
+    mouse(document, 'mousemove', { clientX: 50, clientY: 25 })
+    expect(lastPosition()).toEqual({ x: 10, y: 20, width: 500, height: 350 })
+    mouse(document, 'mouseup')
+
+    const count = wrapper.emitted('drag').length
+    mouse(document, 'mousemove', { clientX: 90, clientY: 90 })
+    expect(wrapper.emitted('drag')).toHaveLength(count)
   })
 
   it('emits show-add-model-dialog when the prompt tile add-model button is clicked', async () => {
@@ -273,7 +296,6 @@ describe('Canvas Nodes', () => {
           status: 'completed',
           content: 'Response',
           model_name: 'GPT-4',
-          color: '#7c5cff',
           position: { x: 5, y: 6, width: 280, height: 200 }
         },
         availableModels: []
@@ -376,7 +398,6 @@ describe('Canvas Nodes', () => {
           status: 'completed',
           content: 'Response',
           model_name: 'GPT-4',
-          color: '#7c5cff',
           position: { x: 0, y: 0, width: 280, height: 200 }
         },
         availableModels
@@ -410,7 +431,6 @@ describe('Canvas Nodes', () => {
           status: 'completed',
           content: 'Response',
           model_name: 'GPT-4',
-          color: '#7c5cff',
           position: { x: 0, y: 0, width: 280, height: 200 }
         },
         isStreaming: false,
@@ -425,7 +445,6 @@ describe('Canvas Nodes', () => {
           status: 'streaming',
           content: 'Partial',
           model_name: 'GPT-4',
-          color: '#7c5cff',
           position: { x: 0, y: 0, width: 280, height: 200 }
         },
         isStreaming: true,
@@ -440,8 +459,7 @@ describe('Canvas Nodes', () => {
           status: 'error',
           content: '',
           model_name: 'GPT-4',
-          error_message: 'Oops',
-          color: '#7c5cff',
+          error: 'Oops',
           position: { x: 0, y: 0, width: 280, height: 200 }
         },
         isStreaming: false,
@@ -463,8 +481,7 @@ describe('Canvas Nodes', () => {
           status: 'error',
           content: '',
           model_name: 'GPT-4',
-          error_message: 'No response returned from model',
-          color: '#7c5cff',
+          error: 'No response returned from model',
           position: { x: 0, y: 0, width: 280, height: 200 }
         },
         isStreaming: false,
@@ -487,7 +504,6 @@ describe('Canvas Nodes', () => {
           status: 'completed',
           content: 'Response',
           model_name: 'GPT-4',
-          color: '#7c5cff',
           position: { x: 0, y: 0, width: 280, height: 200 }
         },
         isStreaming: false,
@@ -513,7 +529,6 @@ describe('Canvas Nodes', () => {
           status: 'completed',
           content: '## Decision Frame\nBuild Decision Mirror first.',
           model_name: 'GPT-4',
-          color: '#7c5cff',
           position: { x: 0, y: 0, width: 280, height: 200 }
         },
         isStreaming: false,
@@ -523,7 +538,10 @@ describe('Canvas Nodes', () => {
 
     expect(wrapper.find('.reflection-badge').text()).toBe('Reflection')
     expect(wrapper.find('.decision-feedback-bar').exists()).toBe(true)
-    expect(wrapper.find('.open-twin-link').attributes('href')).toBe('/twin?decision=decision-1&trace=1')
+    expect(wrapper.findComponent(RouterLinkStub).props('to')).toEqual({
+      path: '/twin',
+      query: { decision: 'decision-1', trace: 1 }
+    })
 
     await wrapper.findAll('.decision-feedback-bar button').find(button => button.text() === 'Useful').trigger('click')
 
@@ -544,7 +562,6 @@ describe('Canvas Nodes', () => {
           status: 'completed',
           content: 'Response',
           model_name: 'GPT-4',
-          color: '#7c5cff',
           position: { x: 0, y: 0, width: 280, height: 200 }
         },
         isStreaming: false,
@@ -564,7 +581,6 @@ describe('Canvas Nodes', () => {
           status: 'completed',
           content: 'Response',
           model_name: 'GPT-4',
-          color: '#7c5cff',
           position: { x: 0, y: 0, width: 280, height: 200 }
         },
         availableModels: [
@@ -592,7 +608,6 @@ describe('Canvas Nodes', () => {
           status: 'completed',
           content: 'Response',
           model_name: 'GPT-4',
-          color: '#7c5cff',
           position: { x: 0, y: 0, width: 280, height: 200 }
         },
         availableModels: []

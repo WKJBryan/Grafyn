@@ -20,7 +20,10 @@
           </button>
         </slot>
       </div>
-      <div class="base-modal__body">
+      <div
+        class="base-modal__body"
+        :inert="bodyInert"
+      >
         <slot />
       </div>
       <div
@@ -40,6 +43,7 @@ const props = defineProps({
   title: { type: String, default: '' },
   closeOnOverlay: { type: Boolean, default: true },
   showClose: { type: Boolean, default: true },
+  bodyInert: { type: Boolean, default: false },
   maxWidth: { type: String, default: null },
   width: { type: String, default: null },
 })

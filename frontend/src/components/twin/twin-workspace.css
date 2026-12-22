@@ -63,7 +63,7 @@
 }
 
 .twin-workspace .header-title span {
-  font-family: 'Fira Code', monospace;
+  font-family: var(--font-mono);
   font-size: 0.7rem;
   letter-spacing: 0.02em;
 }
@@ -129,7 +129,7 @@
 
 .twin-workspace .tab-button strong {
   min-width: 22px;
-  font-family: 'Fira Code', monospace;
+  font-family: var(--font-mono);
   font-size: 0.7rem;
   font-weight: 500;
   text-align: right;
@@ -185,7 +185,7 @@
 .twin-workspace .metric-tile strong {
   display: block;
   margin: 4px 0;
-  font-family: 'Fira Code', monospace;
+  font-family: var(--font-mono);
   font-size: 1.8rem;
   font-weight: 600;
   color: var(--text-primary);
@@ -569,29 +569,19 @@
   border-radius: var(--radius-sm);
 }
 
-.twin-workspace .trace-metrics,
-.twin-workspace .trace-score-grid {
+.twin-workspace .trace-metrics {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
   gap: 6px;
   margin: var(--spacing-sm) 0;
 }
 
-.twin-workspace .trace-metrics span,
-.twin-workspace .trace-score-grid span {
+.twin-workspace .trace-metrics span {
   padding: 6px 8px;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   color: var(--text-secondary);
   font-size: 0.78rem;
-}
-
-.twin-workspace .trace-warning {
-  padding: 6px 8px;
-  border: 1px solid color-mix(in srgb, var(--accent-warning) 55%, transparent);
-  border-radius: var(--radius-sm);
-  color: var(--accent-warning);
-  background: color-mix(in srgb, var(--accent-warning) 10%, transparent);
 }
 
 .twin-workspace .trace-section {
@@ -671,7 +661,6 @@
 
 .twin-workspace .outcome-field input,
 .twin-workspace .outcome-field select,
-.twin-workspace .config-row select,
 .twin-workspace .identity-field input,
 .twin-workspace .setup-field textarea,
 .twin-workspace .panel-header select {
@@ -707,8 +696,7 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
-.twin-workspace .guide-panel,
-.twin-workspace .config-panel {
+.twin-workspace .guide-panel {
   display: flex;
   flex-direction: column;
 }
@@ -732,52 +720,6 @@
 .twin-workspace .guide-group dd {
   margin: 0;
   color: var(--text-secondary);
-}
-
-.twin-workspace .config-row,
-.twin-workspace .config-toggle,
-.twin-workspace .weight-row,
-.twin-workspace .config-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-sm);
-}
-
-.twin-workspace .config-row,
-.twin-workspace .weight-row {
-  justify-content: space-between;
-}
-
-.twin-workspace .config-row select {
-  min-height: 32px;
-  padding: 4px 8px;
-}
-
-.twin-workspace .config-toggle {
-  margin-top: var(--spacing-sm);
-}
-
-.twin-workspace .config-actions {
-  margin-top: var(--spacing-sm);
-}
-
-.twin-workspace .weight-row {
-  margin-top: var(--spacing-sm);
-}
-
-.twin-workspace .weight-row span {
-  min-width: 160px;
-}
-
-.twin-workspace .weight-row input {
-  flex: 1;
-}
-
-.twin-workspace .weight-row strong {
-  min-width: 44px;
-  text-align: right;
-  font-family: 'Fira Code', monospace;
-  font-weight: 500;
 }
 
 .twin-workspace .setup-field {
@@ -885,6 +827,7 @@
   background: var(--bg-secondary);
   border: 1px solid var(--border-default);
   box-shadow: var(--shadow-lg);
+  overflow-wrap: anywhere;
   z-index: 50;
 }
 

@@ -38,11 +38,14 @@ pub const MAX_REPORT_LOG_BYTES: usize = 24_000;
 /// Why a submission to the worker failed.
 #[derive(Debug)]
 enum SubmitError {
-    /// The worker refused the request (4xx). Retrying will not help, so the
-    /// report is not queued.
+    /// The worker refused the request (4xx), so there is no issue.
     Rejected { status: u16, message: String },
-    /// Network or server error. Safe to queue and retry later.
-    Transient(anyhow::Error),
+    /// No connection was made, or the worker says that it could not create an issue.
+    /// Safe to queue and retry later.
+    NotSent(anyhow::Error),
+    /// The request went out but its outcome is unknown. Sending the report again
+    /// could post a second public issue.
+    Unconfirmed(anyhow::Error),
 }
 
 impl std::fmt::Display for SubmitError {
@@ -51,16 +54,14 @@ impl std::fmt::Display for SubmitError {
             SubmitError::Rejected { status, message } => {
                 write!(f, "Feedback proxy refused the report ({status}): {message}")
             }
-            SubmitError::Transient(e) => write!(f, "{e:#}"),
+            SubmitError::NotSent(e) | SubmitError::Unconfirmed(e) => write!(f, "{e:#}"),
         }
     }
 }
 
 /// Human-readable message for a refused report.
 fn rejection_message(status: u16, detail: &str) -> String {
-    if status == 429 {
-        "Too many reports from this device today. Please try again tomorrow.".to_string()
-    } else if detail.is_empty() {
+    if detail.is_empty() {
         format!("The feedback service refused the report (HTTP {status}).")
     } else {
         format!("The feedback service refused the report: {detail}")
@@ -106,6 +107,7 @@ fn clamp_logs(text: &str) -> String {
 pub struct FeedbackService {
     client: Client,
     store_path: PathBuf,
+    worker_url: String,
 }
 
 impl FeedbackService {
@@ -117,22 +119,39 @@ impl FeedbackService {
         Self {
             client: Client::new(),
             store_path,
+            worker_url: WORKER_URL.to_string(),
         }
     }
 
     /// Get the current status of the feedback service
     pub fn get_status(&self) -> FeedbackStatus {
-        let pending = self.get_pending().unwrap_or_default();
+        let pending_count = self.get_pending().unwrap_or_default().len();
+        let held_count = self.held_count();
 
         FeedbackStatus {
             configured: true,
-            pending_count: pending.len(),
-            message: if pending.is_empty() {
-                "Feedback service ready".to_string()
-            } else {
-                format!("{} feedback item(s) pending submission", pending.len())
+            pending_count,
+            held_count,
+            message: match (held_count, pending_count) {
+                (0, 0) => "Feedback service ready".to_string(),
+                (0, _) => format!("{pending_count} feedback item(s) pending submission"),
+                (1, _) => "1 report may not have been sent. Check GitHub before sending it again."
+                    .to_string(),
+                _ => format!(
+                    "{held_count} reports may not have been sent. Check GitHub before sending them again."
+                ),
             },
         }
+    }
+
+    /// Number of `.sending` files; see [`retry_pending`](Self::retry_pending).
+    fn held_count(&self) -> usize {
+        std::fs::read_dir(&self.store_path).map_or(0, |entries| {
+            entries
+                .flatten()
+                .filter(|entry| entry.path().extension().is_some_and(|e| e == "sending"))
+                .count()
+        })
     }
 
     /// Get system information for the current platform
@@ -186,7 +205,7 @@ impl FeedbackService {
         })
     }
 
-    /// Submit feedback - sends to worker proxy or queues if offline
+    /// Submit feedback - sends to worker proxy, or queues it if it certainly was not posted
     pub async fn submit(
         &self,
         mut feedback: FeedbackCreate,
@@ -206,12 +225,18 @@ impl FeedbackService {
         // Submit to worker
         match self.submit_to_worker(&feedback).await {
             Ok(response) => Ok(response),
-            Err(SubmitError::Rejected { status, message }) => {
+            Err(SubmitError::Rejected { status, message }) if status != 429 => {
                 log::warn!("Feedback refused by proxy ({}): {}", status, message);
                 Ok(FeedbackResponse::error(rejection_message(status, &message)))
             }
+            Err(SubmitError::Unconfirmed(e)) => {
+                log::warn!("No confirmation for submitted feedback: {:#}", e);
+                Ok(FeedbackResponse::error(
+                    "The feedback service did not confirm this report, so it may already have been posted. \
+                     Check Grafyn's issues on GitHub before you send it again.",
+                ))
+            }
             Err(e) => {
-                // Queue on failure
                 log::warn!("Failed to submit feedback, queueing: {}", e);
                 self.queue_feedback(feedback)?;
                 Ok(FeedbackResponse::queued())
@@ -222,7 +247,7 @@ impl FeedbackService {
     /// Check if we can reach the worker
     async fn is_online(&self) -> bool {
         self.client
-            .get(WORKER_URL)
+            .get(&self.worker_url)
             .send()
             .await
             .map(|r| r.status().is_success())
@@ -242,45 +267,58 @@ impl FeedbackService {
 
         let mut request = self
             .client
-            .post(format!("{}/feedback", WORKER_URL))
+            .post(format!("{}/feedback", self.worker_url))
             .header("X-Feedback-Key", FEEDBACK_KEY)
             .json(&request_body);
         if let Some(install_id) = self.install_id() {
             request = request.header(INSTALL_HEADER, install_id);
         }
 
-        let response = request
-            .send()
-            .await
-            .context("Failed to send request to feedback proxy")
-            .map_err(SubmitError::Transient)?;
+        let response = request.send().await.map_err(|e| {
+            let not_sent = e.is_connect();
+            let e = anyhow::Error::new(e).context("Failed to send request to feedback proxy");
+            if not_sent {
+                SubmitError::NotSent(e)
+            } else {
+                SubmitError::Unconfirmed(e)
+            }
+        })?;
 
         let status = response.status();
-        if status.is_client_error() {
-            let text = response.text().await.unwrap_or_default();
-            let detail = serde_json::from_str::<serde_json::Value>(&text)
-                .ok()
-                .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(String::from))
-                .unwrap_or_default();
-            return Err(SubmitError::Rejected {
-                status: status.as_u16(),
-                message: detail,
-            });
-        }
         if !status.is_success() {
             let text = response.text().await.unwrap_or_default();
-            return Err(SubmitError::Transient(anyhow::anyhow!(
-                "Feedback proxy error ({}): {}",
-                status,
-                text
-            )));
+            let reply: serde_json::Value = serde_json::from_str(&text).unwrap_or_default();
+            let detail = reply["error"].as_str().unwrap_or_default();
+            if status.is_client_error() {
+                return Err(SubmitError::Rejected {
+                    status: status.as_u16(),
+                    message: detail.to_string(),
+                });
+            }
+            // The two 5xx answers in .cloudflare/worker.js that rule out a new issue.
+            let not_posted = match status.as_u16() {
+                503 => detail == "Feedback service not configured",
+                502 => {
+                    detail == "GitHub API error"
+                        && reply["status"]
+                            .as_u64()
+                            .is_some_and(|github| (400..500).contains(&github))
+                }
+                _ => false,
+            };
+            let error = anyhow::anyhow!("Feedback proxy error ({}): {}", status, text);
+            return Err(if not_posted {
+                SubmitError::NotSent(error)
+            } else {
+                SubmitError::Unconfirmed(error)
+            });
         }
 
         let issue: WorkerFeedbackResponse = response
             .json()
             .await
             .context("Failed to parse feedback proxy response")
-            .map_err(SubmitError::Transient)?;
+            .map_err(SubmitError::Unconfirmed)?;
 
         Ok(FeedbackResponse::success(issue.number, issue.html_url))
     }
@@ -392,67 +430,58 @@ impl FeedbackService {
         Ok(pending)
     }
 
-    /// Retry submitting pending feedback items
-    pub async fn retry_pending(&self) -> Result<Vec<FeedbackResponse>> {
+    /// Send the queued reports. Each is claimed by renaming it to `<id>.sending`, so a
+    /// second running copy of the app cannot send it too. A `.sending` file left by a
+    /// crash or an unknown outcome may already be posted, and one the worker called invalid
+    /// would fail again: they stay on disk, never resent, and `get_status` counts them.
+    pub async fn retry_pending(&self) -> Result<()> {
         if !self.is_online().await {
-            return Ok(vec![]);
+            return Ok(());
         }
 
-        let pending = self.get_pending()?;
-        let mut results = Vec::new();
-
-        for mut item in pending {
+        for item in self.get_pending()? {
+            let queued = self.store_path.join(format!("{}.json", item.id));
+            let claimed = queued.with_extension("sending");
+            if let Err(e) = std::fs::rename(&queued, &claimed) {
+                log::info!("Skipped queued feedback {}: {}", item.id, e);
+                continue;
+            }
             match self.submit_to_worker(&item.feedback).await {
-                Err(SubmitError::Rejected { status, message }) => {
-                    // A refused report will never succeed; drop it from the queue.
-                    let file_path = self.store_path.join(format!("{}.json", item.id));
-                    std::fs::remove_file(&file_path).ok();
+                Ok(_) => {
+                    std::fs::remove_file(&claimed).ok();
+                    log::info!("Successfully submitted queued feedback: {}", item.id);
+                }
+                // Only a 400 is about the report itself, so it will never succeed.
+                Err(SubmitError::Rejected {
+                    status: 400,
+                    message,
+                }) => {
                     log::warn!(
-                        "Dropped queued feedback {} ({}): {}",
+                        "Queued feedback {} was refused, kept as {}: {}",
                         item.id,
-                        status,
+                        claimed.display(),
                         message
                     );
-                    results.push(FeedbackResponse::error(rejection_message(status, &message)));
                 }
-                Ok(response) => {
-                    // Remove from queue on success
-                    let file_path = self.store_path.join(format!("{}.json", item.id));
-                    std::fs::remove_file(&file_path).ok();
-                    log::info!("Successfully submitted queued feedback: {}", item.id);
-                    results.push(response);
-                }
-                Err(e) => {
-                    // Update retry count
-                    item.retry_count += 1;
-                    let file_path = self.store_path.join(format!("{}.json", item.id));
-                    if let Ok(json) = serde_json::to_string_pretty(&item) {
-                        write_atomic(&file_path, json.as_bytes()).ok();
-                    }
+                // Any other failure hits every report, so keep the rest for the next start.
+                Err(SubmitError::Unconfirmed(e)) => {
                     log::warn!(
-                        "Failed to retry feedback {} (attempt {}): {}",
+                        "Queued feedback {} may already have been posted, kept as {}: {:#}",
                         item.id,
-                        item.retry_count,
+                        claimed.display(),
                         e
                     );
-                    results.push(FeedbackResponse::error(format!("Failed to submit: {}", e)));
+                    break;
+                }
+                Err(e) => {
+                    std::fs::rename(&claimed, &queued)
+                        .context("Failed to put back queued feedback")?;
+                    log::warn!("Stopped sending queued feedback: {}", e);
+                    break;
                 }
             }
         }
 
-        Ok(results)
-    }
-
-    /// Clear a specific pending feedback item
-    pub fn clear_pending(&self, id: &str) -> Result<()> {
-        // Validate ID to prevent path traversal
-        if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
-            anyhow::bail!("Invalid feedback ID: {}", id);
-        }
-        let file_path = self.store_path.join(format!("{}.json", id));
-        if file_path.exists() {
-            std::fs::remove_file(&file_path).context("Failed to remove pending feedback file")?;
-        }
         Ok(())
     }
 }
@@ -477,6 +506,9 @@ mod tests {
     use super::*;
     use crate::models::feedback::FeedbackType;
     use crate::services::atomic_io::assert_no_tmp_siblings;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
     use tempfile::tempdir;
 
     #[test]
@@ -583,5 +615,266 @@ mod tests {
         assert_eq!(service.install_id().unwrap(), first);
         // The id file must not be mistaken for a queued report.
         assert!(service.get_pending().unwrap().is_empty());
+    }
+
+    /// Reply to a POST that closes the connection without an answer.
+    const DROPPED: u16 = 0;
+    /// Success without the JSON that names the new issue.
+    const UNREADABLE: u16 = 204;
+
+    /// Local worker that answers GET with 200 and every POST with `status`.
+    fn stub_worker(status: u16) -> (String, Arc<AtomicUsize>) {
+        stub_worker_replying(
+            status,
+            r#"{"number":7,"html_url":"https://example.test/7"}"#,
+        )
+    }
+
+    fn stub_worker_replying(status: u16, body: &'static str) -> (String, Arc<AtomicUsize>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let posts = Arc::new(AtomicUsize::new(0));
+        let counter = posts.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut reader = BufReader::new(stream.unwrap());
+                let mut request_line = String::new();
+                reader.read_line(&mut request_line).unwrap();
+                let mut body_len = 0;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    if header.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(len) = header.to_lowercase().strip_prefix("content-length:") {
+                        body_len = len.trim().parse().unwrap();
+                    }
+                }
+                reader.read_exact(&mut vec![0; body_len]).unwrap();
+                let code = if request_line.starts_with("POST") {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    status
+                } else {
+                    200
+                };
+                if code == DROPPED {
+                    continue;
+                }
+                write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 {code} Stub\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        (url, posts)
+    }
+
+    fn service_for(dir: &std::path::Path, worker_url: &str) -> FeedbackService {
+        let mut service = FeedbackService::new(dir.to_path_buf());
+        service.worker_url = worker_url.to_string();
+        service
+    }
+
+    fn held_reports(dir: &std::path::Path) -> usize {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter(|entry| entry.as_ref().unwrap().path().extension() == Some("sending".as_ref()))
+            .count()
+    }
+
+    /// Queue two reports, retry once against `status`; returns (POSTs made, reports still queued).
+    async fn retry_two_reports(status: u16) -> (usize, usize) {
+        let dir = tempdir().unwrap();
+        let (url, posts) = stub_worker(status);
+        let service = service_for(dir.path(), &url);
+        service.queue_feedback(bug(None)).unwrap();
+        service.queue_feedback(bug(None)).unwrap();
+        service.retry_pending().await.unwrap();
+        (
+            posts.load(Ordering::SeqCst),
+            service.get_pending().unwrap().len(),
+        )
+    }
+
+    #[tokio::test]
+    async fn retry_keeps_the_queue_and_stops_when_the_worker_refuses_everyone() {
+        for status in [401, 403, 408, 429] {
+            assert_eq!(retry_two_reports(status).await, (1, 2), "HTTP {status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_sends_queued_reports_and_does_not_stop_at_an_invalid_one() {
+        assert_eq!(retry_two_reports(200).await, (2, 0), "sent");
+        assert_eq!(retry_two_reports(400).await, (2, 0), "invalid report");
+    }
+
+    #[tokio::test]
+    async fn a_report_goes_back_to_the_queue_when_the_worker_says_nothing_was_posted() {
+        for (status, body) in [
+            (503, r#"{"error":"Feedback service not configured"}"#),
+            (
+                502,
+                r#"{"error":"GitHub API error","status":401,"detail":"Bad credentials"}"#,
+            ),
+            (502, r#"{"error":"GitHub API error","status":403}"#),
+        ] {
+            let dir = tempdir().unwrap();
+            let (url, posts) = stub_worker_replying(status, body);
+            let service = service_for(dir.path(), &url);
+            let response = service
+                .submit(bug(None), &Redactor::patterns_only())
+                .await
+                .unwrap();
+            assert!(response.queued, "{body}: {}", response.message);
+            service.queue_feedback(bug(None)).unwrap();
+            for _start in 0..3 {
+                service.retry_pending().await.unwrap();
+            }
+            assert_eq!(posts.load(Ordering::SeqCst), 4, "{body}");
+            assert_eq!(service.get_pending().unwrap().len(), 2, "{body}");
+            assert_eq!(held_reports(dir.path()), 0, "{body}");
+
+            let (url, posts) = stub_worker(200);
+            service_for(dir.path(), &url).retry_pending().await.unwrap();
+            assert_eq!(posts.load(Ordering::SeqCst), 2, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_error_that_does_not_rule_out_a_post_is_unconfirmed() {
+        for (status, body) in [
+            (502, r#"{"error":"GitHub API error","status":500}"#),
+            (502, r#"{"error":"GitHub API error"}"#),
+            (503, "<html>Service Unavailable</html>"),
+            (500, r#"{"error":"Internal server error"}"#),
+        ] {
+            let dir = tempdir().unwrap();
+            let (url, _posts) = stub_worker_replying(status, body);
+            let service = service_for(dir.path(), &url);
+            assert!(
+                matches!(
+                    service.submit_to_worker(&bug(None)).await,
+                    Err(SubmitError::Unconfirmed(_))
+                ),
+                "HTTP {status} {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_status_names_reports_that_may_not_have_been_sent() {
+        // One lost reply, then an invalid report: neither is in the queue any more.
+        for (status, reports, message) in [
+            (
+                DROPPED,
+                1,
+                "1 report may not have been sent. Check GitHub before sending it again.",
+            ),
+            (
+                400,
+                2,
+                "2 reports may not have been sent. Check GitHub before sending them again.",
+            ),
+        ] {
+            let dir = tempdir().unwrap();
+            let (url, _posts) = stub_worker(status);
+            let service = service_for(dir.path(), &url);
+            for _report in 0..reports {
+                service.queue_feedback(bug(None)).unwrap();
+            }
+            assert_eq!(service.get_status().held_count, 0, "HTTP {status}");
+            service.retry_pending().await.unwrap();
+            let status = service.get_status();
+            assert_eq!((status.pending_count, status.held_count), (0, reports));
+            assert_eq!(status.message, message);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_report_is_queued_only_when_it_was_certainly_not_posted() {
+        for (status, queued) in [
+            (429, 1),
+            (400, 0),
+            (401, 0),
+            (DROPPED, 0),
+            (UNREADABLE, 0),
+            (502, 0),
+        ] {
+            let dir = tempdir().unwrap();
+            let (url, posts) = stub_worker(status);
+            let service = service_for(dir.path(), &url);
+            let response = service
+                .submit(bug(None), &Redactor::patterns_only())
+                .await
+                .unwrap();
+            assert_eq!(posts.load(Ordering::SeqCst), 1, "HTTP {status}");
+            assert_eq!(
+                service.get_pending().unwrap().len(),
+                queued,
+                "HTTP {status}"
+            );
+            assert_eq!(response.queued, queued == 1, "HTTP {status}");
+            assert_eq!(response.success, queued == 1, "HTTP {status}");
+            assert_eq!(
+                response.message.contains("may already have been posted"),
+                [DROPPED, UNREADABLE, 502].contains(&status),
+                "HTTP {status}: {}",
+                response.message
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_report_is_queued_when_no_connection_could_be_made() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let dir = tempdir().unwrap();
+        let service = service_for(dir.path(), &url);
+        assert!(matches!(
+            service.submit_to_worker(&bug(None)).await,
+            Err(SubmitError::NotSent(_))
+        ));
+        let response = service
+            .submit(bug(None), &Redactor::patterns_only())
+            .await
+            .unwrap();
+        assert!(response.queued);
+        assert_eq!(service.get_pending().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_queued_report_that_may_have_been_posted_is_kept_but_never_sent_again() {
+        for status in [DROPPED, UNREADABLE, 502] {
+            let dir = tempdir().unwrap();
+            let (url, posts) = stub_worker(status);
+            service_for(dir.path(), &url)
+                .queue_feedback(bug(None))
+                .unwrap();
+            for _start in 0..2 {
+                service_for(dir.path(), &url).retry_pending().await.unwrap();
+            }
+            assert_eq!(posts.load(Ordering::SeqCst), 1, "HTTP {status}");
+            assert_eq!(held_reports(dir.path()), 1, "HTTP {status}");
+        }
+        // One bad answer stops the run, so an outage does not use up the queue.
+        assert_eq!(retry_two_reports(502).await, (1, 1));
+    }
+
+    #[tokio::test]
+    async fn two_running_copies_send_a_queued_report_once() {
+        let dir = tempdir().unwrap();
+        let (url, posts) = stub_worker(200);
+        let (first, second) = (service_for(dir.path(), &url), service_for(dir.path(), &url));
+        first.queue_feedback(bug(None)).unwrap();
+        let (a, b) = tokio::join!(first.retry_pending(), second.retry_pending());
+        a.unwrap();
+        b.unwrap();
+        assert_eq!(posts.load(Ordering::SeqCst), 1);
+        assert_eq!(held_reports(dir.path()), 0);
     }
 }

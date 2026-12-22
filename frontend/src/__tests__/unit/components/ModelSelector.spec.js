@@ -35,6 +35,17 @@ describe('ModelSelector', () => {
     expect(tags[0].attributes('title')).toBeTruthy()
   })
 
+  it('keeps the full name of local models', () => {
+    wrapper = mount(ModelSelector, {
+      props: {
+        models: ['llama3.1:8b', 'qwen3:8b'].map(id => ({ id, name: id, provider: 'ollama' })),
+        modelValue: ['llama3.1:8b', 'qwen3:8b']
+      }
+    })
+
+    expect(wrapper.find('.selected-tags').text()).toMatch(/llama3\.1:8b.*qwen3:8b/s)
+  })
+
   it('removes a selected model when the chip close button is clicked', async () => {
     wrapper = mount(ModelSelector, {
       props: {

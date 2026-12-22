@@ -5,15 +5,11 @@
 //! supported: chat_messages, messages, chat, conversation.
 
 use crate::models::import::*;
-use crate::services::import::parse_timestamp;
-use anyhow::Result;
+use crate::services::import::{messages_id, parse_timestamp};
+use serde_json::Value;
 
-/// Check if JSON content matches Claude export format.
-pub fn can_parse(content: &str) -> bool {
-    let Ok(data) = serde_json::from_str::<serde_json::Value>(content) else {
-        return false;
-    };
-
+/// Check if parsed JSON matches Claude export format.
+pub fn can_parse(data: &Value) -> bool {
     if let Some(obj) = data.as_object() {
         return obj.keys().any(|k| {
             matches!(
@@ -42,8 +38,7 @@ pub fn can_parse(content: &str) -> bool {
 }
 
 /// Parse Claude conversations from JSON content.
-pub fn parse(content: &str) -> Result<Vec<ParsedConversation>> {
-    let data: serde_json::Value = serde_json::from_str(content)?;
+pub fn parse(data: &Value) -> Vec<ParsedConversation> {
     let mut conversations = Vec::new();
 
     if let Some(arr) = data.as_array() {
@@ -52,21 +47,20 @@ pub fn parse(content: &str) -> Result<Vec<ParsedConversation>> {
                 conversations.push(conv);
             }
         }
-    } else if let Some(conv) = parse_single(&data) {
+    } else if let Some(conv) = parse_single(data) {
         conversations.push(conv);
     }
 
     log::info!("Parsed {} Claude conversations", conversations.len());
-    Ok(conversations)
+    conversations
 }
 
-fn parse_single(data: &serde_json::Value) -> Option<ParsedConversation> {
+fn parse_single(data: &Value) -> Option<ParsedConversation> {
     let conv_id = data
         .get("uuid")
         .or_else(|| data.get("id"))
         .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .to_string();
+        .map(str::to_string);
 
     let title = data
         .get("name")
@@ -106,7 +100,7 @@ fn parse_single(data: &serde_json::Value) -> Option<ParsedConversation> {
         parse_timestamp(data.get("updated_at").or_else(|| data.get("updatedAt"))).or(created_at);
 
     Some(ParsedConversation {
-        id: conv_id,
+        id: conv_id.unwrap_or_else(|| messages_id("claude", &messages)),
         title,
         platform: "claude".to_string(),
         metadata: ConversationMetadata {
@@ -121,7 +115,7 @@ fn parse_single(data: &serde_json::Value) -> Option<ParsedConversation> {
     })
 }
 
-fn find_messages_key(data: &serde_json::Value) -> String {
+fn find_messages_key(data: &Value) -> String {
     for key in &[
         "chat_messages",
         "messages",
@@ -137,7 +131,7 @@ fn find_messages_key(data: &serde_json::Value) -> String {
     "messages".to_string()
 }
 
-fn extract_messages(messages_list: &[serde_json::Value]) -> Vec<ParsedMessage> {
+fn extract_messages(messages_list: &[Value]) -> Vec<ParsedMessage> {
     let mut messages = Vec::new();
 
     for (i, msg_data) in messages_list.iter().enumerate() {
@@ -191,7 +185,7 @@ fn extract_messages(messages_list: &[serde_json::Value]) -> Vec<ParsedMessage> {
     messages
 }
 
-fn extract_message_content(msg_data: &serde_json::Value) -> String {
+fn extract_message_content(msg_data: &Value) -> String {
     // Direct text field (official Claude export)
     if let Some(text) = msg_data.get("text").and_then(|v| v.as_str()) {
         return text.to_string();
@@ -240,10 +234,14 @@ fn extract_message_content(msg_data: &serde_json::Value) -> String {
 mod tests {
     use super::*;
 
+    fn json(content: &str) -> Value {
+        serde_json::from_str(content).unwrap()
+    }
+
     #[test]
     fn test_can_parse_claude() {
         let content = r#"[{"uuid": "abc", "name": "Test", "chat_messages": [{"type": "prompt", "text": "hi"}]}]"#;
-        assert!(can_parse(content));
+        assert!(can_parse(&json(content)));
     }
 
     #[test]
@@ -258,7 +256,7 @@ mod tests {
             ]
         }]"#;
 
-        let result = parse(content).unwrap();
+        let result = parse(&json(content));
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].title, "Claude Chat");
         assert_eq!(result[0].messages.len(), 2);
@@ -274,7 +272,7 @@ mod tests {
             {"sender": "assistant", "content": "answer"}
         ]}"#;
 
-        let result = parse(content).unwrap();
+        let result = parse(&json(content));
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].messages.len(), 2);
         assert_eq!(result[0].messages[0].role, "user");

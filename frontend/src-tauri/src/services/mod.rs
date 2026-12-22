@@ -1,4 +1,5 @@
 pub mod atomic_io;
+pub mod canvas_block;
 pub mod canvas_store;
 pub mod debate;
 pub mod chunk_index;
@@ -9,6 +10,7 @@ pub mod index_commit;
 pub mod knowledge_store;
 pub mod link_discovery;
 pub mod log_buffer;
+pub mod note_versions;
 pub mod ollama;
 pub mod openrouter;
 pub mod redact;
@@ -22,4 +24,5 @@ pub mod twin;
 pub mod utf8_chunk;
 #[cfg(test)]
 mod vault_perf_tests;
+pub mod words;
 pub mod yake;

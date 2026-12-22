@@ -1,5 +1,8 @@
 use crate::models::note::{ChunkResult, Note};
+use crate::services::canvas_block;
 use crate::services::texttiling::{self, TextTilingConfig};
+use crate::services::index_commit::commit_and_reload;
+use crate::services::words::{cut_query, register_tokenizer};
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 use tantivy::collector::TopDocs;
@@ -49,6 +52,7 @@ impl ChunkIndex {
             Index::create_in_dir(&index_path, schema.clone())
                 .context("Failed to create chunk index")?
         };
+        register_tokenizer(&index);
 
         let reader = index
             .reader_builder()
@@ -87,6 +91,7 @@ impl ChunkIndex {
 
         let index = Index::open_in_dir(&index_path)
             .context("Failed to open chunk index in read-only mode")?;
+        register_tokenizer(&index);
 
         let schema = index.schema();
         let chunk_id_field = schema
@@ -129,10 +134,6 @@ impl ChunkIndex {
         })
     }
 
-    pub fn is_readonly(&self) -> bool {
-        self.writer.is_none()
-    }
-
     /// Index all chunks for a single note. Deletes old chunks first, then adds new ones.
     pub fn index_note_chunks(&mut self, note: &Note) -> Result<()> {
         let writer = self.writer.as_mut().context("Writer not available")?;
@@ -143,18 +144,21 @@ impl ChunkIndex {
 
         // Segment note content using TextTiling
         let config = TextTilingConfig::default();
-        let segments = texttiling::segment(&note.content, &config);
+        // Before segmenting, so a segment edge cannot cut a marker in half.
+        let content = canvas_block::without_markers(&note.content);
+        let segments = texttiling::segment(&content, &config);
+        let segments = texttiling::split_long_cjk(&content, segments);
 
         // If TextTiling returns no segments (very short note), index the whole content as one chunk
-        if segments.is_empty() && !note.content.trim().is_empty() {
+        if segments.is_empty() && !content.trim().is_empty() {
             let chunk_id = format!("{}:0", note.id);
             writer.add_document(doc!(
                 self.chunk_id_field => chunk_id,
                 self.parent_note_id_field => note.id.clone(),
                 self.parent_title_field => note.title.clone(),
-                self.text_field => note.content.clone(),
+                self.text_field => content.clone(),
                 self.start_char_field => 0u64,
-                self.end_char_field => note.content.len() as u64,
+                self.end_char_field => content.len() as u64,
                 self.depth_score_field => 0.0f64,
             ))?;
         } else {
@@ -186,8 +190,7 @@ impl ChunkIndex {
     /// Commit pending changes and reload the reader.
     pub fn commit(&mut self) -> Result<()> {
         if let Some(writer) = self.writer.as_mut() {
-            writer.commit()?;
-            self.reader.reload()?;
+            commit_and_reload(writer, &self.reader)?;
         }
         Ok(())
     }
@@ -215,7 +218,7 @@ impl ChunkIndex {
         );
 
         let parsed_query = query_parser
-            .parse_query(query)
+            .parse_query(&cut_query(query))
             .context("Failed to parse chunk search query")?;
 
         let top_docs = searcher
@@ -267,8 +270,7 @@ impl ChunkIndex {
                 .and_then(|v| v.as_f64())
                 .unwrap_or(0.0);
 
-            // Approximate token count: ~1.33 tokens per word for English text
-            let token_estimate = text.split_whitespace().count() * 4 / 3;
+            let token_estimate = crate::services::texttiling::estimate_tokens(&text);
 
             results.push(ChunkResult {
                 chunk_id,
@@ -295,6 +297,24 @@ mod tests {
     use std::collections::HashMap;
     use tempfile::TempDir;
 
+    #[test]
+    fn a_long_chinese_note_gives_chunks_that_questions_find() {
+        let tmp = TempDir::new().unwrap();
+        let mut index = ChunkIndex::new(tmp.path().to_path_buf()).unwrap();
+        let filler = "今天的天气很好，我们去公园散步。".repeat(300);
+        let content = format!("{filler}旅行预算定为三千元。{filler}");
+        index
+            .reindex_all(&[make_note("zh", "日记", &content)])
+            .unwrap();
+
+        let readonly = ChunkIndex::new_readonly(tmp.path().to_path_buf()).unwrap();
+        for index in [&index, &readonly] {
+            let chunks = index.search_chunks("旅行预算是多少", 5).unwrap();
+            assert!(chunks[0].text.contains("旅行预算定为三千元"));
+            assert!(chunks[0].token_estimate <= 1_001);
+        }
+    }
+
     fn make_note(id: &str, title: &str, content: &str) -> Note {
         Note {
             id: id.to_string(),
@@ -308,8 +328,6 @@ mod tests {
             updated_at: Utc::now(),
             schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
             migration_source: None,
-            optimizer_managed: false,
-            wikilinks: vec![],
             parsed_links: vec![],
             properties: HashMap::new(),
             ..Default::default()

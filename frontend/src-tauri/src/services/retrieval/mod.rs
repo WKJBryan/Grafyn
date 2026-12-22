@@ -9,11 +9,11 @@
 //! leverages the Zettelkasten graph structure.
 
 use crate::models::note::{ChunkResult, NoteMeta, RelationType};
-use crate::services::atomic_io::write_atomic;
+use crate::services::canvas_block;
 use crate::services::chunk_index::ChunkIndex;
 use crate::services::graph_index::GraphIndex;
 use crate::services::knowledge_store::KnowledgeStore;
-use crate::services::search::SearchService;
+use crate::services::search::{plain_query, SearchService};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -155,8 +155,6 @@ pub struct RecallResult {
     pub snippet: String,
     pub score: f32,
     pub tags: Vec<String>,
-    pub graph_boost: f32,
-    pub total_score: f32,
 }
 
 impl From<RetrievalResult> for RecallResult {
@@ -167,8 +165,6 @@ impl From<RetrievalResult> for RecallResult {
             snippet: r.snippet,
             score: r.score,
             tags: r.note.tags,
-            graph_boost: 0.0,
-            total_score: r.score,
         }
     }
 }
@@ -191,32 +187,19 @@ struct ExpandedNeighbor {
 /// Temporal + graph-aware retrieval service
 pub struct RetrievalService {
     config: RetrievalConfig,
-    config_path: PathBuf,
 }
 
 impl RetrievalService {
     pub fn new(data_path: PathBuf) -> Self {
         let config_path = data_path.join("retrieval_config.json");
         let config = Self::load_from_disk(&config_path).unwrap_or_default();
-        Self {
-            config,
-            config_path,
-        }
+        Self { config }
     }
 
     fn load_from_disk(path: &PathBuf) -> Result<RetrievalConfig> {
         let data = std::fs::read_to_string(path)?;
         let config: RetrievalConfig = serde_json::from_str(&data)?;
         Ok(config)
-    }
-
-    fn save_to_disk(&self) -> Result<()> {
-        let data = serde_json::to_string_pretty(&self.config)?;
-        if let Some(parent) = self.config_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        write_atomic(&self.config_path, data.as_bytes())?;
-        Ok(())
     }
 
     pub fn get_config(&self) -> &RetrievalConfig {
@@ -226,40 +209,6 @@ impl RetrievalService {
     /// Re-rank keyword search results by recency, status and tag boosts.
     pub fn score_results(&self, results: &mut [crate::models::note::SearchResult]) {
         self.config.priority.score_results(results);
-    }
-
-    pub fn update_config(&mut self, update: RetrievalConfigUpdate) -> Result<RetrievalConfig> {
-        if let Some(v) = update.graph_hop_depth {
-            self.config.graph_hop_depth = v.clamp(1, 3);
-        }
-        if let Some(v) = update.graph_proximity_weight {
-            self.config.graph_proximity_weight = v.clamp(0.0, 1.0);
-        }
-        if let Some(v) = update.hub_boost_weight {
-            self.config.hub_boost_weight = v.clamp(0.0, 1.0);
-        }
-        if let Some(v) = update.hub_threshold {
-            self.config.hub_threshold = v.max(1);
-        }
-        if let Some(v) = update.base_search_limit {
-            self.config.base_search_limit = v.clamp(10, 200);
-        }
-        if let Some(v) = update.default_token_budget {
-            self.config.default_token_budget = v.clamp(1000, 32000);
-        }
-        if let Some(v) = update.chunk_retrieval_enabled {
-            self.config.chunk_retrieval_enabled = v;
-        }
-        if let Some(v) = update.relation_weights {
-            self.config.relation_weights = v;
-        }
-        if let Some(mut v) = update.priority {
-            v.recency_weight = v.recency_weight.clamp(0.0, 1.0);
-            v.recency_half_life_days = v.recency_half_life_days.max(1.0);
-            self.config.priority = v;
-        }
-        self.save_to_disk()?;
-        Ok(self.config.clone())
     }
 
     /// Main retrieval pipeline:
@@ -279,7 +228,7 @@ impl RetrievalService {
     ) -> Result<Vec<RetrievalResult>, String> {
         // Step 1: Tantivy keyword search (base candidates)
         let mut search_results = search
-            .search(query, self.config.base_search_limit)
+            .search(&plain_query(query), self.config.base_search_limit)
             .map_err(|e| e.to_string())?;
 
         // Step 2: Enrich search results with real timestamps from GraphIndex
@@ -405,7 +354,7 @@ impl RetrievalService {
         // Step 1: Search chunks (3x limit since chunks are smaller than notes)
         let search_limit = self.config.base_search_limit * 3;
         let mut chunks = chunk_index
-            .search_chunks(query, search_limit)
+            .search_chunks(&plain_query(query), search_limit)
             .map_err(|e| e.to_string())?;
 
         if chunks.is_empty() {
@@ -428,7 +377,7 @@ impl RetrievalService {
             // Priority scoring (recency, status, tags) via parent note
             if let Some(meta) = graph.get_note_meta(parent_id) {
                 let priority_boost = self.config.priority.compute_boost(&meta);
-                chunk.search_score += priority_boost;
+                chunk.search_score *= 1.0 + priority_boost;
             }
 
             // Graph proximity boost with relation-type weighting
@@ -574,31 +523,26 @@ impl RetrievalService {
     }
 }
 
-/// Drop chunks whose parent note no longer exists on disk.
+/// Drop chunks whose text is no longer in their parent note on disk.
 ///
-/// The chunk index can outlive a note deleted by another process (app vs
-/// grafyn-mcp), so hydration checks the store (a disk read per unique parent).
+/// The chunk index can outlive a note changed or deleted by another process (app vs
+/// grafyn-mcp), and after a vault switch it holds another vault's text, even under an id
+/// both vaults have. So hydration checks the store (a disk read per unique parent).
+/// Whitespace is ignored because segmenting trims and rejoins paragraphs, and the canvas
+/// markers because chunks are indexed without them.
 pub fn retain_resolvable_chunks(chunks: &mut Vec<ChunkResult>, store: &KnowledgeStore) {
-    let mut live: HashMap<String, bool> = HashMap::new();
+    let squash = |text: &str| text.split_whitespace().collect::<String>();
+    let mut parents: HashMap<String, Option<String>> = HashMap::new();
     chunks.retain(|chunk| {
-        *live
+        parents
             .entry(chunk.parent_note_id.clone())
-            .or_insert_with(|| store.get_note(&chunk.parent_note_id).is_ok())
+            .or_insert_with(|| {
+                let note = store.get_note(&chunk.parent_note_id).ok()?;
+                Some(squash(&canvas_block::without_markers(&note.content)))
+            })
+            .as_ref()
+            .is_some_and(|content| content.contains(&squash(&chunk.text)))
     });
-}
-
-/// Partial update for retrieval config
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct RetrievalConfigUpdate {
-    pub graph_hop_depth: Option<usize>,
-    pub graph_proximity_weight: Option<f32>,
-    pub hub_boost_weight: Option<f32>,
-    pub hub_threshold: Option<usize>,
-    pub base_search_limit: Option<usize>,
-    pub default_token_budget: Option<usize>,
-    pub chunk_retrieval_enabled: Option<bool>,
-    pub relation_weights: Option<RelationWeights>,
-    pub priority: Option<PrioritySettings>,
 }
 
 #[cfg(test)]
@@ -610,11 +554,10 @@ mod tests {
     use std::collections::HashMap;
 
     fn make_note(id: &str, title: &str, wikilinks: Vec<&str>) -> Note {
-        let wikilink_strings: Vec<String> = wikilinks.into_iter().map(String::from).collect();
-        let parsed_links = wikilink_strings
-            .iter()
+        let parsed_links = wikilinks
+            .into_iter()
             .map(|title| ParsedLink {
-                target_title: title.clone(),
+                target_title: title.to_string(),
                 target_path: None,
                 relation: RelationType::Untyped,
             })
@@ -631,8 +574,6 @@ mod tests {
             updated_at: Utc::now(),
             schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
             migration_source: None,
-            optimizer_managed: false,
-            wikilinks: wikilink_strings,
             parsed_links,
             properties: HashMap::new(),
             ..Default::default()
@@ -640,7 +581,6 @@ mod tests {
     }
 
     fn make_typed_note(id: &str, title: &str, links: Vec<(&str, RelationType)>) -> Note {
-        let wikilink_strings: Vec<String> = links.iter().map(|(t, _)| t.to_string()).collect();
         let parsed_links = links
             .into_iter()
             .map(|(target, relation)| ParsedLink {
@@ -661,8 +601,6 @@ mod tests {
             updated_at: Utc::now(),
             schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
             migration_source: None,
-            optimizer_managed: false,
-            wikilinks: wikilink_strings,
             parsed_links,
             properties: HashMap::new(),
             ..Default::default()
@@ -700,7 +638,6 @@ mod tests {
                 graph_hop_depth: 1,
                 ..Default::default()
             },
-            config_path: PathBuf::from("/tmp/test_retrieval.json"),
         };
 
         let seeds: HashSet<String> = ["a".to_string()].into_iter().collect();
@@ -729,7 +666,6 @@ mod tests {
 
         let svc = RetrievalService {
             config: RetrievalConfig::default(), // graph_hop_depth: 2
-            config_path: PathBuf::from("/tmp/test_retrieval.json"),
         };
 
         let seeds: HashSet<String> = ["a".to_string()].into_iter().collect();
@@ -761,7 +697,6 @@ mod tests {
                 graph_hop_depth: 1,
                 ..Default::default()
             },
-            config_path: PathBuf::from("/tmp/test_retrieval.json"),
         };
 
         let seeds: HashSet<String> = ["a".to_string()].into_iter().collect();
@@ -788,7 +723,6 @@ mod tests {
                 graph_hop_depth: 2,
                 ..Default::default()
             },
-            config_path: PathBuf::from("/tmp/test_retrieval.json"),
         };
 
         let seeds: HashSet<String> = ["a".to_string()].into_iter().collect();
@@ -797,44 +731,6 @@ mod tests {
         // B is a neighbor, but A (the seed) should NOT appear in neighbors
         assert!(neighbors.contains_key("b"));
         assert!(!neighbors.contains_key("a"));
-    }
-
-    #[test]
-    fn test_config_update_clamps_values() {
-        let dir = std::env::temp_dir().join("test_retrieval_clamp");
-        let _ = std::fs::create_dir_all(&dir);
-
-        let mut svc = RetrievalService::new(dir.clone());
-
-        let updated = svc
-            .update_config(RetrievalConfigUpdate {
-                graph_hop_depth: Some(10),         // max 3
-                graph_proximity_weight: Some(5.0), // max 1.0
-                hub_boost_weight: Some(-1.0),      // min 0.0
-                hub_threshold: Some(0),            // min 1
-                base_search_limit: Some(1),        // min 10
-                default_token_budget: Some(100),   // min 1000
-                chunk_retrieval_enabled: Some(false),
-                relation_weights: None,
-                priority: Some(PrioritySettings {
-                    recency_weight: 2.0,          // max 1.0
-                    recency_half_life_days: 0.0, // min 1.0
-                    ..Default::default()
-                }),
-            })
-            .unwrap();
-
-        assert_eq!(updated.graph_hop_depth, 3);
-        assert_eq!(updated.graph_proximity_weight, 1.0);
-        assert_eq!(updated.hub_boost_weight, 0.0);
-        assert_eq!(updated.hub_threshold, 1);
-        assert_eq!(updated.base_search_limit, 10);
-        assert_eq!(updated.default_token_budget, 1000);
-        assert!(!updated.chunk_retrieval_enabled);
-        assert_eq!(updated.priority.recency_weight, 1.0);
-        assert_eq!(updated.priority.recency_half_life_days, 1.0);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -851,27 +747,20 @@ mod tests {
     }
 
     #[test]
-    fn config_writes_are_atomic_with_no_tmp_litter() {
-        let dir = tempfile::tempdir().expect("temp dir should be created");
-        let mut svc = RetrievalService::new(dir.path().to_path_buf());
-
-        svc.update_config(RetrievalConfigUpdate {
-            graph_hop_depth: Some(1),
-            graph_proximity_weight: None,
-            hub_boost_weight: None,
-            hub_threshold: None,
-            base_search_limit: None,
-            default_token_budget: None,
-            chunk_retrieval_enabled: None,
-            relation_weights: None,
-            priority: None,
-        })
-        .expect("config update should succeed");
-
-        let persisted = std::fs::read_to_string(dir.path().join("retrieval_config.json"))
-            .expect("retrieval_config.json should exist");
-        assert!(persisted.contains("\"graph_hop_depth\": 1"));
-        crate::services::atomic_io::assert_no_tmp_siblings(dir.path());
+    fn a_saved_config_is_read_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let saved = r#"{
+            "graph_hop_depth": 1,
+            "graph_proximity_weight": 0.2,
+            "hub_boost_weight": 0.15,
+            "hub_threshold": 3,
+            "base_search_limit": 20,
+            "chunk_retrieval_enabled": false
+        }"#;
+        std::fs::write(dir.path().join("retrieval_config.json"), saved).unwrap();
+        let service = RetrievalService::new(dir.path().to_path_buf());
+        assert_eq!(service.get_config().base_search_limit, 20);
+        assert!(!service.get_config().chunk_retrieval_enabled);
     }
 
     #[test]
@@ -905,7 +794,6 @@ mod tests {
 
         let svc = RetrievalService {
             config: RetrievalConfig::default(),
-            config_path: PathBuf::from("/tmp/test_retrieval.json"),
         };
 
         let seeds: HashSet<String> = ["a".to_string()].into_iter().collect();
@@ -938,7 +826,6 @@ mod tests {
                 graph_hop_depth: 1,
                 ..Default::default()
             },
-            config_path: PathBuf::from("/tmp/test_retrieval.json"),
         };
 
         let seeds: HashSet<String> = ["a".to_string()].into_iter().collect();
@@ -980,37 +867,155 @@ mod tests {
     }
 
     #[test]
-    fn chunks_with_missing_parent_are_dropped() {
+    fn chunks_whose_text_is_not_in_their_note_are_dropped() {
         let tmp = tempfile::TempDir::new().unwrap();
         let mut store = KnowledgeStore::new(tmp.path().join("vault"), tmp.path().join("data"));
         let live = store
             .create_note(crate::models::note::NoteCreate {
                 title: "Live".into(),
-                content: "still here".into(),
+                content: "Opening line.  \r\n\r\n\r\nstill here".into(),
                 relative_path: None,
                 aliases: Vec::new(),
                 status: NoteStatus::Draft,
                 tags: Vec::new(),
                 schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
                 migration_source: None,
-                optimizer_managed: false,
                 properties: HashMap::new(),
             })
             .unwrap();
-        let chunk = |parent: &str| ChunkResult {
+        let chunk = |parent: &str, text: &str| ChunkResult {
             chunk_id: format!("{parent}::0"),
             parent_note_id: parent.to_string(),
             parent_title: parent.to_string(),
-            text: "text".into(),
+            text: text.into(),
             start_char: 0,
             end_char: 4,
             depth_score: 0.0,
             search_score: 1.0,
             token_estimate: 1,
         };
-        let mut chunks = vec![chunk(&live.id), chunk("deleted-note"), chunk(&live.id)];
+        let mut chunks = vec![
+            chunk(&live.id, "still here"),
+            chunk("deleted-note", "still here"),
+            chunk(&live.id, "of another vault"),
+            chunk(&live.id, "here"),
+            chunk(&live.id, "Opening line.\n\nstill here"),
+        ];
         retain_resolvable_chunks(&mut chunks, &store);
-        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks.len(), 3);
         assert!(chunks.iter().all(|c| c.parent_note_id == live.id));
+        assert!(chunks.iter().all(|c| c.text.ends_with("here")));
+    }
+
+    #[test]
+    fn chunks_of_a_saved_canvas_and_of_the_users_text_below_it_are_kept() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut store = KnowledgeStore::new(tmp.path().join("vault"), tmp.path().join("data"));
+        let mut index = ChunkIndex::new(tmp.path().join("chunks")).unwrap();
+        // One short note, and lengths that put a segment edge (every 100 words) in the end marker.
+        let notes: Vec<Note> = std::iter::once(5)
+            .chain((190..200).chain(290..300).chain(390..400))
+            .map(|words| {
+                let block = canvas_block::wrap(&format!("lighthouse {}", "harbor ".repeat(words)));
+                let content = format!("{block}\nMy decision: {}", "bread ".repeat(words));
+                let create = serde_json::json!({ "title": "Plan", "content": content });
+                store
+                    .create_note(serde_json::from_value(create).unwrap())
+                    .unwrap()
+            })
+            .collect();
+        index.reindex_all(&notes).unwrap();
+
+        for query in ["lighthouse", "decision"] {
+            let mut chunks = index.search_chunks(query, 100).unwrap();
+            for chunk in &chunks {
+                assert!(!chunk.text.contains("GRAFYN") && !chunk.text.contains("--"));
+            }
+            retain_resolvable_chunks(&mut chunks, &store);
+            assert_eq!(chunks.len(), notes.len(), "{query}");
+        }
+    }
+
+    #[test]
+    fn the_priority_boost_scales_a_chunk_score_as_it_scales_a_note_score() {
+        let mut notes = [
+            make_note("a", "Tides", vec![]),
+            make_note("b", "Harbor", vec![]),
+        ];
+        notes[0].status = NoteStatus::Canonical;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut chunks = ChunkIndex::new(tmp.path().to_path_buf()).unwrap();
+        chunks.reindex_all(&notes).unwrap();
+        let mut graph = GraphIndex::new();
+        graph.build_from_notes(&notes);
+        let svc = RetrievalService::new(tmp.path().to_path_buf());
+
+        let plain = chunks.search_chunks("content", 10).unwrap();
+        let boosted = svc
+            .retrieve_chunks(&chunks, &graph, "content", 4000, &[])
+            .unwrap();
+
+        assert_eq!((plain.len(), boosted.len()), (2, 2));
+        for hit in boosted {
+            let id = &hit.parent_note_id;
+            let bm25 = plain.iter().find(|chunk| &chunk.parent_note_id == id).unwrap();
+            let boost = svc.config.priority.compute_boost(&graph.get_note_meta(id).unwrap());
+            let expected = bm25.search_score * (1.0 + boost);
+            assert!((hit.search_score - expected).abs() < 1e-4, "{id}: {}", hit.search_score);
+        }
+    }
+
+    #[test]
+    fn prompt_punctuation_and_operators_neither_break_nor_exclude_notes() {
+        let mut pricing = make_note("pricing", "Pricing", vec![]);
+        pricing.content = "Pricing plan for the C++ project. We use three tiers.".into();
+        let mut zebra = make_note("zebra", "Zebra", vec![]);
+        zebra.content = "Stripes graze at dawn.".into();
+        let notes = [pricing, zebra];
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut search = SearchService::new(tmp.path().to_path_buf()).unwrap();
+        search.reindex_all(&notes).unwrap();
+        let mut chunks = ChunkIndex::new(tmp.path().to_path_buf()).unwrap();
+        chunks.reindex_all(&notes).unwrap();
+        let mut graph = GraphIndex::new();
+        graph.build_from_notes(&notes);
+        let svc = RetrievalService {
+            config: RetrievalConfig::default(),
+        };
+
+        let mut failures = Vec::new();
+        for query in [
+            "Project: plan",
+            "What is C++?",
+            "do NOT use pricing",
+            "why -use pricing",
+            "\"pricing plan",
+            "* pricing",
+            "- pricing\n- tiers",
+            "Decision: pricing (draft [[X]] https://x.y",
+        ] {
+            let found = svc
+                .retrieve(&search, &graph, query, 10, &[])
+                .map(|hits| hits.into_iter().map(|hit| hit.note.id).collect::<Vec<_>>());
+            if found != Ok(vec!["pricing".to_string()]) {
+                failures.push(format!("notes {query:?}: {found:?}"));
+            }
+            let found = svc
+                .retrieve_chunks(&chunks, &graph, query, 4000, &[])
+                .map(|hits| {
+                    hits.into_iter()
+                        .map(|hit| hit.parent_note_id)
+                        .collect::<Vec<_>>()
+                });
+            if found != Ok(vec!["pricing".to_string()]) {
+                failures.push(format!("chunks {query:?}: {found:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+        assert!(svc
+            .retrieve(&search, &graph, " *** ", 10, &[])
+            .unwrap()
+            .is_empty());
     }
 }

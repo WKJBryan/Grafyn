@@ -28,7 +28,7 @@ function mountView() {
       stubs: {
         RouterLink: {
           props: ['to'],
-          template: '<a><slot /></a>'
+          template: '<a :href="to"><slot /></a>'
         }
       }
     }
@@ -41,30 +41,14 @@ describe('ImportView', () => {
     dialog.open.mockResolvedValue('C:/tmp/interview.md')
     api.importApi.preview.mockResolvedValue({
       platform: 'interview',
-      total_conversations: 1,
       total_items: 1,
-      conversations: [
-        {
-          id: 'interview-1',
-          title: 'Interview Transcript',
-          messages: [
-            { role: 'user', content: 'How do you decide?' },
-            { role: 'interviewee', content: 'I need a demo.' }
-          ],
-          metadata: {},
-          suggested_tags: ['interview', 'evidence']
-        }
-      ],
       items: [
         {
           id: 'interview-1',
           title: 'Interview Transcript',
           platform: 'interview',
-          messages: [
-            { role: 'user', content: 'How do you decide?' },
-            { role: 'interviewee', content: 'I need a demo.' }
-          ],
-          metadata: {},
+          messages: [],
+          metadata: { message_count: 2 },
           suggested_tags: ['interview', 'evidence']
         }
       ]
@@ -74,9 +58,22 @@ describe('ImportView', () => {
       skipped: 0,
       note_ids: ['note-1'],
       errors: [],
-      semantic_link_suggestions: [],
       message: 'Imported 1 content item as evidence notes'
     })
+  })
+
+  it('shows why an import failed and offers a way back to the notes', async () => {
+    api.importApi.apply.mockRejectedValue(new Error('disk full'))
+    const wrapper = mountView()
+    expect(wrapper.find('.import-header a[href="/"]').exists()).toBe(true)
+
+    await wrapper.find('[data-guide="import-file-btn"]').trigger('click')
+    await flushPromises()
+    await wrapper.findAll('button').find(button => button.text().includes('Import 1 Selected')).trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('disk full')
+    expect(wrapper.find('.conversation-list').exists()).toBe(true)
   })
 
   it('previews and imports labeled interview transcripts', async () => {
@@ -95,6 +92,7 @@ describe('ImportView', () => {
     expect(api.importApi.preview).toHaveBeenCalledWith('C:/tmp/interview.md')
     expect(wrapper.text()).toContain('interview')
     expect(wrapper.text()).toContain('Interview Transcript')
+    expect(wrapper.text()).toContain('2 messages')
 
     await wrapper.findAll('button').find(button => button.text().includes('Import 1 Selected')).trigger('click')
     await flushPromises()
@@ -103,43 +101,34 @@ describe('ImportView', () => {
     expect(wrapper.text()).toContain('Imported 1 content item as evidence notes')
   })
 
-  it('shows review-only semantic wikilink suggestions after document import', async () => {
+  it('shows the section note count after a document import', async () => {
     api.importApi.preview.mockResolvedValue({
       platform: 'document',
       total_items: 2,
-      total_conversations: 2,
       items: [
         {
           id: 'doc-parent',
           title: 'Example Document',
           platform: 'document',
-          messages: [{ role: 'system', content: '# Example Document' }],
-          metadata: { model_info: ['document_index'] },
+          messages: [],
+          metadata: { message_count: 1, model_info: ['document_index'] },
           suggested_tags: ['document']
         },
         {
           id: 'doc-section',
           title: 'Decision-Making Style',
           platform: 'document',
-          messages: [{ role: 'source', content: 'Part of: [[Example Document]]' }],
-          metadata: { model_info: ['document_section'] },
+          messages: [],
+          metadata: { message_count: 1, model_info: ['document_section'] },
           suggested_tags: ['document']
         }
-      ],
-      conversations: []
+      ]
     })
     api.importApi.apply.mockResolvedValue({
       imported: 2,
       skipped: 0,
       note_ids: ['note-parent', 'note-section'],
       errors: [],
-      semantic_link_suggestions: [
-        {
-          from_title: 'Decision-Making Style',
-          to_title: 'Example Document',
-          reason: 'Section frames the document topic.'
-        }
-      ],
       message: 'Imported 2 content items as evidence notes (1 section note)'
     })
 
@@ -153,9 +142,7 @@ describe('ImportView', () => {
     await wrapper.findAll('button').find(button => button.text().includes('Import 2 Selected')).trigger('click')
     await flushPromises()
 
-    expect(wrapper.text()).toContain('Semantic Wikilink Suggestions')
-    expect(wrapper.text()).toContain('[[Decision-Making Style]]')
-    expect(wrapper.text()).toContain('[[Example Document]]')
+    expect(wrapper.text()).toContain('Imported 2 content items as evidence notes (1 section note)')
   })
 
   it('owns internal scrolling per view scrolling contract (#app is overflow:hidden)', () => {

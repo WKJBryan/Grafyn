@@ -37,26 +37,7 @@ impl GraphIndex {
         Self::default()
     }
 
-    /// Build the graph index from a list of notes
-    pub fn build_index(&mut self, notes: &[NoteMeta]) {
-        self.clear();
-
-        // Build title-to-ID mapping
-        for note in notes {
-            self.title_to_id
-                .insert(note.title.to_lowercase(), note.id.clone());
-            self.path_to_id
-                .insert(note.relative_path.to_lowercase(), note.id.clone());
-            for alias in &note.aliases {
-                self.alias_to_id
-                    .entry(alias.to_lowercase())
-                    .or_insert_with(|| note.id.clone());
-            }
-            self.note_meta.insert(note.id.clone(), note.clone());
-        }
-    }
-
-    /// Build the graph from full notes (with wikilinks)
+    /// Build the graph from full notes
     pub fn build_from_notes(&mut self, notes: &[Note]) {
         self.clear();
         for note in notes {
@@ -364,6 +345,7 @@ impl GraphIndex {
     }
 
     /// Get all notes that the given note links to (outgoing links)
+    #[cfg(test)]
     pub fn get_outgoing(&self, note_id: &str) -> Vec<NoteMeta> {
         self.outgoing
             .get(note_id)
@@ -483,11 +465,6 @@ impl GraphIndex {
             .collect()
     }
 
-    /// Resolve a wikilink title to a note ID
-    pub fn resolve_link(&self, title: &str) -> Option<String> {
-        self.title_to_id.get(&title.to_lowercase()).cloned()
-    }
-
     /// Get note metadata by ID
     pub fn get_note_meta(&self, note_id: &str) -> Option<NoteMeta> {
         self.note_meta.get(note_id).cloned()
@@ -507,30 +484,6 @@ impl GraphIndex {
             .get(note_id)
             .cloned()
             .unwrap_or_default()
-    }
-
-    pub fn get_note_topic_hubs(&self, note_id: &str) -> Vec<NoteMeta> {
-        self.get_note_topic_hub_ids(note_id)
-            .into_iter()
-            .filter_map(|hub_id| self.note_meta.get(&hub_id).cloned())
-            .collect()
-    }
-
-    pub fn get_related_topic_hubs(&self, note_id: &str) -> Vec<NoteMeta> {
-        let mut related = Vec::new();
-        let mut seen = HashSet::new();
-
-        for hub_id in self.get_note_topic_hub_ids(note_id) {
-            for related_hub_id in self.topic_related.get(&hub_id).cloned().unwrap_or_default() {
-                if seen.insert(related_hub_id.clone()) {
-                    if let Some(meta) = self.note_meta.get(&related_hub_id) {
-                        related.push(meta.clone());
-                    }
-                }
-            }
-        }
-
-        related
     }
 
     pub fn topic_relation_score(&self, source_note_id: &str, target_note_id: &str) -> f64 {
@@ -712,22 +665,13 @@ impl GraphIndex {
     }
 
     fn resolve_target_id(&self, parsed_link: &ParsedLink) -> Option<String> {
-        if let Some(target_path) = &parsed_link.target_path {
-            if let Some(target_id) = self.path_to_id.get(&target_path.to_lowercase()) {
-                return Some(target_id.clone());
-            }
-        }
-
-        if let Some(target_id) = self
-            .title_to_id
-            .get(&parsed_link.target_title.to_lowercase())
-        {
-            return Some(target_id.clone());
-        }
-
-        self.alias_to_id
-            .get(&parsed_link.target_title.to_lowercase())
-            .cloned()
+        parsed_link.lookup_keys().iter().find_map(|key| {
+            self.path_to_id
+                .get(key)
+                .or_else(|| self.title_to_id.get(key))
+                .or_else(|| self.alias_to_id.get(key))
+                .cloned()
+        })
     }
 }
 
@@ -823,8 +767,6 @@ mod tests {
             updated_at: Utc::now(),
             schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
             migration_source: None,
-            optimizer_managed: false,
-            wikilinks: links.iter().map(|(target, _)| target.to_string()).collect(),
             parsed_links: links
                 .into_iter()
                 .map(|(target_title, relation)| ParsedLink {
@@ -1025,5 +967,55 @@ mod tests {
         assert_eq!(graph_snapshot(&graph), graph_snapshot(&rebuilt));
         assert_eq!(graph.get_backlinks("gamma").len(), 1);
         assert!(graph.get_backlinks("beta").is_empty());
+    }
+
+    #[test]
+    fn heading_embed_alias_and_relative_links_create_edges() {
+        let vault = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(vault.path().join("sub")).unwrap();
+        for (path, content) in [
+            ("target.md", "# Target\n\nBody"),
+            ("my note.md", "# Spaced\n\nBody"),
+            (
+                "c.md",
+                "---\ntitle: 'C# notes'\naliases: [Sharp]\n---\n\nBody",
+            ),
+            ("outside.md", "# Outside\n\nBody"),
+            ("sub/heading.md", "[[Target#Some Heading]]"),
+            ("sub/block.md", "[[Target#^abc|shown]]"),
+            ("sub/embed.md", "![[Target#Some Heading]]"),
+            ("sub/relative.md", "[x](../target.md#part)"),
+            ("sub/path.md", "[[sub/heading]]"),
+            ("sub/encoded.md", "[x](./../my%20note.md)"),
+            ("sub/titled.md", "[[C# notes]]"),
+            ("sub/alias.md", "[[Sharp#Intro]]"),
+            ("sub/own.md", "[[#Some Heading]]"),
+            ("sub/escape.md", "[x](../../outside.md)"),
+        ] {
+            std::fs::write(vault.path().join(path), content).unwrap();
+        }
+        let store = crate::services::knowledge_store::KnowledgeStore::new(
+            vault.path().to_path_buf(),
+            data.path().to_path_buf(),
+        );
+        let notes = store.cached_full_notes();
+        let mut graph = GraphIndex::new();
+        graph.build_from_notes(&notes);
+        let linked = |path: &str| {
+            let id = &notes.iter().find(|n| n.relative_path == path).unwrap().id;
+            let outgoing = graph.get_outgoing(id);
+            outgoing.into_iter().map(|n| n.title).collect::<Vec<_>>()
+        };
+
+        for path in ["heading", "block", "embed", "relative"] {
+            assert_eq!(linked(&format!("sub/{path}.md")), ["Target"], "{path}");
+        }
+        assert_eq!(linked("sub/path.md"), ["heading"]);
+        assert_eq!(linked("sub/encoded.md"), ["Spaced"]);
+        assert_eq!(linked("sub/titled.md"), ["C# notes"]);
+        assert_eq!(linked("sub/alias.md"), ["C# notes"]);
+        assert!(linked("sub/own.md").is_empty());
+        assert!(linked("sub/escape.md").is_empty());
     }
 }

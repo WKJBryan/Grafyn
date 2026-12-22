@@ -47,32 +47,8 @@ impl PrioritySettings {
     ///
     /// Final score = bm25_score * (1.0 + recency_boost + status_boost + tag_boost)
     pub fn score_results(&self, results: &mut [SearchResult]) {
-        let now = Utc::now();
-
         for result in results.iter_mut() {
-            let mut boost = 0.0_f32;
-
-            // Recency boost: exponential decay based on updated_at
-            let age_days = (now - result.note.updated_at).num_hours() as f32 / 24.0;
-            let decay = (-age_days * 0.693 / self.recency_half_life_days).exp();
-            boost += self.recency_weight * decay;
-
-            // Status boost
-            let status_weight = match result.note.status {
-                NoteStatus::Canonical => self.content_type_weights.canonical,
-                NoteStatus::Evidence => self.content_type_weights.evidence,
-                NoteStatus::Draft => self.content_type_weights.draft,
-            };
-            boost += status_weight - 1.0; // Subtract 1.0 so default status doesn't inflate
-
-            // Tag boosts
-            for tag in &result.note.tags {
-                if let Some(&tag_boost) = self.tag_boosts.get(tag) {
-                    boost += tag_boost;
-                }
-            }
-
-            result.score *= 1.0 + boost;
+            result.score *= 1.0 + self.compute_boost(&result.note);
         }
 
         // Re-sort by final score descending
@@ -83,12 +59,12 @@ impl PrioritySettings {
         });
     }
 
-    /// Compute a priority boost for a single note (for chunk-level retrieval).
+    /// The boost of one note; notes and chunks multiply their score by one plus this.
     pub fn compute_boost(&self, note: &NoteMeta) -> f32 {
         let now = Utc::now();
         let mut boost = 0.0_f32;
 
-        // Recency boost
+        // Recency boost: exponential decay based on updated_at
         let age_days = (now - note.updated_at).num_hours() as f32 / 24.0;
         let decay = (-age_days * 0.693 / self.recency_half_life_days).exp();
         boost += self.recency_weight * decay;
@@ -99,7 +75,7 @@ impl PrioritySettings {
             NoteStatus::Evidence => self.content_type_weights.evidence,
             NoteStatus::Draft => self.content_type_weights.draft,
         };
-        boost += status_weight - 1.0;
+        boost += status_weight - 1.0; // Subtract 1.0 so default status doesn't inflate
 
         // Tag boosts
         for tag in &note.tags {
@@ -137,7 +113,6 @@ mod tests {
                 updated_at: Utc::now() - Duration::days(age_days),
                 schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
                 migration_source: None,
-                optimizer_managed: false,
             },
             score,
             snippet: None,

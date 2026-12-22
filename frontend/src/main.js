@@ -6,15 +6,6 @@ import { settings } from './api/client'
 import { resolveThemePreference, useThemeStore } from './stores/theme'
 import './style.css'
 
-function removeBootstrapSplash() {
-  const splash = document.getElementById('splash-screen')
-  if (splash) {
-    splash.style.transition = 'opacity 0.3s ease'
-    splash.style.opacity = '0'
-    setTimeout(() => splash.remove(), 300)
-  }
-}
-
 let appShellShown = false
 window.addEventListener('grafyn-app-mounted', () => {
   if (appShellShown) return
@@ -25,7 +16,6 @@ window.addEventListener('grafyn-app-mounted', () => {
   if ('__TAURI_INTERNALS__' in window) {
     import('@tauri-apps/api/window').then(({ getCurrentWindow }) => getCurrentWindow().show())
   }
-  requestAnimationFrame(removeBootstrapSplash)
 }, { once: true })
 
 const pinia = createPinia()

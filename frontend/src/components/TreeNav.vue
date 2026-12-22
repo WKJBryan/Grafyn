@@ -30,7 +30,7 @@
             <span class="file-icon">📰</span>
             <span class="file-name">{{ formatTitle(note.title) }}</span>
           </div>
-          <!-- Nested atomics that backlink to this canvas -->
+          <!-- Atomics whose title shares a word with this canvas -->
           <div
             v-if="getAtomicsFor(note).length > 0"
             class="nested-items"
@@ -80,22 +80,6 @@
           >
             <span class="file-icon">{{ getNoteIcon(note) }}</span>
             <span class="file-name">{{ formatTitle(note.title) }}</span>
-          </div>
-          <!-- Nested atomics under containers -->
-          <div
-            v-if="getAtomicsFor(note).length > 0"
-            class="nested-items"
-          >
-            <div 
-              v-for="atomic in getAtomicsFor(note)" 
-              :key="atomic.id"
-              class="nav-item nested"
-              :class="{ active: selectedId === atomic.id }"
-              @click.stop="$emit('select', atomic.id)"
-            >
-              <span class="file-icon">⚛️</span>
-              <span class="file-name">{{ formatAtomicTitle(atomic.title) }}</span>
-            </div>
           </div>
         </div>
       </div>
@@ -162,22 +146,6 @@
             <span class="file-icon">⚛️</span>
             <span class="file-name">{{ formatAtomicTitle(note.title) }}</span>
           </div>
-          <!-- Nested notes that backlink to this atomic -->
-          <div
-            v-if="getAtomicsFor(note).length > 0"
-            class="nested-items"
-          >
-            <div 
-              v-for="child in getAtomicsFor(note)" 
-              :key="child.id"
-              class="nav-item nested"
-              :class="{ active: selectedId === child.id }"
-              @click.stop="$emit('select', child.id)"
-            >
-              <span class="file-icon">{{ getNoteIcon(child) }}</span>
-              <span class="file-name">{{ formatAtomicTitle(child.title) }}</span>
-            </div>
-          </div>
         </div>
       </div>
     </div>
@@ -215,26 +183,24 @@ function toggleSection(sectionName) {
   }
 }
 
-// Canvas exports (notes with source: canvas)
+// Canvas exports written by older versions
 const canvasNotes = computed(() => 
-  props.notes.filter(n => n.source === 'canvas' || n.title?.startsWith('Canvas:'))
+  props.notes.filter(n => n.title?.startsWith('Canvas:'))
 )
 
 // Atomic notes for nesting
 const atomicNotes = computed(() => 
-  props.notes.filter(n => 
-    n.note_type === 'atomic' || n.title?.startsWith('Atomic:')
-  )
+  props.notes.filter(n => n.title?.startsWith('Atomic:'))
 )
 
 // Get non-canvas, non-atomic notes grouped by first tag (topic)
 const topicGroups = computed(() => {
-  const groups = {}
+  const groups = Object.create(null) // a tag can be named 'constructor'
   
   props.notes.forEach(note => {
-    // Skip canvas exports and atomics (atomics are nested under containers)
-    if (note.source === 'canvas' || note.title?.startsWith('Canvas:')) return
-    if (note.note_type === 'atomic' || note.title?.startsWith('Atomic:')) return
+    // Canvas exports and atomics have their own sections
+    if (note.title?.startsWith('Canvas:')) return
+    if (note.title?.startsWith('Atomic:')) return
     
     // Get first tag as topic
     const firstTag = note.tags?.[0]
@@ -268,103 +234,35 @@ const sortedTopics = computed(() => {
 // Notes without any tags
 const uncategorizedNotes = computed(() => 
   props.notes.filter(note => {
-    // Skip canvas exports
-    if (note.source === 'canvas' || note.title?.startsWith('Canvas:')) return false
-    // Skip atomics (they're nested)
-    if (note.note_type === 'atomic' || note.title?.startsWith('Atomic:')) return false
+    // Canvas exports and atomics have their own sections
+    if (note.title?.startsWith('Canvas:')) return false
+    if (note.title?.startsWith('Atomic:')) return false
     // Include if no tags
     return !note.tags || note.tags.length === 0
   })
 )
 
-// Get notes linked to a parent note (by outgoing links, backlinks, or container_of)
-// Works for any note type including atomic notes
-function getAtomicsFor(containerNote) {
-  if (!containerNote) return []
-  
-  const containerTitle = containerNote.title?.toLowerCase() || ''
-  const containerTitleClean = containerTitle.replace('canvas:', '').replace('atomic:', '').trim()
-  
-  return atomicNotes.value.filter(atomic => {
-    // IMPORTANT: Never match a note to itself
-    if (atomic.id === containerNote.id) return false
-    
-    // 1. Check if atomic has an outgoing link to this container (wikilinks are titles)
-    if (atomic.outgoing_links?.length) {
-      const hasLinkToContainer = atomic.outgoing_links.some(link => {
-        const linkLower = link.toLowerCase()
-        // Check exact match or if the link contains the container title
-        return linkLower === containerTitle || 
-               linkLower === containerTitleClean ||
-               linkLower.includes(containerTitleClean)
-      })
-      if (hasLinkToContainer) return true
-    }
-    
-    // 2. Check if container lists this atomic in container_of
-    if (containerNote.container_of?.includes(atomic.id)) {
-      return true
-    }
-    
-    // 3. Check if atomic's outgoing_links match container ID (fallback)
-    if (atomic.outgoing_links?.includes(containerNote.id)) {
-      return true
-    }
-    
-    // 4. For Canvas exports only, check if atomic was likely distilled from it
-    const atomicTitle = atomic.title?.toLowerCase() || ''
-    if (containerNote.source === 'canvas' || containerNote.title?.startsWith('Canvas:')) {
-      // Check if atomic mentions key parts of the canvas title
-      const titleParts = containerTitleClean.split(/[\s/]+/).filter(w => w.length > 2)
-      if (titleParts.length > 0 && titleParts.some(part => atomicTitle.includes(part))) {
-        return true
-      }
-    }
-    
-    // NOTE: Removed keyword fallback matching to avoid false positives and potential circular refs
-    // Children should explicitly link to their parent via wikilinks or container_of
-    
-    return false
-  })
+// Atomics likely distilled from a canvas export: their title shares a word with it
+function getAtomicsFor(canvasNote) {
+  const titleParts = canvasNote.title.toLowerCase()
+    .replace('canvas:', '')
+    .split(/[\s/]+/)
+    .filter(w => w.length > 2)
+
+  return atomicNotes.value.filter(atomic =>
+    titleParts.some(part => atomic.title.toLowerCase().includes(part))
+  )
 }
 
-// Orphan atomics = atomics not matched to any container (including canvas notes and other atomics)
+// Atomics not shown under a canvas export
 const orphanAtomics = computed(() => {
-  const matched = new Set()
-  
-  // Check atomics nested under canvas notes
-  canvasNotes.value.forEach(note => {
-    getAtomicsFor(note).forEach(a => matched.add(a.id))
-  })
-  
-  // Check atomics nested under topic notes
-  sortedTopics.value.forEach(topic => {
-    topic.notes.forEach(note => {
-      getAtomicsFor(note).forEach(a => matched.add(a.id))
-    })
-  })
-  
-  // Check atomics nested under uncategorized notes
-  uncategorizedNotes.value.forEach(note => {
-    getAtomicsFor(note).forEach(a => matched.add(a.id))
-  })
-  
-  // First pass: get initial orphans (atomics not under other containers)
-  const initialOrphans = atomicNotes.value.filter(a => !matched.has(a.id))
-  
-  // Check atomics nested under other atomics (to avoid duplicates)
-  initialOrphans.forEach(note => {
-    getAtomicsFor(note).forEach(a => matched.add(a.id))
-  })
-  
+  const matched = new Set(canvasNotes.value.flatMap(getAtomicsFor).map(a => a.id))
   return atomicNotes.value.filter(a => !matched.has(a.id))
 })
 
 // Get icon based on note type
 function getNoteIcon(note) {
-  if (note.note_type === 'hub' || note.title?.startsWith('Hub:')) return '🗺️'
-  if (note.note_type === 'container') return '📂'
-  if (note.note_type === 'atomic') return '⚛️'
+  if (note.title?.startsWith('Hub:')) return '🗺️'
   return '📄'
 }
 

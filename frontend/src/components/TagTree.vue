@@ -64,13 +64,13 @@ const loading = ref(false)
 const selectedTags = ref(new Set())
 
 const tagTree = computed(() => {
-  const tree = {}
+  const tree = Object.create(null) // a tag can be named 'constructor'
   for (const tag of props.tags) {
     const parts = tag.split('/')
     let current = tree
     for (let i = 0; i < parts.length; i++) {
       const part = parts[i]
-      if (!current[part]) current[part] = {}
+      if (!current[part]) current[part] = Object.create(null)
       current = current[part]
     }
   }
@@ -78,7 +78,7 @@ const tagTree = computed(() => {
 })
 
 const tagCounts = computed(() => {
-  const counts = {}
+  const counts = Object.create(null)
   for (const tag of props.tags) {
     counts[tag] = (counts[tag] || 0) + 1
     const parts = tag.split('/')

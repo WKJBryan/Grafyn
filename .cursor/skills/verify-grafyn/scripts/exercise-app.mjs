@@ -228,12 +228,9 @@ async function main() {
     const serverName = info.serverInfo?.name ?? 'unknown'
     const serverVersion = info.serverInfo?.version ?? 'unknown'
     const protocol = info.protocolVersion ?? 'missing'
-    pass(
-      'initialize',
-      `serverInfo ${serverName} ${serverVersion}, protocol ${protocol}`,
-    )
-    // get_info() leaves serverInfo at rmcp's Default, so the name is "rmcp".
-    // The instructions string is what identifies this process as Grafyn.
+    const initialized = `serverInfo ${serverName} ${serverVersion}, protocol ${protocol}`
+    if (serverName !== 'grafyn') fail('initialize', initialized)
+    else pass('initialize', initialized)
     const instructions = String(info.instructions ?? '')
     if (!instructions.includes('Grafyn')) {
       fail('initialize instructions name Grafyn', JSON.stringify(info.instructions))
@@ -461,22 +458,18 @@ async function main() {
     second.notify('notifications/initialized')
     const probe = await second.tool('create_note', {
       title: 'Lock Probe Note',
-      content: 'Written while another grafyn-mcp holds the search writer.',
+      content: 'Written with lockprobetoken while another grafyn-mcp is open.',
       tags: [],
       status: 'draft',
     })
-    const stderr = second.stderr
-    const warned =
-      typeof probe.data === 'object' &&
-      probe.data &&
-      String(probe.data.warning ?? '').includes('stale until reindex')
-    if (secondInit.error || probe.isError || !warned || !/read-only search/i.test(stderr)) {
+    const probeHits = await second.tool('search_notes', { query: 'lockprobetoken' })
+    if (secondInit.error || probe.isError || probe.data?.warning || !probeHits.text.includes(probe.data?.id)) {
       fail(
-        'second server is read-only',
-        `init=${JSON.stringify(secondInit.error ?? secondInit.result?.serverInfo)} warning=${probe.data?.warning} stderr=${stderr.slice(-800)}`,
+        'second server can index while the first is open',
+        `init=${JSON.stringify(secondInit.error ?? secondInit.result?.serverInfo)} warning=${probe.data?.warning} search=${probeHits.text} stderr=${second.stderr.slice(-800)}`,
       )
     } else {
-      pass('second server is read-only', 'search writer stays with the first process')
+      pass('second server can index while the first is open', 'no process keeps the search writer')
     }
     if (probe.data?.id) {
       await second.tool('delete_note', { id: probe.data.id })

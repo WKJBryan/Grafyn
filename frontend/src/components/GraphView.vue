@@ -143,6 +143,7 @@ let nodes = []
 let links = []
 let allNodes = []  // Unfiltered data
 let allLinks = []
+let drawnGraph = null
 
 // Settings state
 const currentFilters = ref({
@@ -204,10 +205,13 @@ watch(graphReady, (isReady, wasReady) => {
 })
 
 async function loadGraph() {
-  loading.value = true
+  loading.value = drawnGraph === null
   loadError.value = null
   try {
     const data = await graphApi.full()
+    // Redrawing resets zoom and pan, and the backend lists items in no fixed order
+    const graph = [...data.nodes, ...data.links].map(item => JSON.stringify(item)).sort().join()
+    if (graph === drawnGraph) return
     allNodes = data.nodes.map(d => ({ ...d })) // Clone to avoid mutation issues
     allLinks = data.links.map(d => ({ ...d }))
 
@@ -218,6 +222,7 @@ async function loadGraph() {
 
     applyFilters()
     initGraph()
+    drawnGraph = graph
   } catch (error) {
     console.error('Failed to load graph:', error)
     loadError.value = error?.message || 'Failed to load graph'
@@ -568,6 +573,7 @@ function makeDrag(simulation) {
 }
 
 function refreshGraph() {
+  drawnGraph = null
   loadGraph()
 }
 

@@ -25,7 +25,6 @@ tauri-build = { version = "2", features = [], optional = true }
 # Tauri core (optional — only needed for the desktop app binary)
 tauri = { version = "2", optional = true, features = [] }
 tauri-plugin-dialog = { version = "2", optional = true }
-tauri-plugin-process = { version = "2", optional = true }
 tauri-plugin-shell = { version = "2", optional = true }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -36,7 +35,6 @@ tokio = { version = "1.0", features = ["rt-multi-thread", "sync", "macros", "fs"
 # File handling
 gray_matter = "0.2"
 walkdir = "2.4"
-notify = "6.1"
 serde_yaml = "0.9"
 zip = "0.6"
 quick-xml = "0.39"
@@ -45,9 +43,6 @@ lopdf = "0.34"
 
 # Search
 tantivy = "0.22"
-
-# Graph data structure
-petgraph = "0.6"
 
 # Regex for wikilink parsing
 regex = "1.10"
@@ -85,7 +80,6 @@ tauri-app = [
     "dep:tauri",
     "dep:tauri-build",
     "dep:tauri-plugin-dialog",
-    "dep:tauri-plugin-process",
     "dep:tauri-plugin-shell",
     "dep:tauri-plugin-updater",
 ]

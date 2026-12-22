@@ -1,23 +1,24 @@
 #[cfg(test)]
 use super::decisions::parse_twin_prediction;
-use super::shared::fnv1a64;
+#[cfg(test)]
+use super::records::fixed_sentence;
+use super::records::is_fixed_sentence;
+use super::shared::{fnv1a64, payload_string};
 use super::TwinStore;
-use crate::models::twin::{
-    ConstitutionStatus, ExportBundle, ExportFileSummary, PromotionState, TraceEventType,
-    TwinExportRequest, TwinPrediction, UserRecord,
-};
 #[cfg(test)]
 use crate::models::twin::{
-    DecisionEpisodeCreate, DecisionOutcomeUpdate, EvidenceRef, PrimitiveDecisionAssessment,
+    ConstitutionStatus, DecisionEpisodeCreate, DecisionOutcomeUpdate, PrimitiveDecisionAssessment,
     RecordOrigin, UserRecordCreate,
+};
+use crate::models::twin::{
+    DecisionEpisode, EvidenceRef, ExportBundle, ExportFileSummary, PromotionState, ReflectionCard,
+    SessionTrace, TraceEvent, TraceEventType, TwinExportRequest, TwinPrediction, UserRecord,
 };
 use crate::services::atomic_io::write_atomic;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use serde_json::{json, Value};
-#[cfg(test)]
-use std::collections::HashMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 const DEFAULT_EVAL_PERCENTAGE: u8 = 10;
@@ -30,10 +31,131 @@ enum ExportSplit {
     Holdout,
 }
 
+/// Removes what the model wrote from its context, and returns how many predictions had some.
+fn withhold_prediction_text(episode: &mut DecisionEpisode) -> usize {
+    let mut withheld = 0;
+    for prediction in episode
+        .twin_prediction
+        .iter_mut()
+        .chain(&mut episode.shadow_predictions)
+        // This comparator is asked without any context.
+        .filter(|prediction| prediction.variant.as_deref() != Some("no_context"))
+    {
+        let mut had_text = prediction.rationale.take().is_some();
+        // Without a match this is the raw answer, not one of the options.
+        if prediction.matched_option_index.is_none() {
+            had_text |= !prediction.predicted_option.is_empty();
+            prediction.predicted_option.clear();
+        }
+        prediction.text_withheld = had_text;
+        withheld += usize::from(had_text);
+    }
+    withheld
+}
+
+/// Removes model text, and the reasons given about it, from a feedback event's payload or
+/// from the metadata of the record made from it.
+fn withhold_feedback_text(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(withhold_feedback_text),
+        Value::Object(fields) => {
+            for key in [
+                "response_content",
+                "response_excerpt",
+                "rationale",
+                "question",
+                "crux",
+                "sides",
+                "winner_stance",
+            ] {
+                fields.remove(key);
+            }
+            fields.values_mut().for_each(withhold_feedback_text);
+        }
+        _ => {}
+    }
+}
+
+fn is_feedback(event_type: &TraceEventType) -> bool {
+    matches!(
+        event_type,
+        TraceEventType::FeedbackRecorded
+            | TraceEventType::RankingRecorded
+            | TraceEventType::InsightCaptured
+            | TraceEventType::DebateVerdictRecorded
+    )
+}
+
+/// The tiles whose answers a feedback event is about.
+fn feedback_tile_ids(payload: &Value) -> Vec<&str> {
+    let ranked = payload["ranked_responses"].as_array().into_iter().flatten();
+    [payload, &payload["response"], &payload["evidence"]]
+        .into_iter()
+        .chain(ranked.map(|entry| &entry["response"]))
+        .filter_map(|answer| answer["tile_id"].as_str())
+        .collect()
+}
+
+fn cited_twin_ids(card: &ReflectionCard) -> impl Iterator<Item = &String> {
+    card.cited_user_record_ids
+        .iter()
+        .chain(&card.cited_constitution_item_ids)
+        .chain(&card.cited_action_gap_ids)
+}
+
+/// Ids of the twin sources in each tile's prompt and in the answers it follows; `None` when
+/// they are not known.
+fn prompt_sources(traces: &[SessionTrace]) -> HashMap<String, Option<HashSet<String>>> {
+    let mut sources = HashMap::<String, Option<HashSet<String>>>::new();
+    for trace in traces {
+        let mut has_debate = false;
+        for event in &trace.events {
+            let payload = &event.payload;
+            match event.event_type {
+                TraceEventType::DebateStarted => has_debate = true,
+                // These answers got a new context, which no event records.
+                TraceEventType::ModelsAdded | TraceEventType::ResponseRegenerated => {
+                    if let Some(tile_id) = payload_string(payload, &["tile_id"]) {
+                        sources.insert(tile_id, None);
+                    }
+                }
+                TraceEventType::PromptSubmitted => {
+                    let Some(tile_id) = payload_string(payload, &["tile_id"]) else {
+                        continue;
+                    };
+                    let inherited = match payload_string(payload, &["parent_tile_id"]) {
+                        Some(parent_id) => sources.get(&parent_id).cloned().flatten(),
+                        // A reply to a debate looks the same as a first prompt.
+                        None => (!has_debate).then(HashSet::new),
+                    };
+                    // Events without this key are older than the ids.
+                    let known = inherited.filter(|_| payload.get("action_gap_ids").is_some());
+                    let ids = known.map(|mut ids| {
+                        // The prompt states the decision and the user's leaning.
+                        ids.extend(payload_string(payload, &["decision_episode_id"]));
+                        for key in [
+                            "approved_twin_record_ids",
+                            "candidate_twin_record_ids",
+                            "constitution_item_ids",
+                            "action_gap_ids",
+                            "decision_case_ids",
+                        ] {
+                            let values = payload[key].as_array().into_iter().flatten();
+                            ids.extend(values.filter_map(Value::as_str).map(str::to_string));
+                        }
+                        ids
+                    });
+                    sources.insert(tile_id, ids);
+                }
+                _ => {}
+            }
+        }
+    }
+    sources
+}
+
 impl TwinStore {
     pub fn export_bundle(&mut self, request: TwinExportRequest) -> Result<ExportBundle> {
-        self.ensure_record_cache()?;
-
         let eval_percentage = request.eval_percentage.unwrap_or(DEFAULT_EVAL_PERCENTAGE);
         let holdout_percentage = request
             .holdout_percentage
@@ -70,8 +192,164 @@ impl TwinStore {
         let feedback_events_path = output_dir.join("feedback_events.jsonl");
         let manifest_path = output_dir.join("manifest.json");
 
-        let mut records: Vec<UserRecord> = self.record_cache.values().cloned().collect();
+        // Privacy rule: no private text leaves the machine, nor any copy of it, nor model text
+        // that may quote it. Unknown sources count as private ones.
+        let items = self.list_constitution_items()?;
+        let gaps = self.list_action_gaps()?;
+        let private_ids = self.private_ids(&items, &gaps)?;
+        let (private_items, mut constitution_items): (Vec<_>, Vec<_>) = items
+            .into_iter()
+            .partition(|item| private_ids.contains(&item.id));
+        constitution_items.retain(|item| !self.is_retired_copy(item));
+        let (private_gaps, mut action_gaps): (Vec<_>, Vec<_>) = gaps
+            .into_iter()
+            .partition(|gap| private_ids.contains(&gap.id));
+        let (private_episodes, episodes): (Vec<_>, Vec<_>) = self
+            .list_decision_episodes()?
+            .into_iter()
+            .partition(|episode| private_ids.contains(&episode.id));
+        let (private_records, mut records): (Vec<UserRecord>, Vec<UserRecord>) = self
+            .record_cache
+            .values()
+            .cloned()
+            .partition(|record| private_ids.contains(&record.id));
         records.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let traces = self.list_session_traces()?;
+        let cards = self.list_reflection_cards()?;
+        let may_quote_private = |ids: &Option<HashSet<String>>| {
+            !private_ids.is_empty()
+                && ids
+                    .as_ref()
+                    .is_none_or(|ids| !ids.is_disjoint(&private_ids))
+        };
+        let mut tile_sources = prompt_sources(&traces);
+        // The card's text can quote what it cites, so the whole card goes.
+        let private_card_ids = cards
+            .iter()
+            .filter(|card| {
+                private_ids.contains(&card.decision_episode_id)
+                    || cited_twin_ids(card).any(|id| private_ids.contains(id))
+                    || tile_sources
+                        .get(&card.tile_id)
+                        .is_some_and(may_quote_private)
+            })
+            .map(|card| card.id.clone())
+            .collect::<HashSet<_>>();
+        for card in &cards {
+            let sources = tile_sources
+                .entry(card.tile_id.clone())
+                .or_insert_with(|| Some(HashSet::new()));
+            if let Some(ids) = sources {
+                ids.insert(card.decision_episode_id.clone());
+                ids.extend(cited_twin_ids(card).cloned());
+            }
+        }
+        let tile_may_quote_private =
+            |tile_id: &str| may_quote_private(tile_sources.get(tile_id).unwrap_or(&None));
+        // A seal without context_refs held what its tile's answer cites. When that is nothing,
+        // the seal had a context of its own, which was not recorded.
+        let citing_episode_ids = cards
+            .iter()
+            .filter(|card| cited_twin_ids(card).next().is_some())
+            .map(|card| card.decision_episode_id.as_str())
+            .collect::<HashSet<_>>();
+        let prediction_may_quote_private = |episode: &DecisionEpisode| {
+            let refs = episode.twin_prediction.as_ref().map(|p| &p.context_refs);
+            match refs.filter(|refs| !refs.is_empty()) {
+                Some(refs) => refs.iter().any(|id| private_ids.contains(id)),
+                None if citing_episode_ids.contains(episode.id.as_str()) => {
+                    tile_may_quote_private(&episode.tile_id)
+                }
+                None => !private_ids.is_empty(),
+            }
+        };
+
+        // Evidence refs quote their event, so a private record's event must not leave through
+        // another record or item that cites it. A damaged record's events are known only
+        // from its copies. A fixed sentence cites every event of its type, so hiding it says
+        // nothing about the events themselves.
+        let quotes_its_events = |record: &&UserRecord| !is_fixed_sentence(record);
+        let private_tile_ids = private_episodes
+            .iter()
+            .map(|episode| episode.tile_id.as_str())
+            .collect::<HashSet<_>>();
+        let feedback_events = || {
+            traces
+                .iter()
+                .flat_map(|trace| &trace.events)
+                .filter(|event| is_feedback(&event.event_type))
+        };
+        // A damaged record cannot name its insight, so one that no other record names may be it.
+        let damaged_records = self.damaged_record_ids()?.len();
+        let named_event_ids = private_records
+            .iter()
+            .chain(&records)
+            .filter(quotes_its_events)
+            .flat_map(|record| &record.evidence_refs)
+            .map(|evidence| evidence.event_id.as_str())
+            .collect::<HashSet<_>>();
+        let is_lost_insight = |event: &&TraceEvent| {
+            damaged_records > 0
+                && event.event_type == TraceEventType::InsightCaptured
+                && !named_event_ids.contains(event.id.as_str())
+        };
+        let private_event_ids = private_records
+            .iter()
+            .filter(quotes_its_events)
+            .flat_map(|record| &record.evidence_refs)
+            .chain(
+                private_items
+                    .iter()
+                    .filter(|item| item.source.as_deref() != Some("behavior_inference"))
+                    .flat_map(|item| &item.evidence_refs),
+            )
+            .chain(private_gaps.iter().flat_map(|gap| &gap.evidence_refs))
+            .map(|evidence| evidence.event_id.clone())
+            .chain(
+                feedback_events()
+                    .filter(|event| {
+                        feedback_tile_ids(&event.payload)
+                            .iter()
+                            .any(|tile_id| private_tile_ids.contains(tile_id))
+                            || is_lost_insight(event)
+                    })
+                    .map(|event| event.id.clone()),
+            )
+            .collect::<HashSet<_>>();
+        let withheld_event_ids = feedback_events()
+            .filter(|event| {
+                let tile_ids = feedback_tile_ids(&event.payload);
+                if tile_ids.is_empty() {
+                    // A verdict quotes the debate; an insight about no answer is the user's own.
+                    return !private_ids.is_empty()
+                        && event.event_type == TraceEventType::DebateVerdictRecorded;
+                }
+                tile_ids.into_iter().any(&tile_may_quote_private)
+            })
+            .map(|event| event.id.clone())
+            .collect::<HashSet<_>>();
+        let clean_evidence = |evidence_refs: &mut Vec<EvidenceRef>| {
+            evidence_refs.retain(|evidence| !private_event_ids.contains(&evidence.event_id));
+            for evidence in evidence_refs {
+                if withheld_event_ids.contains(&evidence.event_id) {
+                    evidence.note = None;
+                    evidence.excerpt = None;
+                }
+            }
+        };
+        // Ranking / Matches-Me / insight raw material. Privacy rule: skip
+        // events that are evidence for records now marked Rejected, Private,
+        // or NoTrain.
+        let mut excluded_event_ids = private_event_ids.clone();
+        excluded_event_ids.extend(
+            records
+                .iter()
+                .filter(|record| record.promotion_state == PromotionState::Rejected)
+                .filter(quotes_its_events)
+                .flat_map(|record| &record.evidence_refs)
+                .map(|evidence| evidence.event_id.clone()),
+        );
 
         let mut approved_lines = Vec::new();
         let mut candidate_lines = Vec::new();
@@ -80,13 +358,22 @@ impl TwinStore {
         let mut eval_lines = Vec::new();
         let mut holdout_lines = Vec::new();
         let mut included_record_ids = Vec::new();
-        let mut private_or_no_train_record_ids = Vec::new();
 
-        for record in records {
-            let line = serde_json::to_string(&Self::record_to_export_value(&record))?;
+        for mut record in records {
+            let withheld = quotes_its_events(&&record)
+                && record
+                    .evidence_refs
+                    .iter()
+                    .any(|evidence| withheld_event_ids.contains(&evidence.event_id));
+            clean_evidence(&mut record.evidence_refs);
+            let mut value = Self::record_to_export_value(&record);
+            if withheld {
+                withhold_feedback_text(&mut value["metadata"]);
+            }
+            let line = serde_json::to_string(&value)?;
 
             match record.promotion_state {
-                PromotionState::AutoPromoted | PromotionState::Endorsed => {
+                PromotionState::Endorsed => {
                     included_record_ids.push(record.id.clone());
                     approved_lines.push(line.clone());
                     match Self::split_for_record(&record, eval_percentage, holdout_percentage) {
@@ -101,9 +388,7 @@ impl TwinStore {
                 PromotionState::Rejected => {
                     rejected_lines.push(line);
                 }
-                PromotionState::Private | PromotionState::NoTrain => {
-                    private_or_no_train_record_ids.push(record.id.clone());
-                }
+                PromotionState::Private | PromotionState::NoTrain => {}
             }
         }
 
@@ -113,11 +398,19 @@ impl TwinStore {
         self.write_jsonl_file(&train_path, &train_lines)?;
         self.write_jsonl_file(&eval_path, &eval_lines)?;
         self.write_jsonl_file(&holdout_path, &holdout_lines)?;
-        let decision_mirror_config = self.get_decision_mirror_config()?;
+
+        let mut withheld_predictions = 0_usize;
         let benchmark_lines = self
             .list_decision_episodes_with_reflections()?
             .into_iter()
-            .map(|entry| {
+            .filter(|entry| !private_ids.contains(&entry.episode.id))
+            .map(|mut entry| {
+                entry
+                    .reflection_cards
+                    .retain(|card| !private_card_ids.contains(&card.id));
+                if prediction_may_quote_private(&entry.episode) {
+                    withheld_predictions += withhold_prediction_text(&mut entry.episode);
+                }
                 serde_json::to_string(&json!({
                     "variant": "decision_mirror",
                     "baseline_variants": [
@@ -127,42 +420,38 @@ impl TwinStore {
                         "twin_rag",
                         "decision_mirror"
                     ],
-                    "config": decision_mirror_config.clone(),
                     "episode": entry.episode,
                     "reflection_cards": entry.reflection_cards,
                 }))
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
         self.write_jsonl_file(&benchmark_path, &benchmark_lines)?;
-        // Privacy rule (mirrors records): Private/NoTrain items never leave the machine.
-        let exportable = |status: &ConstitutionStatus| {
-            !matches!(
-                status,
-                ConstitutionStatus::Private | ConstitutionStatus::NoTrain
-            )
-        };
-        let constitution_lines = self
-            .list_constitution_items()?
-            .into_iter()
-            .filter(|item| exportable(&item.status))
-            .map(|item| serde_json::to_string(&item))
+        let constitution_lines = constitution_items
+            .iter_mut()
+            .map(|item| {
+                clean_evidence(&mut item.evidence_refs);
+                serde_json::to_string(item)
+            })
             .collect::<std::result::Result<Vec<_>, _>>()?;
         self.write_jsonl_file(&constitution_path, &constitution_lines)?;
-        let action_gap_lines = self
-            .list_action_gaps()?
-            .into_iter()
-            .filter(|gap| exportable(&gap.status))
-            .map(|gap| serde_json::to_string(&gap))
+        let action_gap_lines = action_gaps
+            .iter_mut()
+            .map(|gap| {
+                clean_evidence(&mut gap.evidence_refs);
+                serde_json::to_string(gap)
+            })
             .collect::<std::result::Result<Vec<_>, _>>()?;
         self.write_jsonl_file(&action_gaps_path, &action_gap_lines)?;
 
         // Decision episodes with sealed-prediction integrity: while an
         // episode has no recorded choice, its prediction exports as a
         // non-revealing stub so the bet cannot leak through an early export.
-        let decision_episode_lines = self
-            .list_decision_episodes()?
+        let decision_episode_lines = episodes
             .into_iter()
-            .map(|episode| {
+            .map(|mut episode| {
+                if prediction_may_quote_private(&episode) {
+                    withhold_prediction_text(&mut episode);
+                }
                 let mut value = serde_json::to_value(&episode)?;
                 if episode.chosen_option.is_none() {
                     let stub = |prediction: &TwinPrediction| {
@@ -188,54 +477,33 @@ impl TwinStore {
             .collect::<Result<Vec<_>>>()?;
         self.write_jsonl_file(&decision_episodes_path, &decision_episode_lines)?;
 
-        // Ranking / Matches-Me / insight raw material. Privacy rule: skip
-        // events that are evidence for records now marked Rejected, Private,
-        // or NoTrain.
-        let excluded_event_ids: HashSet<String> = self
-            .record_cache
-            .values()
-            .filter(|record| {
-                matches!(
-                    record.promotion_state,
-                    PromotionState::Rejected | PromotionState::Private | PromotionState::NoTrain
-                )
-            })
-            .flat_map(|record| {
-                record
-                    .evidence_refs
-                    .iter()
-                    .map(|evidence| evidence.event_id.clone())
-            })
-            .collect();
-        let feedback_event_lines = self
-            .list_session_traces()?
-            .into_iter()
-            .flat_map(|trace| {
-                let session_id = trace.session_id.clone();
-                let trace_id = trace.id.clone();
-                trace
-                    .events
-                    .into_iter()
-                    .filter(|event| {
-                        matches!(
-                            event.event_type,
-                            TraceEventType::FeedbackRecorded
-                                | TraceEventType::RankingRecorded
-                                | TraceEventType::InsightCaptured
-                                | TraceEventType::DebateVerdictRecorded
-                        ) && !excluded_event_ids.contains(&event.id)
-                    })
-                    .map(move |event| {
-                        serde_json::to_string(&serde_json::json!({
-                            "session_id": session_id,
-                            "trace_id": trace_id,
-                            "event": event,
-                        }))
-                        .map_err(anyhow::Error::from)
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut excluded_feedback_events = 0_usize;
+        let mut withheld_feedback_texts = 0_usize;
+        let mut feedback_event_lines = Vec::new();
+        for trace in &traces {
+            for event in trace
+                .events
+                .iter()
+                .filter(|event| is_feedback(&event.event_type))
+            {
+                if excluded_event_ids.contains(&event.id) {
+                    excluded_feedback_events += 1;
+                    continue;
+                }
+                let text_withheld = withheld_event_ids.contains(&event.id);
+                let mut event = serde_json::to_value(event)?;
+                if text_withheld {
+                    withheld_feedback_texts += 1;
+                    withhold_feedback_text(&mut event["payload"]);
+                }
+                feedback_event_lines.push(serde_json::to_string(&json!({
+                    "session_id": trace.session_id,
+                    "trace_id": trace.id,
+                    "event": event,
+                    "text_withheld": text_withheld,
+                }))?);
+            }
+        }
         self.write_jsonl_file(&feedback_events_path, &feedback_event_lines)?;
 
         let manifest = serde_json::json!({
@@ -247,7 +515,17 @@ impl TwinStore {
             // same moment, variants "no_context" and "reasoning_on"; stubbed
             // pre-outcome like the primary); predictions carry variant and
             // reasoning_effort.
-            "bundle_schema_version": 4,
+            // v5: the primary prediction carries context_refs (ids of what its system prompt
+            // held). Private records, items, gaps and decisions, their copies, and reflection
+            // cards that may quote them are dropped. Other model text that may quote one is
+            // removed and marked "text_withheld": a prediction's rationale, its
+            // predicted_option if that matched no option, and the answers and reasons in
+            // feedback events. excluded_counts has the number of each.
+            // v6: approved records are only those the user endorsed, never "auto_promoted", and
+            // unendorsed fixed sentences of older versions are in no record or Constitution file;
+            // old cards and predictions still quote them. Benchmark lines have no "config"; reflection cards have no "scores", and their evidence packets no
+            // "weight" or "config_snapshot".
+            "bundle_schema_version": 6,
             // shortcut: split assignments changed once when the hash moved to FNV-1a over
             // record.id; external harnesses must not mix holdouts across split_method values.
             "split_method": "fnv1a64-id",
@@ -291,7 +569,15 @@ impl TwinStore {
                 },
             },
             "excluded_counts": {
-                "private_or_no_train": private_or_no_train_record_ids.len(),
+                "private_or_no_train": private_records.len(),
+                "damaged_records": damaged_records,
+                "constitution_items": private_items.len(),
+                "action_gaps": private_gaps.len(),
+                "reflection_cards": private_card_ids.len(),
+                "decision_episodes": private_episodes.len(),
+                "feedback_events": excluded_feedback_events,
+                "prediction_texts": withheld_predictions,
+                "feedback_texts": withheld_feedback_texts,
             }
         });
         self.write_pretty_json(&manifest_path, &manifest)?;
@@ -344,7 +630,7 @@ impl TwinStore {
             },
             manifest_path: manifest_path.display().to_string(),
             included_records: train_lines.len() + eval_lines.len() + holdout_lines.len(),
-            excluded_records: private_or_no_train_record_ids.len(),
+            excluded_records: private_records.len(),
         })
     }
 
@@ -398,416 +684,4 @@ impl TwinStore {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::models::twin::{default_record_confidence, PromotionState, UserRecordKind};
-    use tempfile::tempdir;
-
-    #[test]
-    fn export_separates_approved_candidate_and_rejected_records() {
-        let temp_dir = tempdir().expect("temp dir should be created");
-        let mut store = TwinStore::new(temp_dir.path().to_path_buf());
-
-        store
-            .create_user_record(UserRecordCreate {
-                kind: UserRecordKind::Fact,
-                content: "Approved".to_string(),
-                origin: RecordOrigin::User,
-                evidence_refs: Vec::new(),
-                confidence: 0.9,
-                promotion_state: Some(PromotionState::Endorsed),
-                valid_from: None,
-                valid_until: None,
-                links: Vec::new(),
-                metadata: HashMap::new(),
-            })
-            .expect("approved record should be created");
-        store
-            .create_user_record(UserRecordCreate {
-                kind: UserRecordKind::Preference,
-                content: "Candidate".to_string(),
-                origin: RecordOrigin::Inferred,
-                evidence_refs: Vec::new(),
-                confidence: 0.6,
-                promotion_state: Some(PromotionState::Candidate),
-                valid_from: None,
-                valid_until: None,
-                links: Vec::new(),
-                metadata: HashMap::new(),
-            })
-            .expect("candidate record should be created");
-        store
-            .create_user_record(UserRecordCreate {
-                kind: UserRecordKind::ReasoningPattern,
-                content: "Rejected".to_string(),
-                origin: RecordOrigin::Inferred,
-                evidence_refs: Vec::new(),
-                confidence: 0.8,
-                promotion_state: Some(PromotionState::Rejected),
-                valid_from: None,
-                valid_until: None,
-                links: Vec::new(),
-                metadata: HashMap::new(),
-            })
-            .expect("rejected record should be created");
-
-        let bundle = store
-            .export_bundle(TwinExportRequest::default())
-            .expect("export should succeed");
-
-        assert_eq!(bundle.approved_user_records.count, 1);
-        assert_eq!(bundle.candidate_user_records.count, 1);
-        assert_eq!(bundle.rejected_user_records.count, 1);
-        assert!(std::path::Path::new(&bundle.approved_user_records.path).exists());
-        assert!(std::path::Path::new(&bundle.candidate_user_records.path).exists());
-        assert!(std::path::Path::new(&bundle.rejected_user_records.path).exists());
-    }
-
-    fn prediction_options() -> Vec<String> {
-        vec![
-            "Take the Denver job".to_string(),
-            "Stay in Austin".to_string(),
-        ]
-    }
-
-    #[test]
-    fn export_redacts_sealed_predictions_and_filters_private_feedback_events() {
-        let temp_dir = tempdir().expect("temp dir should be created");
-        let mut store = TwinStore::new(temp_dir.path().to_path_buf());
-
-        for (id, record_outcome) in [("episode-sealed", false), ("episode-revealed", true)] {
-            store
-                .record_decision_episode(DecisionEpisodeCreate {
-                    id: id.to_string(),
-                    session_id: "session-1".to_string(),
-                    tile_id: format!("tile-{id}"),
-                    decision: "Take the Denver job?".to_string(),
-                    options: prediction_options(),
-                    stakes: None,
-                    initial_leaning: None,
-                    review_date: None,
-                    primitive_assessment: PrimitiveDecisionAssessment::default(),
-                    context_version: Some("ctx-test".to_string()),
-                    repeat_of: None,
-                })
-                .expect("episode should persist");
-            let draft = parse_twin_prediction(
-                r#"{"predicted_option": "Stay in Austin", "option_probabilities": [0.25, 0.75]}"#,
-                &prediction_options(),
-            );
-            store
-                .attach_twin_prediction(
-                    id,
-                    draft,
-                    "test/model",
-                    "ctx-test",
-                    Some("elicitation text"),
-                    Some(0.2),
-                    Some("none"),
-                )
-                .expect("prediction should seal");
-            store
-                .attach_shadow_prediction(
-                    id,
-                    "no_context",
-                    parse_twin_prediction(
-                        r#"{"predicted_option": "Take the Denver job", "option_probabilities": [0.875, 0.125], "rationale": "shadow reasoning"}"#,
-                        &prediction_options(),
-                    ),
-                    "test/model",
-                    "ctx-test",
-                    Some("elicitation text"),
-                    Some(0.2),
-                    Some("none"),
-                )
-                .expect("shadow should seal");
-            if record_outcome {
-                store
-                    .update_decision_outcome(
-                        id,
-                        DecisionOutcomeUpdate {
-                            chosen_option: Some("Stay in Austin".to_string()),
-                            ..DecisionOutcomeUpdate::default()
-                        },
-                    )
-                    .expect("outcome should record");
-            }
-        }
-
-        store
-            .record_decision_episode(DecisionEpisodeCreate {
-                id: "episode-repeat".to_string(),
-                session_id: "session-1".to_string(),
-                tile_id: "tile-repeat".to_string(),
-                decision: "Take the Denver job?".to_string(),
-                options: prediction_options(),
-                stakes: None,
-                initial_leaning: None,
-                review_date: None,
-                primitive_assessment: PrimitiveDecisionAssessment::default(),
-                context_version: None,
-                repeat_of: Some("episode-revealed".to_string()),
-            })
-            .expect("repeat episode should persist");
-        let listed = store
-            .list_decision_episodes()
-            .expect("episodes should list");
-        assert_eq!(
-            listed
-                .iter()
-                .find(|episode| episode.id == "episode-repeat")
-                .and_then(|episode| episode.repeat_of.as_deref()),
-            Some("episode-revealed")
-        );
-
-        // One feedback event tied to a record later marked Private, one free.
-        let private_event = store
-            .append_trace_event(
-                "session-1",
-                TraceEventType::FeedbackRecorded,
-                json!({"rationale": "extremely sensitive rationale"}),
-            )
-            .expect("event should append");
-        let exportable_event = store
-            .append_trace_event(
-                "session-1",
-                TraceEventType::RankingRecorded,
-                json!({"ranking": ["a", "b"]}),
-            )
-            .expect("event should append");
-        store
-            .create_user_record(UserRecordCreate {
-                kind: UserRecordKind::Preference,
-                content: "Private claim".to_string(),
-                origin: RecordOrigin::User,
-                evidence_refs: vec![EvidenceRef {
-                    trace_id: "session-1".to_string(),
-                    event_id: private_event.id.clone(),
-                    session_id: "session-1".to_string(),
-                    tile_id: None,
-                    model_id: None,
-                    note: None,
-                    source_type: None,
-                    source_id: None,
-                    source_label: None,
-                    excerpt: None,
-                    speaker_role: None,
-                }],
-                confidence: default_record_confidence(),
-                promotion_state: Some(PromotionState::Private),
-                valid_from: None,
-                valid_until: None,
-                links: Vec::new(),
-                metadata: HashMap::new(),
-            })
-            .expect("private record should be created");
-
-        let bundle = store
-            .export_bundle(TwinExportRequest::default())
-            .expect("export should succeed");
-        assert_eq!(bundle.decision_episodes.count, 3);
-        let manifest: Value = serde_json::from_str(
-            &std::fs::read_to_string(&bundle.manifest_path).expect("manifest should read"),
-        )
-        .expect("manifest should parse");
-        assert_eq!(manifest["bundle_schema_version"], 4);
-        assert_eq!(manifest["split_method"], "fnv1a64-id");
-
-        let episodes_content = std::fs::read_to_string(&bundle.decision_episodes.path)
-            .expect("decision episodes file should read");
-        let sealed_line = episodes_content
-            .lines()
-            .find(|line| line.contains("episode-sealed"))
-            .expect("sealed episode should export");
-        assert!(sealed_line.contains("\"sealed\":true"));
-        assert!(!sealed_line.contains("predicted_option"));
-        assert!(!sealed_line.contains("rationale"));
-        assert!(!sealed_line.contains("reasoning_effort"));
-        let sealed_value: Value = serde_json::from_str(sealed_line).expect("sealed line parses");
-        let shadows = &sealed_value["shadow_predictions"];
-        assert_eq!(
-            shadows,
-            &json!([{
-                "variant": "no_context",
-                "sealed": true,
-                "sealed_at": shadows[0]["sealed_at"],
-                "model_id": "test/model",
-                "context_version": "ctx-test",
-                "parse_mode": "json",
-            }])
-        );
-        for hidden in [
-            "option_probabilities",
-            "elicitation",
-            "sealed_payload_hash",
-            "temperature",
-        ] {
-            assert!(!sealed_line.contains(hidden), "pre-outcome leak: {hidden}");
-        }
-        let revealed: Value = serde_json::from_str(
-            episodes_content
-                .lines()
-                .find(|line| line.contains("\"id\":\"episode-revealed\""))
-                .expect("revealed episode should export"),
-        )
-        .expect("revealed line should parse");
-        let prediction = &revealed["twin_prediction"];
-        assert_eq!(prediction["predicted_option"], "Stay in Austin");
-        assert_eq!(revealed["agreement"], true);
-        assert_eq!(prediction["context_version"], "ctx-test");
-        assert_eq!(prediction["option_probabilities"], json!([0.25, 0.75]));
-        assert_eq!(prediction["elicitation_prompt"], "elicitation text");
-        assert!(prediction["temperature"].is_number());
-        assert!(prediction["sealed_payload_hash"].is_string());
-        assert_eq!(prediction["reasoning_effort"], "none");
-        let shadow = &revealed["shadow_predictions"][0];
-        assert_eq!(shadow["variant"], "no_context");
-        assert_eq!(shadow["predicted_option"], "Take the Denver job");
-        assert_eq!(shadow["option_probabilities"], json!([0.875, 0.125]));
-        assert_eq!(shadow["rationale"], "shadow reasoning");
-        assert!(revealed.get("twin_answer_rendered_at").is_some());
-        assert!(revealed.get("twin_answer_visible_before_choice").is_some());
-        let repeat: Value = serde_json::from_str(
-            episodes_content
-                .lines()
-                .find(|line| line.contains("\"id\":\"episode-repeat\""))
-                .expect("repeat episode should export"),
-        )
-        .expect("repeat line should parse");
-        assert_eq!(repeat["repeat_of"], "episode-revealed");
-
-        let feedback_content = std::fs::read_to_string(&bundle.feedback_events.path)
-            .expect("feedback events file should read");
-        assert!(!feedback_content.contains("extremely sensitive rationale"));
-        assert!(!feedback_content.contains(&private_event.id));
-        assert!(feedback_content.contains(&exportable_event.id));
-    }
-
-    #[test]
-    fn export_omits_private_and_no_train_constitution_items_and_action_gaps() {
-        use crate::models::twin::{
-            ActionGapCreate, ConstitutionItemCreate, ConstitutionReviewRequest, ConstitutionStatus,
-            MemoryDigestAction,
-        };
-        let temp_dir = tempdir().expect("temp dir should be created");
-        let mut store = TwinStore::new(temp_dir.path().to_path_buf());
-
-        let item = |claim: &str| ConstitutionItemCreate {
-            claim: claim.to_string(),
-            dimension: "values".to_string(),
-            scope: vec!["general".to_string()],
-            priority: 0.8,
-            confidence: 0.8,
-            status: ConstitutionStatus::Active,
-            evidence_refs: Vec::new(),
-            tensions: Vec::new(),
-            linked_record_ids: Vec::new(),
-            source: None,
-        };
-        let gap = |stated: &str| ActionGapCreate {
-            stated_value: stated.to_string(),
-            revealed_behavior: "does otherwise".to_string(),
-            driver_hypothesis: None,
-            somatic_taste_signal: None,
-            decision_risk: "risk".to_string(),
-            evidence_refs: Vec::new(),
-            linked_record_ids: Vec::new(),
-            confidence: 0.7,
-            status: ConstitutionStatus::Candidate,
-        };
-        let review = |action| ConstitutionReviewRequest {
-            action,
-            rationale: None,
-        };
-
-        let private_item = store
-            .create_constitution_item(item("secret private claim"))
-            .expect("item should create");
-        let no_train_item = store
-            .create_constitution_item(item("secret no-train claim"))
-            .expect("item should create");
-        store
-            .create_constitution_item(item("shareable claim"))
-            .expect("item should create");
-        store
-            .review_constitution_item(&private_item.id, review(MemoryDigestAction::Private))
-            .expect("review should apply");
-        store
-            .review_constitution_item(&no_train_item.id, review(MemoryDigestAction::NoTrain))
-            .expect("review should apply");
-        let private_gap = store
-            .create_action_gap(gap("secret private gap"))
-            .expect("gap should create");
-        store
-            .create_action_gap(gap("shareable gap"))
-            .expect("gap should create");
-        store
-            .review_action_gap(&private_gap.id, review(MemoryDigestAction::Private))
-            .expect("gap review should apply");
-
-        let bundle = store
-            .export_bundle(TwinExportRequest::default())
-            .expect("export should succeed");
-
-        assert_eq!(bundle.constitution_items.count, 1);
-        assert_eq!(bundle.action_gaps.count, 1);
-        for entry in std::fs::read_dir(&bundle.output_dir).expect("bundle dir should list") {
-            let content =
-                std::fs::read_to_string(entry.expect("entry").path()).expect("file should read");
-            assert!(
-                !content.contains("secret"),
-                "private text leaked: {content}"
-            );
-        }
-    }
-
-    #[test]
-    fn export_split_depends_only_on_record_id() {
-        let temp_dir = tempdir().expect("temp dir should be created");
-        let mut store = TwinStore::new(temp_dir.path().to_path_buf());
-        let mut record = store
-            .create_user_record(UserRecordCreate {
-                kind: UserRecordKind::Preference,
-                content: "Original".to_string(),
-                origin: RecordOrigin::User,
-                evidence_refs: Vec::new(),
-                confidence: 0.9,
-                promotion_state: Some(PromotionState::Endorsed),
-                valid_from: None,
-                valid_until: None,
-                links: Vec::new(),
-                metadata: HashMap::new(),
-            })
-            .expect("record should be created");
-
-        // Every id must keep its split no matter how content/kind/updated_at change.
-        for index in 0..200 {
-            record.id = format!("record-{index}");
-            record.content = "Original".to_string();
-            record.updated_at = Utc::now();
-            let before = TwinStore::split_for_record(&record, 10, 10);
-            record.content = format!("Edited {index}");
-            record.kind = UserRecordKind::Fact;
-            record.updated_at = Utc::now() + chrono::Duration::days(1);
-            assert_eq!(TwinStore::split_for_record(&record, 10, 10), before);
-        }
-
-        // Pinned FNV-1a value: the bucket must not drift across Rust toolchains.
-        assert_eq!(TwinStore::stable_bucket("record-0"), 49);
-
-        let mut counts = HashMap::new();
-        for _ in 0..2000 {
-            record.id = uuid::Uuid::new_v4().to_string();
-            *counts
-                .entry(format!(
-                    "{:?}",
-                    TwinStore::split_for_record(&record, 10, 10)
-                ))
-                .or_insert(0_usize) += 1;
-        }
-        let holdout = counts.get("Holdout").copied().unwrap_or(0);
-        let eval = counts.get("Eval").copied().unwrap_or(0);
-        assert!((120..=280).contains(&holdout), "holdout {holdout}");
-        assert!((120..=280).contains(&eval), "eval {eval}");
-    }
-}
+mod tests;

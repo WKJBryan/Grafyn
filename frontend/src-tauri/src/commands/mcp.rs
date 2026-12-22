@@ -42,23 +42,6 @@ pub async fn get_mcp_status(state: State<'_, AppState>) -> Result<McpInfo, Strin
     })
 }
 
-/// Get the Claude Desktop config snippet for MCP integration
-///
-/// Returns a JSON string that users can paste into claude_desktop_config.json
-#[tauri::command]
-pub async fn get_mcp_config_snippet(state: State<'_, AppState>) -> Result<String, String> {
-    let binary_path = find_mcp_binary();
-    let settings = state.settings_service.read().await;
-    let vault_path = settings.vault_path();
-    let data_path = settings.data_path();
-
-    Ok(build_config_snippet(
-        binary_path.as_deref(),
-        &vault_path.to_string_lossy(),
-        &data_path.to_string_lossy(),
-    ))
-}
-
 /// Find the grafyn-mcp binary adjacent to the current executable.
 ///
 /// Tauri bundles external binaries in the same directory as the main app.

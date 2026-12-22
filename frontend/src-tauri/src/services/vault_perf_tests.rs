@@ -45,7 +45,6 @@ fn synthetic_note(index: usize, total: usize) -> NoteCreate {
         ],
         schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
         migration_source: None,
-        optimizer_managed: false,
         properties: Default::default(),
     }
 }
@@ -72,10 +71,10 @@ fn vault_perf() {
     println!("BENCH cold_load_ms={:.1}", ms(start));
 
     let start = Instant::now();
-    topic_hub::sync_topic_hubs(&mut store).unwrap();
+    topic_hub::sync_topic_hubs(&mut store);
     println!("BENCH hub_sync_first_ms={:.0}", ms(start));
     let start = Instant::now();
-    let notes = topic_hub::sync_topic_hubs(&mut store).unwrap().all_notes;
+    let notes = topic_hub::sync_topic_hubs(&mut store).all_notes;
     println!("BENCH hub_sync_steady_ms={:.1}", ms(start));
 
     let mut graph = GraphIndex::new();

@@ -169,7 +169,8 @@
 </template>
 
 <script setup>
-import { ref, computed, onBeforeUnmount } from 'vue'
+import { computed } from 'vue'
+import { useNodeDrag } from '@/composables/useNodeDrag'
 import GIcon from '@/components/ui/GIcon.vue'
 
 const MIN_WIDTH = 200
@@ -188,10 +189,12 @@ const props = defineProps({
 
 const emit = defineEmits(['drag', 'delete', 'show-add-model-dialog'])
 
-// Dragging state
-const isDragging = ref(false)
-const isResizing = ref(false)
-const dragStart = ref({ x: 0, y: 0, nodeX: 0, nodeY: 0 })
+const { isDragging, isResizing, startDrag, startResize } = useNodeDrag({
+  getPosition: () => props.tile.position,
+  minWidth: MIN_WIDTH,
+  minHeight: MIN_HEIGHT,
+  onChange: (position) => emit('drag', props.tile.id, position)
+})
 
 // Computed
 const modelCount = computed(() => Object.keys(props.tile.responses).length)
@@ -268,95 +271,6 @@ function handleMouseDown(e) {
   startDrag(e)
 }
 
-function startDrag(e) {
-  isDragging.value = true
-  dragStart.value = {
-    x: e.clientX,
-    y: e.clientY,
-    nodeX: props.tile.position.x,
-    nodeY: props.tile.position.y
-  }
-
-  e.preventDefault()
-  e.stopPropagation()
-
-  document.addEventListener('mousemove', onDrag)
-  document.addEventListener('mouseup', stopDrag)
-  document.body.classList.add('tile-dragging')
-}
-
-function onDrag(e) {
-  if (!isDragging.value) return
-  
-  const deltaX = e.clientX - dragStart.value.x
-  const deltaY = e.clientY - dragStart.value.y
-  
-  emit('drag', props.tile.id, {
-    x: dragStart.value.nodeX + deltaX,
-    y: dragStart.value.nodeY + deltaY,
-    width: props.tile.position.width,
-    height: props.tile.position.height
-  })
-}
-
-function stopDrag() {
-  isDragging.value = false
-  document.removeEventListener('mousemove', onDrag)
-  document.removeEventListener('mouseup', stopDrag)
-  document.body.classList.remove('tile-dragging')
-}
-
-// Tracks the resize listeners registered by the most recent startResize() call so
-// onBeforeUnmount can remove them if the component is torn down mid-resize (e.g. a
-// canvas reconcile replacing this tile before the user releases the mouse).
-let activeResizeListeners = null
-
-function startResize(e) {
-  isResizing.value = true
-  const startX = e.clientX
-  const startY = e.clientY
-  const startWidth = props.tile.position.width || MIN_WIDTH
-  const startHeight = props.tile.position.height || MIN_HEIGHT
-
-  e.preventDefault()
-  e.stopPropagation()
-
-  function onResize(moveEvent) {
-    const newWidth = Math.max(MIN_WIDTH, startWidth + (moveEvent.clientX - startX))
-    const newHeight = Math.max(MIN_HEIGHT, startHeight + (moveEvent.clientY - startY))
-
-    emit('drag', props.tile.id, {
-      x: props.tile.position.x,
-      y: props.tile.position.y,
-      width: newWidth,
-      height: newHeight
-    })
-  }
-
-  function stopResize() {
-    isResizing.value = false
-    document.removeEventListener('mousemove', onResize)
-    document.removeEventListener('mouseup', stopResize)
-    activeResizeListeners = null
-  }
-
-  document.addEventListener('mousemove', onResize)
-  document.addEventListener('mouseup', stopResize)
-  activeResizeListeners = { onResize, stopResize }
-}
-
-// Cleanup on unmount
-onBeforeUnmount(() => {
-  document.removeEventListener('mousemove', onDrag)
-  document.removeEventListener('mouseup', stopDrag)
-  document.body.classList.remove('tile-dragging')
-
-  if (activeResizeListeners) {
-    document.removeEventListener('mousemove', activeResizeListeners.onResize)
-    document.removeEventListener('mouseup', activeResizeListeners.stopResize)
-    activeResizeListeners = null
-  }
-})
 </script>
 
 <style scoped>
@@ -590,11 +504,6 @@ onBeforeUnmount(() => {
 .review-date {
   color: var(--text-secondary);
   white-space: nowrap;
-}
-
-.web-search-icon {
-  font-size: 0.6875rem;
-  line-height: 1;
 }
 
 /* Connection point - visual indicator on right side */

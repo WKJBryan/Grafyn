@@ -172,9 +172,6 @@ pub struct PendingFeedback {
     pub feedback: FeedbackCreate,
     /// When it was created
     pub created_at: DateTime<Utc>,
-    /// Number of retry attempts
-    #[serde(default)]
-    pub retry_count: u32,
 }
 
 impl PendingFeedback {
@@ -184,7 +181,6 @@ impl PendingFeedback {
             id: uuid::Uuid::new_v4().to_string(),
             feedback,
             created_at: Utc::now(),
-            retry_count: 0,
         }
     }
 }
@@ -210,6 +206,9 @@ pub struct FeedbackStatus {
     pub configured: bool,
     /// Number of pending feedback items (offline queue)
     pub pending_count: usize,
+    /// Reports on disk that are not sent again, because they may already be posted
+    /// or the worker refused them
+    pub held_count: usize,
     /// User-friendly status message
     pub message: String,
 }

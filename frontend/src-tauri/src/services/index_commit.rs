@@ -8,28 +8,20 @@
 //! feature-gating, as long as it depends only on other `services`/`models`
 //! types and never on `AppState`, `tauri::State`, or anything Tauri-specific.
 //!
-//! This module intentionally covers ONLY the search-index half of "commit a
-//! note write" — not chunk indexing, not graph updates, not topic hubs. Chunk
-//! indexing in particular is NOT genuinely shared: the Tauri app always
-//! syncs the chunk index on every note write (`commands::sync_chunk_index_for_note`),
-//! but the headless `create_note`/`update_note`/`delete_note` operations have
-//! never written to the chunk index at all (only `search_chunks` reads it,
-//! and only when a chunk index was supplied at startup) — extracting a
-//! shared "index commit" that included chunk sync would either change MCP
-//! behavior (out of scope) or need a parallel MCP-only chunk path that
-//! doesn't exist today. See the Part B write-up in the follow-up report for
-//! the full reasoning.
+//! Covers only the search index: grafyn-mcp never writes the chunk index.
 use crate::models::note::Note;
+use crate::services::atomic_io::retry_while_locked;
 use crate::services::search::SearchService;
+use tantivy::directory::error::OpenReadError;
+use tantivy::{IndexReader, IndexWriter, TantivyError};
 
 /// Indexes a single note into `search`.
 ///
 /// A no-op (returns `Ok(())` without touching the index) when `search` is in
-/// read-only mode — the MCP binary's fallback when it can't acquire the
-/// Tantivy writer lock because the Tauri app already holds it
-/// (`SearchService::new_readonly`). The Tauri app's own `SearchService` is
-/// never constructed read-only, so this check is unconditionally safe there
-/// too (always `false`).
+/// read-only mode — the Tauri app's fallback when another process still holds
+/// the Tantivy writer lock after its startup retries (`open_index` in
+/// `main.rs`). The MCP binary only gets here with a writer it opened for the
+/// one write.
 ///
 /// Does NOT call `search.commit()` — batched call sites (e.g. Tauri's
 /// `commit_note_writes`, which indexes several notes before committing once)
@@ -63,6 +55,29 @@ pub fn commit_search(search: &mut SearchService) -> Result<(), String> {
     search.commit().map_err(|error| error.to_string())
 }
 
+/// Commit a Tantivy index and reload its reader, so the change is searchable on return.
+///
+/// Tantivy publishes a commit by renaming a file over `meta.json` and does not retry when
+/// Windows reports it locked. Its writer keeps the finished work, so committing again is safe.
+pub(super) fn commit_and_reload(
+    writer: &mut IndexWriter,
+    reader: &IndexReader,
+) -> tantivy::Result<()> {
+    retry_while_locked(
+        || {
+            writer.commit()?;
+            reader.reload()
+        },
+        |error| match error {
+            TantivyError::IoError(error) => Some(error.as_ref()),
+            TantivyError::OpenReadError(OpenReadError::IoError { io_error, .. }) => {
+                Some(io_error.as_ref())
+            }
+            _ => None,
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -84,8 +99,6 @@ mod tests {
             updated_at: now,
             schema_version: CURRENT_NOTE_SCHEMA_VERSION,
             migration_source: None,
-            optimizer_managed: false,
-            wikilinks: Vec::new(),
             parsed_links: Vec::new(),
             properties: HashMap::new(),
             ..Default::default()
@@ -106,6 +119,32 @@ mod tests {
             .search("Shared Helper Topic", 10)
             .expect("search should not error");
         assert!(results.iter().any(|r| r.note.id == "note-1"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_commit_waits_for_a_scanner_that_briefly_holds_the_index() {
+        use crate::services::atomic_io::ON_LOCKED_ATTEMPT;
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let data_dir = tempdir().expect("temp dir should be created");
+        let mut search =
+            SearchService::new(data_dir.path().to_path_buf()).expect("search service should init");
+        index_note_for_search(&mut search, &make_note("note-1", "Scanned Topic")).unwrap();
+
+        let meta = data_dir.path().join("search_index").join("meta.json");
+        // Tantivy's own watcher may be reading the file.
+        let open_exclusively = || {
+            let mut options = std::fs::OpenOptions::new();
+            options.read(true).share_mode(0).open(&meta)
+        };
+        let held = retry_while_locked(open_exclusively, |error| Some(error))
+            .expect("meta.json should open");
+        ON_LOCKED_ATTEMPT.set(Some(Box::new(move || drop(held))));
+
+        commit_search(&mut search).expect("commit should wait for the scanner");
+        assert!(ON_LOCKED_ATTEMPT.take().is_none(), "never met the lock");
+        assert_eq!(search.search("Scanned Topic", 10).unwrap().len(), 1);
     }
 
     #[test]

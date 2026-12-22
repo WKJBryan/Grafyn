@@ -1,28 +1,25 @@
 //! Twin evidence store: sealed decisions, Constitution, action gaps, memory
-//! digest, session traces, and export. Split into focused submodules (Task 4.2):
+//! digest, session traces, and export. Split into focused submodules:
 //! - `shared` -- quarantine/load-or-quarantine file helpers and cross-cutting
 //!   text/payload utilities used by every domain submodule below.
 //! - `traces` -- session trace append/read and evidence-ref resolution.
-//! - `records` -- user record CRUD, promotion, and behavioral inference.
+//! - `records` -- user record CRUD, promotion, and selection for a prompt.
 //! - `constitution` -- Constitution items, action gaps, guided setup, and
 //!   constitution inference (including interview-note extraction).
 //! - `decisions` -- decision episodes, reflection cards, and sealed twin
-//!   predictions (seal-integrity logic intact, see `attach_twin_prediction`).
+//!   predictions (seal-integrity logic intact, see `attach_prediction`).
 //! - `digest` -- memory digest clustering and review.
 //! - `export` -- the JSONL/manifest export bundle.
 //!
 //! `TwinStore`'s fields and the few helpers used by every domain (`new`,
 //! `write_pretty_json`, `validate_file_id`) stay here so they're visible to
 //! all of the above (private items defined in a parent module are visible to
-//! descendant modules in Rust -- no `pub(super)` needed for these). Public
-//! method signatures on `TwinStore` are unchanged from the pre-split
-//! `twin_store.rs` -- callers in `commands/twin.rs` and
-//! `commands/canvas/context.rs` do not need to change.
+//! descendant modules in Rust -- no `pub(super)` needed for these).
 
 mod constitution;
 mod decisions;
 mod records;
-mod shared;
+pub(crate) mod shared;
 mod traces;
 // The mcp binary (grafyn-mcp) compiles this whole module tree but has no
 // caller for this re-export -- only the desktop app's commands/canvas/context.rs
@@ -36,11 +33,11 @@ use crate::models::twin::{SessionTrace, UserRecord};
 use crate::services::atomic_io::write_atomic;
 use anyhow::{Context, Result};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-const AUTO_PROMOTE_CONFIDENCE: f32 = 0.75;
-const AUTO_PROMOTE_SUPPORT_COUNT: usize = 3;
+const REVIEW_CONFIDENCE: f32 = 0.75;
+const REVIEW_SUPPORT_COUNT: usize = 3;
 
 #[derive(Debug)]
 pub struct TwinStore {
@@ -52,11 +49,12 @@ pub struct TwinStore {
     constitution_path: PathBuf,
     action_gaps_path: PathBuf,
     setup_path: PathBuf,
-    decision_mirror_config_path: PathBuf,
     digest_path: PathBuf,
     exports_path: PathBuf,
     trace_cache: HashMap<String, SessionTrace>,
     record_cache: HashMap<String, UserRecord>,
+    /// Records left out of the cache, see `cache_record`.
+    retired_record_ids: HashSet<String>,
     records_cache_ready: bool,
 }
 
@@ -69,7 +67,6 @@ impl TwinStore {
         let constitution_path = root_path.join("constitution");
         let action_gaps_path = root_path.join("action_gaps");
         let setup_path = root_path.join("constitution_setup.json");
-        let decision_mirror_config_path = root_path.join("decision_mirror_config.json");
         let digest_path = root_path.join("memory_digest.json");
         let exports_path = root_path.join("exports");
 
@@ -90,11 +87,11 @@ impl TwinStore {
             constitution_path,
             action_gaps_path,
             setup_path,
-            decision_mirror_config_path,
             digest_path,
             exports_path,
             trace_cache: HashMap::new(),
             record_cache: HashMap::new(),
+            retired_record_ids: HashSet::new(),
             records_cache_ready: false,
         }
     }

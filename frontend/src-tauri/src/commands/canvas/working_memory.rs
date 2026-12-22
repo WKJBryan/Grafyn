@@ -2,19 +2,24 @@
 //!
 //! Compact mode injects compiled session state plus the last two parent-chain
 //! turns. It does not truncate older turns to a character budget.
-//! KnowledgeSearch, Semantic, and Twin follow-ups send the full parent chain
+//! KnowledgeSearch and Twin follow-ups send the full parent chain
 //! when estimated conversation tokens are below the compact threshold, and
 //! compact on demand into a dreamed document once the chain is at/over it.
 
+use super::shared::{resolve_model_route, ModelClient, ModelProviderRoute};
 use tauri::Emitter;
 use crate::models::canvas::{
     CanvasSession, CanvasStreamEvent, CanvasWorkingMemory, ContextMode, ModelPosition, PromptRequest,
 };
+use crate::models::settings::UserSettings;
 use crate::models::twin::TraceEventType;
+use crate::services::debate::extract_json_object;
 use crate::services::openrouter::{ChatMessage, OpenRouterChatRequest};
+use crate::services::texttiling::estimate_tokens;
+use crate::services::words::{is_filler, lone_characters, pieces};
 use crate::AppState;
 use chrono::Utc;
-use serde_json::{json, Value};
+use serde_json::json;
 use std::collections::HashSet;
 use std::time::Duration;
 
@@ -30,6 +35,8 @@ const VAULT_FETCH_STOPWORDS: &[&str] = &[
     "up", "use", "want", "was", "we", "well", "what", "when", "where", "which", "who", "why", "with",
     "would", "yeah", "yes", "you", "your", "go", "another", "instead", "continue", "proceed",
     "anyway", "whatever",
+    // "Continue" and "thanks" in Chinese, Japanese and Korean, as pairs of characters.
+    "继续", "繼續", "谢谢", "謝謝", "続け", "続き", "계속", "속해", "감사", "사합",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,17 +91,13 @@ pub(super) fn memory_for_follow_up(
     }
 }
 
-fn debate_recap_message(session: &CanvasSession, debate_id: &str) -> Option<ChatMessage> {
+fn debate_recap<'a>(session: &'a CanvasSession, debate_id: &str) -> Option<&'a str> {
     session
         .debates
         .iter()
         .find(|debate| debate.id == debate_id)
-        .and_then(|debate| debate.recap.clone())
+        .and_then(|debate| debate.recap.as_deref())
         .filter(|recap| !recap.trim().is_empty())
-        .map(|recap| ChatMessage {
-            role: "user".to_string(),
-            content: recap,
-        })
 }
 
 pub(super) fn conversation_tokens(turns: &[ConversationTurn]) -> usize {
@@ -119,8 +122,11 @@ pub(super) fn build_canvas_messages_with_threshold(
 ) -> Result<Vec<ChatMessage>, String> {
     if let Some(debate_id) = request.parent_debate_id.as_deref() {
         let mut messages = Vec::new();
-        if let Some(recap) = debate_recap_message(session, debate_id) {
-            messages.push(recap);
+        if let Some(recap) = debate_recap(session, debate_id) {
+            messages.push(ChatMessage {
+                role: "user".to_string(),
+                content: recap.to_string(),
+            });
         }
         messages.push(ChatMessage {
             role: "user".to_string(),
@@ -136,7 +142,7 @@ pub(super) fn build_canvas_messages_with_threshold(
         }]),
         ContextMode::FullHistory => build_full_history_messages(session, request),
         ContextMode::Compact => build_compact_history_messages(session, request),
-        ContextMode::KnowledgeSearch | ContextMode::Semantic | ContextMode::Twin => {
+        ContextMode::KnowledgeSearch | ContextMode::Twin => {
             if request.parent_tile_id.is_some() && request.parent_model_id.is_some() {
                 let turns = build_selected_parent_chain(session, request)?;
                 if conversation_tokens(&turns) < compact_token_threshold {
@@ -156,7 +162,7 @@ pub(super) fn build_canvas_messages_with_threshold(
     }
 }
 
-/// KnowledgeSearch/Semantic/Twin send the whole parent chain under the
+/// KnowledgeSearch/Twin send the whole parent chain under the
 /// threshold, so a parent dream in the system prompt would duplicate it.
 pub(super) fn sends_full_parent_chain(
     session: &CanvasSession,
@@ -166,7 +172,7 @@ pub(super) fn sends_full_parent_chain(
     request.parent_debate_id.is_none()
         && matches!(
             request.context_mode,
-            ContextMode::KnowledgeSearch | ContextMode::Semantic | ContextMode::Twin
+            ContextMode::KnowledgeSearch | ContextMode::Twin
         )
         && build_selected_parent_chain(session, request)
             .is_ok_and(|turns| conversation_tokens(&turns) < compact_token_threshold)
@@ -187,18 +193,7 @@ pub(super) fn compose_system_prompt(
     }
 
     let mut parts = Vec::new();
-    if let Some(debate_id) = request.parent_debate_id.as_deref() {
-        if let Some(recap) = session
-            .debates
-            .iter()
-            .find(|debate| debate.id == debate_id)
-            .and_then(|debate| debate.recap.as_deref())
-            .map(str::trim)
-            .filter(|recap| !recap.is_empty())
-        {
-            parts.push(recap.to_string());
-        }
-    } else if include_memory {
+    if include_memory && request.parent_debate_id.is_none() {
         if let Some(memory) =
             format_working_memory_for_prompt(&memory_for_follow_up(session, request))
         {
@@ -388,32 +383,18 @@ fn is_knowledge_seeking_prompt(prompt: &str, memory: &CanvasWorkingMemory) -> bo
     } else {
         memory.summary.trim()
     };
-    let dream_tokens: HashSet<String> = vault_prompt_tokens(&format!(
-        "{goal} {discussed} {}",
-        memory.nuances.trim()
-    ))
-    .into_iter()
-    .collect();
+    let dream = format!("{goal} {discussed} {}", memory.nuances.trim());
+    let dream_tokens: HashSet<String> = vault_prompt_tokens(&dream).into_iter().collect();
     tokens
         .iter()
         .any(|token| token.len() >= 6 && !dream_tokens.contains(token))
+        || lone_characters(prompt).iter().any(|c| !dream.contains(*c))
 }
 
 fn vault_prompt_tokens(text: &str) -> Vec<String> {
-    let normalized: String = text
-        .chars()
-        .map(|ch| {
-            if ch.is_alphanumeric() {
-                ch.to_ascii_lowercase()
-            } else {
-                ' '
-            }
-        })
-        .collect();
-    normalized
-        .split_whitespace()
-        .filter(|token| !VAULT_FETCH_STOPWORDS.contains(token))
-        .map(str::to_string)
+    pieces(text)
+        .map(str::to_ascii_lowercase)
+        .filter(|token| !VAULT_FETCH_STOPWORDS.contains(&token.as_str()) && !is_filler(token))
         .collect()
 }
 
@@ -466,15 +447,7 @@ fn merge_working_memory(
 }
 
 fn extract_memory_json(raw: &str) -> Option<CanvasWorkingMemory> {
-    let trimmed = raw.trim();
-    let json_slice = {
-        let start = trimmed.find('{')?;
-        let end = trimmed.rfind('}')?;
-        &trimmed[start..=end]
-    };
-    serde_json::from_str::<Value>(json_slice)
-        .ok()
-        .and_then(|value| serde_json::from_value(value).ok())
+    extract_json_object(raw).and_then(|value| serde_json::from_value(value).ok())
 }
 
 fn build_full_history_messages(
@@ -509,10 +482,13 @@ fn turns_to_messages(turns: Vec<ConversationTurn>, new_prompt: &str) -> Vec<Chat
             role: "user".to_string(),
             content: turn.prompt,
         });
-        messages.push(ChatMessage {
-            role: "assistant".to_string(),
-            content: turn.response,
-        });
+        // A failed answer can be blank, and providers reject blank assistant turns.
+        if !turn.response.trim().is_empty() {
+            messages.push(ChatMessage {
+                role: "assistant".to_string(),
+                content: turn.response,
+            });
+        }
     }
     messages.push(ChatMessage {
         role: "user".to_string(),
@@ -566,7 +542,17 @@ pub(super) fn build_selected_parent_chain(
                 tile_id = next_tile_id.clone();
                 model_id = next_model_id.clone();
             }
-            (None, None) => break,
+            (None, None) => {
+                // A debate reply was answered with the recap above its prompt.
+                let recap = tile
+                    .parent_debate_id
+                    .as_deref()
+                    .and_then(|id| debate_recap(session, id));
+                if let (Some(recap), Some(root)) = (recap, turns.last_mut()) {
+                    root.prompt = format!("{recap}\n\n{}", root.prompt);
+                }
+                break;
+            }
             _ => {
                 return Err(format!(
                     "Incomplete parent linkage for tile {} while reconstructing history",
@@ -609,56 +595,13 @@ fn append_positions(body: &mut String, positions: &[ModelPosition]) {
     }
 }
 
-fn estimate_tokens(text: &str) -> usize {
-    // chars/4 floor keeps minified JSON / CJK (few whitespace splits) from counting as ~1 word.
-    std::cmp::max(text.split_whitespace().count() * 4 / 3, text.chars().count() / 4) + 1
-}
-
 const COMPILE_SYSTEM_PROMPT: &str = "\
 You compile a short working-memory document for a multi-model canvas session. \
 Return ONLY JSON with keys: goal, discussed, nuances, retrieval_cues, needs_vault, \
-question, summary, constraints, open_questions, decisions, tried, model_positions, note_ids. \
+constraints, open_questions, decisions, tried, model_positions. \
 model_positions is an array of {model_id, stance}. retrieval_cues is an array of short search phrases. \
 needs_vault is true/false/null. Keep discussed under 120 words. Do not invent facts. \
 Do not write constitution or identity claims.";
-
-#[cfg(test)]
-pub(super) fn compact_branch_memory(
-    session: &mut CanvasSession,
-    request: &PromptRequest,
-    threshold: usize,
-    compile: impl FnOnce(&str) -> Result<String, String>,
-) -> CompactAction {
-    match prepare_branch_compact(session, request, threshold) {
-        CompactDecision::Skip => CompactAction::Skipped,
-        CompactDecision::Reuse(seeded) => {
-            if let Some((key, memory)) = *seeded {
-                session.branch_memories.insert(key, memory);
-            }
-            CompactAction::Reused
-        }
-        CompactDecision::Compile(plan) => match compile(&plan.user_prompt) {
-            Ok(raw) => match apply_compact_compile(
-                session,
-                &plan.previous,
-                &raw,
-                &plan.branch_key,
-                plan.chain_len,
-                &plan.parent_tile_id,
-            ) {
-                Ok(_) => CompactAction::Compiled,
-                Err(error) => {
-                    log::warn!("Canvas compact parse failed: {error}");
-                    CompactAction::Failed
-                }
-            },
-            Err(error) => {
-                log::warn!("Canvas working-memory compact failed: {error}");
-                CompactAction::Failed
-            }
-        },
-    }
-}
 
 pub(super) fn build_canvas_messages_after_compact(
     session: &CanvasSession,
@@ -671,7 +614,6 @@ pub(super) fn build_canvas_messages_after_compact(
         && matches!(
             request.context_mode,
             ContextMode::KnowledgeSearch
-                | ContextMode::Semantic
                 | ContextMode::Twin
                 | ContextMode::Compact
         )
@@ -685,13 +627,17 @@ pub(super) fn build_canvas_messages_after_compact(
     build_canvas_messages_with_threshold(session, request, threshold)
 }
 
-pub(super) async fn compact_branch_memory_live(
+pub(super) async fn compact_branch_memory_live<Compiled>(
     state: &AppState,
     session: &mut CanvasSession,
     request: &PromptRequest,
     threshold: usize,
     window: Option<&tauri::Window>,
-) -> CompactAction {
+    compile: impl FnOnce(String) -> Compiled,
+) -> CompactAction
+where
+    Compiled: std::future::Future<Output = Result<String, String>>,
+{
     match prepare_branch_compact(session, request, threshold) {
         CompactDecision::Skip => CompactAction::Skipped,
         CompactDecision::Reuse(seeded) => {
@@ -701,7 +647,7 @@ pub(super) async fn compact_branch_memory_live(
             }
             CompactAction::Reused
         }
-        CompactDecision::Compile(plan) => match compile_dream_with_llm(state, &plan.user_prompt).await {
+        CompactDecision::Compile(plan) => match compile(plan.user_prompt).await {
             Ok(raw) => match apply_compact_compile(
                 session,
                 &plan.previous,
@@ -720,7 +666,7 @@ pub(super) async fn compact_branch_memory_live(
                             "tile_id": plan.parent_tile_id,
                             "model_id": plan.parent_model_id,
                             "version": memory.version,
-                            "summary": memory.summary.chars().take(240).collect::<String>(),
+                            "summary": memory.discussed.chars().take(240).collect::<String>(),
                             "branch_key": plan.branch_key,
                         }),
                     );
@@ -751,7 +697,6 @@ fn prepare_branch_compact(
         request.context_mode,
         ContextMode::Compact
             | ContextMode::KnowledgeSearch
-            | ContextMode::Semantic
             | ContextMode::Twin
     ) {
         return CompactDecision::Skip;
@@ -899,49 +844,49 @@ fn apply_compact_compile(
     Ok(compiled)
 }
 
-async fn compile_dream_with_llm(state: &AppState, user_prompt: &str) -> Result<String, String> {
-    let settings = state.settings_service.read().await.get().clone();
-    let use_ollama = settings.twin_llm_provider.eq_ignore_ascii_case("ollama");
-    let messages = vec![ChatMessage {
-        role: "user".to_string(),
-        content: user_prompt.to_string(),
-    }];
-
-    let compile_future = async {
-        if use_ollama {
-            let model = settings.ollama_model.trim();
-            if model.is_empty() {
-                return Err("Select an Ollama model before compiling session memory".to_string());
-            }
-            let ollama = state.ollama.read().await;
-            ollama
-                .chat(model, messages, Some(COMPILE_SYSTEM_PROMPT), Some(0.2))
-                .await
-                .map_err(|e| e.to_string())
-        } else {
-            let model = settings.llm_model.trim();
-            if model.is_empty() {
-                return Err("No compile model configured".to_string());
-            }
-            let openrouter = state.openrouter.read().await;
-            openrouter
-                .chat(OpenRouterChatRequest {
-                    model,
-                    messages,
-                    system_prompt: Some(COMPILE_SYSTEM_PROMPT),
-                    temperature: Some(0.2),
-                    max_tokens: Some(800),
-                    reasoning_effort: Some("none"),
-                    web_search: false,
-                    web_search_max_results: 0,
-                })
-                .await
-                .map_err(|e| e.to_string())
-        }
+/// Compile on the runtime that answers the request: the prompt quotes the branch.
+pub(super) async fn compile_dream_with_llm(
+    state: &AppState,
+    settings: &UserSettings,
+    request: &PromptRequest,
+    user_prompt: String,
+) -> Result<String, String> {
+    let route = resolve_model_route(
+        &request.prompt_type,
+        &request.context_mode,
+        request.twin_llm_provider.as_deref(),
+        settings,
+    )?;
+    let model = match route.provider {
+        ModelProviderRoute::Ollama => settings.ollama_model.trim(),
+        ModelProviderRoute::OpenRouter => settings.llm_model.trim(),
     };
+    if model.is_empty() {
+        return Err("No compile model configured".to_string());
+    }
+    let client = ModelClient {
+        provider: route.provider,
+        openrouter: state.openrouter.clone(),
+        ollama: state.ollama.clone(),
+    };
+    let compile = client.complete(OpenRouterChatRequest {
+        model,
+        messages: vec![ChatMessage {
+            role: "user".to_string(),
+            content: user_prompt,
+        }],
+        system_prompt: Some(COMPILE_SYSTEM_PROMPT),
+        temperature: Some(0.2),
+        max_tokens: Some(800),
+        reasoning_effort: Some("none"),
+        web_search: false,
+        web_search_max_results: 0,
+    });
 
-    match tokio::time::timeout(COMPACT_LLM_TIMEOUT, compile_future).await {
-        Ok(result) => result,
+    match tokio::time::timeout(COMPACT_LLM_TIMEOUT, compile).await {
+        Ok(result) => result
+            .map(|completion| completion.content)
+            .map_err(|e| e.to_string()),
         Err(_) => Err("Canvas compact timed out".to_string()),
     }
 }
@@ -974,54 +919,22 @@ async fn persist_branch_memory(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use super::super::test_support::build_tile;
-    use crate::models::canvas::{CanvasViewport, PromptType, TwinAnswerMode};
-    use crate::models::canvas::PromptTile;
+    use super::super::test_support::{build_request, build_session, build_tile};
+    use crate::models::canvas::{PromptType, TwinAnswerMode};
+    use crate::commands::commit_note_write_tests::build_test_state;
+    use crate::services::openrouter::test_http;
 
-    fn build_session(tiles: Vec<PromptTile>) -> CanvasSession {
-        CanvasSession {
-            id: "session-1".to_string(),
-            title: "Canvas".to_string(),
-            description: None,
-            prompt_tiles: tiles,
-            debates: Vec::new(),
-            viewport: CanvasViewport::default(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            tags: Vec::new(),
-            status: "draft".to_string(),
-            pinned_note_ids: Vec::new(),
-            working_memory: CanvasWorkingMemory::default(),
-            branch_memories: std::collections::HashMap::new(),
-        }
-    }
-
-    fn build_request(
-        prompt: &str,
-        parent_tile_id: &str,
-        parent_model_id: &str,
-        context_mode: ContextMode,
-    ) -> PromptRequest {
-        PromptRequest {
-            prompt: prompt.to_string(),
-            prompt_type: PromptType::Standard,
-            system_prompt: None,
-            models: vec!["openai/gpt-4".to_string()],
-            position: None,
-            context_mode,
-            twin_answer_mode: TwinAnswerMode::default(),
-            twin_context_policy: None,
-            twin_llm_provider: None,
-            decision_metadata: None,
-            parent_tile_id: Some(parent_tile_id.to_string()),
-            parent_model_id: Some(parent_model_id.to_string()),
-            parent_debate_id: None,
-            temperature: 0.7,
-            max_tokens: None,
-            web_search: false,
-            web_search_max_results: 5,
-            reasoning_effort: "none".to_string(),
-        }
+    async fn compact(
+        session: &mut CanvasSession,
+        request: &PromptRequest,
+        threshold: usize,
+        compile: impl FnOnce(&str) -> Result<String, String>,
+    ) -> CompactAction {
+        let (state, _vault, _data) = build_test_state();
+        compact_branch_memory_live(&state, session, request, threshold, None, |prompt| {
+            std::future::ready(compile(&prompt))
+        })
+        .await
     }
 
     fn four_turn_session() -> CanvasSession {
@@ -1182,14 +1095,13 @@ mod tests {
             position: None,
             context_mode: ContextMode::None,
             twin_answer_mode: TwinAnswerMode::default(),
-            twin_context_policy: None,
             twin_llm_provider: None,
             decision_metadata: None,
+            decision_episode_id: None,
             parent_tile_id: None,
             parent_model_id: None,
             parent_debate_id: None,
             temperature: 0.7,
-            max_tokens: None,
             web_search: false,
             web_search_max_results: 5,
             reasoning_effort: "none".to_string(),
@@ -1289,6 +1201,13 @@ mod tests {
             !should_fetch_vault("the other option", &skip),
             "short anaphoric skips"
         );
+
+        for prompt in ["好的，继续", "谢谢", "続けてください", "ありがとう", "계속해줘", "감사합니다"] {
+            assert!(!should_fetch_vault(prompt, &skip), "{prompt}");
+        }
+        for prompt in ["旅行预算呢？", "旅行の予算は？", "여행 예산은?", "吉他怎么学？", "猫呢？", "집은?"] {
+            assert!(should_fetch_vault(prompt, &skip), "{prompt}");
+        }
 
         assert!(should_fetch_vault("check the vault", &skip));
         assert!(should_fetch_vault("please remember the prior decision", &skip));
@@ -1452,14 +1371,13 @@ mod tests {
             position: None,
             context_mode: ContextMode::None,
             twin_answer_mode: TwinAnswerMode::default(),
-            twin_context_policy: None,
             twin_llm_provider: None,
             decision_metadata: None,
+            decision_episode_id: None,
             parent_tile_id: None,
             parent_model_id: None,
             parent_debate_id: Some("debate-1".to_string()),
             temperature: 0.7,
-            max_tokens: None,
             web_search: false,
             web_search_max_results: 5,
             reasoning_effort: "none".to_string(),
@@ -1513,8 +1431,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn reuse_covering_dream_skips_compile() {
+    #[tokio::test]
+    async fn reuse_covering_dream_skips_compile() {
         let mut session = four_turn_session();
         session.branch_memories.insert(
             branch_memory_key("tile-4", "openai/gpt-4"),
@@ -1522,10 +1440,11 @@ mod tests {
         );
         let request = build_request("Prompt 5", "tile-4", "openai/gpt-4", ContextMode::Compact);
         let calls = std::cell::Cell::new(0);
-        let action = compact_branch_memory(&mut session, &request, 32_000, |_prompt| {
+        let action = compact(&mut session, &request, 32_000, |_prompt| {
             calls.set(calls.get() + 1);
             Ok(r#"{"goal":"should not run"}"#.to_string())
-        });
+        })
+        .await;
         assert_eq!(action, CompactAction::Reused);
         assert_eq!(calls.get(), 0);
         let memory = session
@@ -1536,8 +1455,8 @@ mod tests {
         assert_eq!(memory.compacted_turn_count, 4);
     }
 
-    #[test]
-    fn over_threshold_without_dream_invokes_compile_once() {
+    #[tokio::test]
+    async fn over_threshold_without_dream_invokes_compile_once() {
         let mut session = four_turn_session();
         let request = build_request(
             "What about the other option?",
@@ -1546,10 +1465,11 @@ mod tests {
             ContextMode::KnowledgeSearch,
         );
         let calls = std::cell::Cell::new(0);
-        let action = compact_branch_memory(&mut session, &request, 1, |_prompt| {
+        let action = compact(&mut session, &request, 1, |_prompt| {
             calls.set(calls.get() + 1);
             Ok(r#"{"goal":"Compacted goal","discussed":"All four turns"}"#.to_string())
-        });
+        })
+        .await;
         assert_eq!(action, CompactAction::Compiled);
         assert_eq!(calls.get(), 1);
         let memory = session
@@ -1569,8 +1489,8 @@ mod tests {
         assert_eq!(messages.last().unwrap().content, "What about the other option?");
     }
 
-    #[test]
-    fn incremental_compile_prompt_contains_previous_goal_and_later_turns_only() {
+    #[tokio::test]
+    async fn incremental_compile_prompt_contains_previous_goal_and_later_turns_only() {
         let mut session = four_turn_session();
         session.branch_memories.insert(
             branch_memory_key("tile-4", "openai/gpt-4"),
@@ -1584,10 +1504,11 @@ mod tests {
         );
         let request = build_request("Prompt 5", "tile-4", "openai/gpt-4", ContextMode::KnowledgeSearch);
         let captured = std::cell::RefCell::new(String::new());
-        let action = compact_branch_memory(&mut session, &request, 1, |prompt| {
+        let action = compact(&mut session, &request, 1, |prompt| {
             captured.replace(prompt.to_string());
             Ok(r#"{"goal":"Find a quiet camera","discussed":"Updated with later turns"}"#.to_string())
-        });
+        })
+        .await;
         assert_eq!(action, CompactAction::Compiled);
         let user_prompt = captured.into_inner();
         assert!(user_prompt.contains("Find a quiet camera"));
@@ -1609,8 +1530,8 @@ mod tests {
         assert_eq!(memory.compiled_from_tile_id.as_deref(), Some("tile-4"));
     }
 
-    #[test]
-    fn compact_compile_failure_sends_fitting_tail_and_does_not_write() {
+    #[tokio::test]
+    async fn compact_compile_failure_sends_fitting_tail_and_does_not_write() {
         let mut session = four_turn_session();
         let request = build_request(
             "What about the other option?",
@@ -1618,9 +1539,10 @@ mod tests {
             "openai/gpt-4",
             ContextMode::KnowledgeSearch,
         );
-        let action = compact_branch_memory(&mut session, &request, 1, |_prompt| {
+        let action = compact(&mut session, &request, 1, |_prompt| {
             Err("compile exploded".to_string())
-        });
+        })
+        .await;
         assert_eq!(action, CompactAction::Failed);
         assert!(session.branch_memories.is_empty());
         let messages = build_canvas_messages_after_compact(&session, &request, 1, action).unwrap();
@@ -1642,8 +1564,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn follow_up_one_tile_deeper_compiles_incrementally_from_previous_turn_dream() {
+    #[tokio::test]
+    async fn follow_up_one_tile_deeper_compiles_incrementally_from_previous_turn_dream() {
         let mut session = four_turn_session();
         session.branch_memories.insert(
             branch_memory_key("tile-3", "openai/gpt-4"),
@@ -1651,10 +1573,11 @@ mod tests {
         );
         let request = build_request("Prompt 5", "tile-4", "openai/gpt-4", ContextMode::KnowledgeSearch);
         let captured = std::cell::RefCell::new(String::new());
-        let action = compact_branch_memory(&mut session, &request, 1, |prompt| {
+        let action = compact(&mut session, &request, 1, |prompt| {
             captured.replace(prompt.to_string());
             Ok(r#"{"goal":"Seeded dream","discussed":"Now covers four"}"#.to_string())
-        });
+        })
+        .await;
         assert_eq!(action, CompactAction::Compiled);
         let user_prompt = captured.into_inner();
         assert!(user_prompt.contains("Seeded dream"));
@@ -1670,8 +1593,8 @@ mod tests {
         assert_eq!(memory.compacted_turn_count, 4);
     }
 
-    #[test]
-    fn follow_up_one_tile_deeper_reuses_previous_turn_dream_and_stores_it_at_parent_key() {
+    #[tokio::test]
+    async fn follow_up_one_tile_deeper_reuses_previous_turn_dream_and_stores_it_at_parent_key() {
         let long = "word ".repeat(300);
         let mut session = build_session(vec![
             build_tile("tile-1", "Prompt 1", "openai/gpt-4", &long, None, None),
@@ -1685,10 +1608,11 @@ mod tests {
         );
         let request = build_request("Prompt 5", "tile-4", "openai/gpt-4", ContextMode::KnowledgeSearch);
         let calls = std::cell::Cell::new(0);
-        let action = compact_branch_memory(&mut session, &request, 500, |_prompt| {
+        let action = compact(&mut session, &request, 500, |_prompt| {
             calls.set(calls.get() + 1);
             Ok(r#"{"goal":"should not run"}"#.to_string())
-        });
+        })
+        .await;
         assert_eq!(action, CompactAction::Reused);
         assert_eq!(calls.get(), 0);
         let memory = session
@@ -1718,22 +1642,133 @@ mod tests {
         assert_eq!(compose_system_prompt(&session, &request, None, false), None);
     }
 
-    #[test]
-    fn estimate_tokens_counts_unspaced_text_by_characters() {
-        assert_eq!(estimate_tokens(&"x".repeat(400)), 101);
-        assert_eq!(estimate_tokens("Prompt 1"), 3);
-        assert_eq!(estimate_tokens("one two three four five six"), 9);
+    /// Compact a branch that was asked for on Private Local while the setting
+    /// is OpenRouter. The local model's reply has only goal and discussed.
+    async fn compact_private_local_branch() -> (Vec<String>, serde_json::Value) {
+        let (state, _vault, _data) = build_test_state();
+        let (url, server) = test_http::serve(vec![(
+            200,
+            r#"{"message":{"role":"assistant","content":"{\"goal\":\"Move out\",\"discussed\":\"Compared rents\"}"},"done":true}"#,
+        )]);
+        state.ollama.write().await.set_base_url(url);
+        let settings = UserSettings {
+            ollama_model: "llama3.1:8b".to_string(),
+            ..UserSettings::default()
+        };
+        assert_eq!(settings.twin_llm_provider, "openrouter");
+        let mut session = four_turn_session();
+        let request = PromptRequest {
+            twin_llm_provider: Some("ollama".to_string()),
+            ..build_request("Prompt 5", "tile-4", "openai/gpt-4", ContextMode::Compact)
+        };
+
+        let action =
+            compact_branch_memory_live(&state, &mut session, &request, 32_000, None, |prompt| {
+                compile_dream_with_llm(&state, &settings, &request, prompt)
+            })
+            .await;
+
+        assert_eq!(action, CompactAction::Compiled, "the local model was not asked");
+        let trace = state
+            .twin_store
+            .write()
+            .await
+            .get_session_trace(&session.id)
+            .unwrap();
+        let payload = trace.events.last().unwrap().payload.clone();
+        (server.join().unwrap(), payload)
+    }
+
+    #[tokio::test]
+    async fn private_local_branch_is_compacted_on_ollama() {
+        let (requests, _) = compact_private_local_branch().await;
+
+        assert!(requests[0].contains("\"model\":\"llama3.1:8b\""));
+        assert!(requests[0].contains("Response 1"));
+    }
+
+    #[tokio::test]
+    async fn compile_trace_summarizes_what_was_discussed() {
+        let (_, payload) = compact_private_local_branch().await;
+
+        assert_eq!(payload["summary"], "Compared rents");
     }
 
     #[test]
-    fn compact_mode_under_threshold_without_dream_invokes_compile() {
+    fn reversed_braces_keep_the_previous_memory() {
+        let previous = covering_parent_dream();
+
+        let parsed = parse_working_memory_response("Option A} but {incomplete", &previous, None);
+
+        assert_eq!(parsed, previous);
+    }
+
+    #[test]
+    fn follow_up_below_a_debate_reply_keeps_the_recap_once() {
+        let recap = "The leftover fight is rent versus moving.";
+        let mut reply = build_tile("reply", "Draft it.", "openai/gpt-4", "Dear landlord", None, None);
+        reply.parent_debate_id = Some("debate-1".to_string());
+        let mut session = build_session(vec![reply]);
+        session.debates.push(crate::models::canvas::Debate {
+            id: "debate-1".to_string(),
+            recap: Some(recap.to_string()),
+            ..crate::models::canvas::Debate::default()
+        });
+        let request =
+            build_request("Shorter.", "reply", "openai/gpt-4", ContextMode::KnowledgeSearch);
+
+        let messages = build_canvas_messages(&session, &request).unwrap();
+
+        let sent: Vec<&str> = messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(sent.join("\n").matches(recap).count(), 1, "{sent:?}");
+        assert_eq!(sent.len(), 3);
+        assert!(sent[0].ends_with("Draft it."));
+    }
+
+    #[test]
+    fn debate_reply_sends_the_recap_only_as_a_message() {
+        let mut session = four_turn_session();
+        session.debates.push(crate::models::canvas::Debate {
+            id: "debate-1".to_string(),
+            recap: Some("Rent versus moving.".to_string()),
+            ..crate::models::canvas::Debate::default()
+        });
+        session.branch_memories.insert(
+            branch_memory_key("tile-4", "openai/gpt-4"),
+            covering_parent_dream(),
+        );
+        let request = PromptRequest {
+            parent_debate_id: Some("debate-1".to_string()),
+            ..build_request("Draft it.", "tile-4", "openai/gpt-4", ContextMode::KnowledgeSearch)
+        };
+
+        assert_eq!(build_canvas_messages(&session, &request).unwrap().len(), 2);
+        assert_eq!(compose_system_prompt(&session, &request, None, true), None);
+    }
+
+    #[test]
+    fn parent_without_an_answer_sends_no_empty_assistant_turn() {
+        let mut session = four_turn_session();
+        session.prompt_tiles[3].responses.get_mut("openai/gpt-4").unwrap().content = String::new();
+        let request = build_request("Try again", "tile-4", "openai/gpt-4", ContextMode::FullHistory);
+
+        let messages = build_canvas_messages(&session, &request).unwrap();
+
+        assert!(messages.iter().all(|message| !message.content.is_empty()));
+        assert_eq!(messages[6].content, "Prompt 4");
+        assert_eq!(messages[7].content, "Try again");
+    }
+
+    #[tokio::test]
+    async fn compact_mode_under_threshold_without_dream_invokes_compile() {
         let mut session = four_turn_session();
         let request = build_request("Prompt 5", "tile-4", "openai/gpt-4", ContextMode::Compact);
         let calls = std::cell::Cell::new(0);
-        let action = compact_branch_memory(&mut session, &request, 32_000, |_prompt| {
+        let action = compact(&mut session, &request, 32_000, |_prompt| {
             calls.set(calls.get() + 1);
             Ok(r#"{"goal":"Summarize now","discussed":"Forced compact"}"#.to_string())
-        });
+        })
+        .await;
         assert_eq!(action, CompactAction::Compiled);
         assert_eq!(calls.get(), 1);
     }

@@ -16,13 +16,12 @@ use crate::models::note::Note;
 use crate::services::index_commit;
 use crate::services::retrieval::RetrievalResult;
 use crate::AppState;
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::sync::Notify;
 
 /// Shared retrieval helper — acquires the 3 retrieval-pipeline read locks, calls
 /// `retrieval.retrieve()`, and releases all locks before returning. Used by
-/// `retrieve_relevant`, `recall_relevant`, and the canvas context resolvers to
+/// `recall_relevant` and the canvas context resolvers to
 /// avoid duplicating the same lock sequence in each caller.
 pub(crate) async fn run_retrieval(
     state: &AppState,
@@ -75,7 +74,7 @@ fn topic_hub_epoch_is_current(state: &AppState, epoch: u64) -> bool {
     state.topic_hub_sync.generation.load(Ordering::SeqCst) == epoch
 }
 
-pub(crate) async fn sync_topic_hubs(state: &AppState) -> Result<Vec<Note>, String> {
+pub(crate) async fn sync_topic_hubs(state: &AppState) {
     // A foreground sync supersedes any deferred snapshot that has not applied yet.
     let epoch = state
         .topic_hub_sync
@@ -85,80 +84,53 @@ pub(crate) async fn sync_topic_hubs(state: &AppState) -> Result<Vec<Note>, Strin
     apply_topic_hub_sync(state, epoch).await
 }
 
-async fn apply_topic_hub_sync(state: &AppState, epoch: u64) -> Result<Vec<Note>, String> {
-    let sync_result = {
+async fn apply_topic_hub_sync(state: &AppState, epoch: u64) {
+    let (sync_result, mut touched_ids) = {
         let mut store = state.knowledge_store.write().await;
-        crate::services::topic_hub::sync_topic_hubs(&mut store)
-            .map_err(|error| error.to_string())?
+        let result = crate::services::topic_hub::sync_topic_hubs(&mut store);
+        (result, store.take_externally_changed())
     };
-
-    let changed_ids = sync_result
-        .changed_note_ids
-        .iter()
-        .cloned()
-        .collect::<HashSet<_>>();
-    let changed_notes = sync_result
-        .all_notes
-        .iter()
-        .filter(|note| changed_ids.contains(&note.id))
-        .cloned()
-        .collect::<Vec<_>>();
-
-    if topic_hub_epoch_is_current(state, epoch) {
-        for removed_note_id in &sync_result.removed_note_ids {
-            if !topic_hub_epoch_is_current(state, epoch) {
-                break;
-            }
-            remove_note_chunks_from_index(state, removed_note_id).await;
-            remove_link_discovery_note(state, removed_note_id).await;
-
-            let mut search = state.search_service.write().await;
-            if !topic_hub_epoch_is_current(state, epoch) {
-                break;
-            }
-            if let Err(error) = index_commit::remove_note_for_search(&mut search, removed_note_id) {
-                log::error!(
-                    "Failed to remove topic-hub note '{}' from search index: {}",
-                    removed_note_id,
-                    error
-                );
-            }
-            if let Err(error) = index_commit::commit_search(&mut search) {
-                log::error!(
-                    "Failed to commit search index after topic-hub removal: {}",
-                    error
-                );
-            }
-        }
+    touched_ids.extend(sync_result.changed_note_ids);
+    for note_id in &sync_result.removed_note_ids {
+        remove_link_discovery_note(state, note_id).await;
     }
+    touched_ids.extend(sync_result.removed_note_ids);
 
-    if !changed_notes.is_empty() && topic_hub_epoch_is_current(state, epoch) {
+    // Even a superseded sync does this: no newer sync reports these ids again. The store
+    // is read under the index lock, so an older text cannot replace a newer save.
+    if !touched_ids.is_empty() {
         {
             let mut search = state.search_service.write().await;
-            if topic_hub_epoch_is_current(state, epoch) {
-                for note in &changed_notes {
-                    if let Err(error) = index_commit::index_note_for_search(&mut search, note) {
-                        log::error!("Failed to index topic-hub note '{}': {}", note.id, error);
-                    }
+            let store = state.knowledge_store.read().await;
+            for note_id in &touched_ids {
+                let result = match store.cached_note(note_id) {
+                    Some(note) => index_commit::index_note_for_search(&mut search, note),
+                    None => index_commit::remove_note_for_search(&mut search, note_id),
+                };
+                if let Err(error) = result {
+                    log::error!("Failed to update note '{note_id}' in search index: {error}");
                 }
-                if let Err(error) = index_commit::commit_search(&mut search) {
-                    log::error!("Failed to commit search index after topic sync: {}", error);
-                }
+            }
+            drop(store);
+            if let Err(error) = index_commit::commit_search(&mut search) {
+                log::error!("Failed to commit search index after topic sync: {}", error);
             }
         }
 
-        {
-            let mut chunks = state.chunk_index.write().await;
-            if topic_hub_epoch_is_current(state, epoch) {
-                for note in &changed_notes {
-                    if let Err(error) = chunks.index_note_chunks(note) {
-                        log::error!("Failed to index chunks for note '{}': {}", note.id, error);
-                    }
-                }
-                if let Err(error) = chunks.commit() {
-                    log::error!("Failed to commit chunk index: {}", error);
-                }
+        let mut chunks = state.chunk_index.write().await;
+        let store = state.knowledge_store.read().await;
+        for note_id in &touched_ids {
+            let result = match store.cached_note(note_id) {
+                Some(note) => chunks.index_note_chunks(note),
+                None => chunks.remove_note_chunks(note_id),
+            };
+            if let Err(error) = result {
+                log::error!("Failed to update chunks for note '{note_id}': {error}");
             }
+        }
+        drop(store);
+        if let Err(error) = chunks.commit() {
+            log::error!("Failed to commit chunk index: {}", error);
         }
     }
 
@@ -191,8 +163,7 @@ async fn apply_topic_hub_sync(state: &AppState, epoch: u64) -> Result<Vec<Note>,
     };
     if !applied {
         log::debug!("Dropped stale topic hub snapshot {epoch}; a newer sync owns the graph");
-        let store = state.knowledge_store.read().await;
-        return Ok(store.cached_full_notes());
+        return;
     }
 
     // Cheap for unchanged notes (content-hash skip). Held with the discovery
@@ -203,70 +174,43 @@ async fn apply_topic_hub_sync(state: &AppState, epoch: u64) -> Result<Vec<Note>,
             discovery.bootstrap(&sync_result.all_notes);
         }
     }
-
-    Ok(sync_result.all_notes)
 }
 
-pub(crate) async fn rebuild_all_indexes(state: &AppState) -> Result<Vec<Note>, String> {
-    let notes = sync_topic_hubs(state).await?;
+pub(crate) async fn rebuild_all_indexes(state: &AppState) -> Result<(), String> {
+    sync_topic_hubs(state).await;
+    reindex_search(state).await?;
+    reindex_chunks(state).await;
+    Ok(())
+}
 
-    {
-        let mut search = state.search_service.write().await;
-        search
-            .reindex_all(&notes)
-            .map_err(|error| error.to_string())?;
+/// Reads the store under the index lock, so a save that lands during a rebuild is not
+/// overwritten by an older snapshot. Same for [`reindex_chunks`].
+pub(crate) async fn reindex_search(state: &AppState) -> Result<(), String> {
+    let mut search = state.search_service.write().await;
+    let notes = state.knowledge_store.read().await.cached_full_notes();
+    search
+        .reindex_all(&notes)
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) async fn reindex_chunks(state: &AppState) {
+    let mut chunks = state.chunk_index.write().await;
+    let notes = state.knowledge_store.read().await.cached_full_notes();
+    if let Err(error) = chunks.reindex_all(&notes) {
+        log::error!("Failed to rebuild chunk index: {}", error);
     }
-
-    {
-        let mut graph = state.graph_index.write().await;
-        graph.build_from_notes(&notes);
-    }
-
-    {
-        let mut chunks = state.chunk_index.write().await;
-        if let Err(error) = chunks.reindex_all(&notes) {
-            log::error!("Failed to rebuild chunk index: {}", error);
-        }
-    }
-
-    Ok(notes)
 }
 
 /// Single chokepoint for "a note was just created or edited on disk and needs to
 /// become visible everywhere else": the search index, the chunk index, topic hubs
 /// (which also rebuilds the graph + link-discovery bootstrap).
 ///
-/// Before this helper existed, five call sites (`notes::create_note`,
-/// `notes::update_note`, `zettelkasten::apply_links`, the old `create_link`,
-/// plus ad-hoc copies in `canvas::export_to_note`, `import.rs`, `distill.rs`)
-/// each hand-rolled a subset of this sequence. `notes.rs` and `zettelkasten.rs`
-/// called only `sync_topic_hubs` — but
-/// `sync_topic_hubs` only reindexes notes whose *hub* metadata changed, so a
-/// plain content edit was never reindexed into search or chunks until the next
-/// full rebuild (app restart). This was the reindex regression. The other three
-/// sites got search+chunk indexing right but never synced topic hubs.
-///
 /// `reason` labels the write in debug logs (e.g. `"note_created"`,
 /// `"links_applied"`).
 ///
-/// Returns the full up-to-date note list from `sync_topic_hubs` (the same
-/// value `sync_topic_hubs` itself returns) so callers that need it — e.g.
-/// `distill::distill_note`, which builds hub-update summaries from it — don't
-/// have to call `sync_topic_hubs` a second time. Callers that don't need it
-/// simply discard the return value.
-///
-/// Error handling: search/chunk indexing failures are logged and do not abort
-/// the call, matching what all the previously-correct call sites already did —
-/// the note is already durably written to disk by the time this runs, so
-/// losing that fact over an index hiccup would be worse than a temporarily
-/// stale index (which self-heals on the next `rebuild_all_indexes`).
-/// `sync_topic_hubs` failures do propagate, matching the pre-existing behavior
-/// of `notes::create_note` / `notes::update_note` / the zettelkasten commands.
-pub(crate) async fn commit_note_write(
-    state: &AppState,
-    note_id: &str,
-    reason: &str,
-) -> Result<Vec<Note>, String> {
+/// Index and hub failures are only logged: the note is already on disk, and a stale
+/// index self-heals on the next `rebuild_all_indexes`.
+pub(crate) async fn commit_note_write(state: &AppState, note_id: &str, reason: &str) {
     commit_note_writes(state, std::slice::from_ref(&note_id.to_string()), reason).await
 }
 
@@ -276,14 +220,8 @@ pub(crate) async fn commit_note_write(
 /// import, zettelkasten's bidirectional link updates, distillation) so the
 /// cost doesn't scale with the number of notes touched.
 ///
-/// `sync_topic_hubs` always runs, even if `note_ids` is empty — callers such
-/// as `distill_note` rely on getting the full post-sync note list back
-/// regardless of whether this particular call touched any notes.
-pub(crate) async fn commit_note_writes(
-    state: &AppState,
-    note_ids: &[String],
-    reason: &str,
-) -> Result<Vec<Note>, String> {
+/// `sync_topic_hubs` always runs, even if `note_ids` is empty.
+pub(crate) async fn commit_note_writes(state: &AppState, note_ids: &[String], reason: &str) {
     log::debug!(
         "commit_note_writes ({}): {} note(s)",
         reason,
@@ -322,7 +260,7 @@ pub(crate) async fn commit_note_writes(
     }
 
     sync_chunk_index_for_notes(state, &notes).await;
-    sync_topic_hubs(state).await
+    sync_topic_hubs(state).await;
 }
 
 /// Debounce window for the background topic-hub sync scheduled by interactive saves.
@@ -406,7 +344,6 @@ impl TopicHubSyncControl {
 pub(crate) async fn commit_note_write_deferred(
     state: &AppState,
     note_id: &str,
-    _reason: &str,
 ) -> Result<(), String> {
     let note = {
         let store = state.knowledge_store.read().await;
@@ -478,9 +415,7 @@ pub(crate) fn schedule_topic_hub_sync(state: &AppState) {
         if topic_hub_epoch_is_current(&state, generation) {
             #[cfg(test)]
             state.topic_hub_sync.applies.fetch_add(1, Ordering::SeqCst);
-            if let Err(error) = apply_topic_hub_sync(&state, generation).await {
-                log::error!("Background topic hub sync failed: {}", error);
-            }
+            apply_topic_hub_sync(&state, generation).await;
         }
     });
 }
@@ -526,15 +461,8 @@ pub(crate) async fn flush_topic_hub_sync(state: &AppState) {
 ///
 /// `reason` labels the delete in debug logs (e.g. `"note_deleted"`).
 ///
-/// Error handling mirrors `commit_note_write`: search/chunk/link-discovery
-/// failures are logged and swallowed (the note is already gone from the
-/// vault; a stale index self-heals on the next `rebuild_all_indexes`),
-/// while `sync_topic_hubs` failures propagate.
-pub(crate) async fn commit_note_delete(
-    state: &AppState,
-    note_id: &str,
-    reason: &str,
-) -> Result<(), String> {
+/// Failures are only logged, as in `commit_note_write`.
+pub(crate) async fn commit_note_delete(state: &AppState, note_id: &str, reason: &str) {
     log::debug!("commit_note_delete ({}): {}", reason, note_id);
     {
         let mut search = state.search_service.write().await;
@@ -556,8 +484,7 @@ pub(crate) async fn commit_note_delete(
 
     remove_note_chunks_from_index(state, note_id).await;
     remove_link_discovery_note(state, note_id).await;
-    sync_topic_hubs(state).await?;
-    Ok(())
+    sync_topic_hubs(state).await;
 }
 
 #[cfg(test)]
@@ -588,7 +515,7 @@ mod commit_note_write_tests {
     /// in the crate currently needs a whole `AppState`, and command-level
     /// tests can't cheaply construct `tauri::State` outside a running app, so
     /// this exercises `commit_note_write` directly against real services.
-    fn build_test_state() -> (AppState, TempDir, TempDir) {
+    pub(super) fn build_test_state() -> (AppState, TempDir, TempDir) {
         let vault_dir = TempDir::new().expect("vault tempdir should be created");
         let data_dir = TempDir::new().expect("data tempdir should be created");
         let vault_path = vault_dir.path().to_path_buf();
@@ -638,15 +565,12 @@ mod commit_note_write_tests {
                     tags: Vec::new(),
                     schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
                     migration_source: None,
-                    optimizer_managed: false,
                     properties: Default::default(),
                 })
                 .expect("note should be created")
         };
 
-        commit_note_write(&state, &created.id, "test_note_created")
-            .await
-            .expect("commit_note_write should succeed");
+        commit_note_write(&state, &created.id, "test_note_created").await;
 
         let search = state.search_service.read().await;
         let results = search
@@ -675,14 +599,11 @@ mod commit_note_write_tests {
                     tags: Vec::new(),
                     schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
                     migration_source: None,
-                    optimizer_managed: false,
                     properties: Default::default(),
                 })
                 .expect("note should be created")
         };
-        commit_note_write(&state, &created.id, "test_note_created")
-            .await
-            .expect("initial commit_note_write should succeed");
+        commit_note_write(&state, &created.id, "test_note_created").await;
 
         {
             let mut store = state.knowledge_store.write().await;
@@ -699,9 +620,7 @@ mod commit_note_write_tests {
                 .expect("note should be updated");
         }
 
-        commit_note_write(&state, &created.id, "test_note_updated")
-            .await
-            .expect("commit_note_write should succeed after update");
+        commit_note_write(&state, &created.id, "test_note_updated").await;
 
         let search = state.search_service.read().await;
         let results = search
@@ -731,15 +650,12 @@ mod commit_note_write_tests {
                     tags: Vec::new(),
                     schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
                     migration_source: None,
-                    optimizer_managed: false,
                     properties: Default::default(),
                 })
                 .expect("note should be created")
         };
 
-        commit_note_write(&state, &created.id, "test_note_created")
-            .await
-            .expect("commit_note_write should succeed");
+        commit_note_write(&state, &created.id, "test_note_created").await;
 
         let chunks = state.chunk_index.read().await;
         let results = chunks
@@ -770,14 +686,13 @@ mod commit_note_write_tests {
                     tags: Vec::new(),
                     schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
                     migration_source: None,
-                    optimizer_managed: false,
                     properties: Default::default(),
                 })
                 .expect("note should be created")
                 .id
         };
 
-        commit_note_write_deferred(&state, &id, "test_saved")
+        commit_note_write_deferred(&state, &id)
             .await
             .expect("deferred commit should succeed");
 
@@ -809,7 +724,6 @@ mod commit_note_write_tests {
                         tags: Vec::new(),
                         schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
                         migration_source: None,
-                        optimizer_managed: false,
                         properties: Default::default(),
                     })
                     .expect("note should be created");
@@ -817,9 +731,7 @@ mod commit_note_write_tests {
             }
         }
 
-        commit_note_writes(&state, &ids, "test_batch_created")
-            .await
-            .expect("commit_note_writes should succeed");
+        commit_note_writes(&state, &ids, "test_batch_created").await;
 
         let search = state.search_service.read().await;
         for (i, id) in ids.iter().enumerate() {
@@ -853,14 +765,11 @@ mod commit_note_write_tests {
                     tags: Vec::new(),
                     schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
                     migration_source: None,
-                    optimizer_managed: false,
                     properties: Default::default(),
                 })
                 .expect("note should be created")
         };
-        commit_note_write(&state, &created.id, "test_note_created")
-            .await
-            .expect("commit_note_write should succeed");
+        commit_note_write(&state, &created.id, "test_note_created").await;
 
         // Sanity check: the note is indeed searchable before deletion.
         {
@@ -881,9 +790,7 @@ mod commit_note_write_tests {
                 .expect("note should be deleted from the vault");
         }
 
-        commit_note_delete(&state, &created.id, "test_note_deleted")
-            .await
-            .expect("commit_note_delete should succeed");
+        commit_note_delete(&state, &created.id, "test_note_deleted").await;
 
         let search = state.search_service.read().await;
         let results = search
@@ -914,16 +821,13 @@ mod commit_note_write_tests {
                         tags: Vec::new(),
                         schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
                         migration_source: None,
-                        optimizer_managed: false,
                         properties: Default::default(),
                     })
                     .expect("note should be created");
             }
         }
         // Warm every derived index once.
-        commit_note_write(&state, "note-0", "warmup")
-            .await
-            .expect("warmup");
+        commit_note_write(&state, "note-0", "warmup").await;
         assert_eq!(
             state.graph_index.read().await.get_backlinks("note-1")[0].id,
             "note-0"
@@ -943,9 +847,7 @@ mod commit_note_write_tests {
                 )
                 .expect("note should be updated");
         }
-        commit_note_write(&state, "note-0", "test_note_updated")
-            .await
-            .expect("commit_note_write should succeed");
+        commit_note_write(&state, "note-0", "test_note_updated").await;
 
         let profiles = BUILD_PROFILE_CALLS.with(|calls| calls.get());
         let writes = RECORD_WRITES.with(|writes| writes.get());
@@ -976,7 +878,6 @@ mod commit_note_write_tests {
             tags: tags.iter().map(|tag| (*tag).to_string()).collect(),
             schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
             migration_source: None,
-            optimizer_managed: false,
             properties: Default::default(),
         }
     }
@@ -1176,5 +1077,191 @@ mod commit_note_write_tests {
             outgoing.iter().any(|title| title == "Harbor Note"),
             "older deferred sync overwrote the newer graph with its stale snapshot; outgoing={outgoing:?}"
         );
+    }
+
+    async fn search_ids(state: &AppState, query: &str) -> Vec<String> {
+        let search = state.search_service.read().await;
+        search
+            .search(query, 10)
+            .expect("search should succeed")
+            .into_iter()
+            .map(|hit| hit.note.id)
+            .collect()
+    }
+
+    async fn chunk_ids(state: &AppState, query: &str) -> Vec<String> {
+        let chunks = state.chunk_index.read().await;
+        chunks
+            .search_chunks(query, 10)
+            .expect("chunk search should succeed")
+            .into_iter()
+            .map(|hit| hit.parent_note_id)
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn link_discovery_finds_candidates_for_a_title_with_a_colon() {
+        let (state, _vault_dir, _data_dir) = build_test_state();
+        let ids = {
+            let mut store = state.knowledge_store.write().await;
+            [
+                draft_note(
+                    "Decision: pricing tiers",
+                    "Choose the subscription pricing tiers (draft \"beta.",
+                    &[],
+                ),
+                draft_note(
+                    "Subscription research",
+                    "Customers compare subscription pricing tiers before buying.",
+                    &[],
+                ),
+            ]
+            .map(|draft| store.create_note(draft).expect("note should be created").id)
+        };
+        commit_note_writes(&state, &ids, "test").await;
+
+        crate::services::link_discovery::discover_for_note(&state, &ids[0], 5)
+            .await
+            .unwrap();
+
+        let found = state
+            .link_discovery
+            .read()
+            .await
+            .list_queue_entries(None, 10);
+        assert!(
+            found.iter().any(|entry| entry.note_id == ids[0]
+                && entry.links.iter().any(|link| link.target_id == ids[1])),
+            "{found:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_superseded_sync_still_drops_the_hub_it_removed_from_the_indexes() {
+        let (state, _vault_dir, _data_dir) = build_test_state();
+        let member = draft_note("Quokka Range", "Body about islands.", &["quokkas"]);
+        let member_id = {
+            let mut store = state.knowledge_store.write().await;
+            store.create_note(member).unwrap().id
+        };
+        commit_note_write(&state, &member_id, "test").await;
+        let notes = state.knowledge_store.read().await.cached_full_notes();
+        let hub_id = notes
+            .into_iter()
+            .find(|note| note.is_topic_hub())
+            .expect("the tag should create a hub")
+            .id;
+        assert!(search_ids(&state, "quokkas").await.contains(&hub_id));
+        assert!(chunk_ids(&state, "quokkas").await.contains(&hub_id));
+
+        // Without its only member the hub is removed by the next sync.
+        state
+            .knowledge_store
+            .write()
+            .await
+            .delete_note(&member_id)
+            .unwrap();
+        let superseded = state.topic_hub_sync.generation.fetch_add(1, Ordering::SeqCst);
+        apply_topic_hub_sync(&state, superseded).await;
+        let discovery = state.link_discovery.read().await;
+        assert!(discovery.snapshot_for_note(&hub_id).is_none());
+
+        assert_eq!(topic_hub_count(&state).await, 0);
+        assert!(!search_ids(&state, "quokkas").await.contains(&hub_id));
+        assert!(!chunk_ids(&state, "quokkas").await.contains(&hub_id));
+    }
+
+    #[tokio::test]
+    async fn one_sync_carries_outside_edits_into_every_index_and_an_idle_one_commits_nothing() {
+        let (state, vault_dir, data_dir) = build_test_state();
+        let edited = {
+            let mut store = state.knowledge_store.write().await;
+            let draft = draft_note("Edited Outside", "Original oldmarker11 text.", &[]);
+            store.create_note(draft).unwrap()
+        };
+        commit_note_write(&state, &edited.id, "test").await;
+        let index_meta = || {
+            ["search_index", "chunk_index"]
+                .map(|dir| std::fs::read(data_dir.path().join(dir).join("meta.json")).unwrap())
+        };
+
+        // What an outside editor does: one file changed, one added.
+        let edited_path = vault_dir.path().join(&edited.relative_path);
+        let raw = std::fs::read_to_string(&edited_path).unwrap();
+        std::fs::write(
+            &edited_path,
+            raw.replace("oldmarker11", "freshmarker2222 [[Added Outside]]"),
+        )
+        .unwrap();
+        let added_path = vault_dir.path().join("Added Outside.md");
+        std::fs::write(&added_path, "Body with addedmarker33.").unwrap();
+        let before = index_meta();
+        sync_topic_hubs(&state).await;
+
+        let added_id = {
+            let store = state.knowledge_store.read().await;
+            let added = store.find_note_by_title_case_insensitive("Added Outside");
+            added.unwrap().expect("the new file should be listed").id
+        };
+        assert_eq!(search_ids(&state, "freshmarker2222").await, [edited.id.as_str()]);
+        assert_eq!(chunk_ids(&state, "freshmarker2222").await, [edited.id.as_str()]);
+        assert!(search_ids(&state, "oldmarker11").await.is_empty());
+        assert!(chunk_ids(&state, "oldmarker11").await.is_empty());
+        assert_eq!(search_ids(&state, "addedmarker33").await, [added_id.as_str()]);
+        assert_eq!(chunk_ids(&state, "addedmarker33").await, [added_id.as_str()]);
+        assert_eq!(outgoing_to(&state, &edited.id).await, ["Added Outside"]);
+        let after_edit = index_meta();
+        assert_ne!(after_edit, before, "an outside edit is committed");
+
+        sync_topic_hubs(&state).await;
+        assert_eq!(index_meta(), after_edit, "an idle sync commits no index");
+
+        std::fs::remove_file(&added_path).unwrap();
+        sync_topic_hubs(&state).await;
+        assert!(search_ids(&state, "addedmarker33").await.is_empty());
+        assert!(chunk_ids(&state, "addedmarker33").await.is_empty());
+        assert!(outgoing_to(&state, &edited.id).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_save_during_a_rebuild_is_not_overwritten_by_the_older_snapshot() {
+        let (state, _vault_dir, _data_dir) = build_test_state();
+        let source_id = {
+            let mut store = state.knowledge_store.write().await;
+            store
+                .create_note(draft_note("Harbor Note", "The link target.", &[]))
+                .unwrap();
+            store
+                .create_note(draft_note("Source Note", "No link yet.", &[]))
+                .unwrap()
+                .id
+        };
+
+        // Hold the search index so the rebuild stops right after its hub sync.
+        let search = state.search_service.write().await;
+        let rebuild = tokio::spawn({
+            let state = state.clone();
+            async move { rebuild_all_indexes(&state).await }
+        });
+        for _ in 0..40 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(state.graph_index.read().await.stats().total_notes, 2);
+
+        let saved = {
+            let mut store = state.knowledge_store.write().await;
+            let update = NoteUpdate {
+                content: Some("Saved savedmarker44, see [[Harbor Note]].".to_string()),
+                ..Default::default()
+            };
+            store.update_note(&source_id, update).unwrap()
+        };
+        state.graph_index.write().await.update_note(&saved);
+        drop(search);
+        rebuild.await.unwrap().unwrap();
+
+        assert_eq!(outgoing_to(&state, &source_id).await, ["Harbor Note"]);
+        assert_eq!(search_ids(&state, "savedmarker44").await, [source_id.as_str()]);
+        assert_eq!(chunk_ids(&state, "savedmarker44").await, [source_id.as_str()]);
     }
 }

@@ -446,7 +446,7 @@ function getModelDisplayName(modelId) {
   const model = props.models.find(m => m.id === modelId)
   if (model) {
     // Return short name - extract model name without provider prefix
-    const parts = model.name.split(':')
+    const parts = model.name.split(': ')
     return parts.length > 1 ? parts[1].trim() : model.name
   }
   // Fallback: extract from model ID

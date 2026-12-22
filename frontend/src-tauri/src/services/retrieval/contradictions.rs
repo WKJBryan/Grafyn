@@ -1,6 +1,7 @@
 //! Contradiction hints: similar notes whose status or tags disagree with the
 //! note being viewed. Built on the same keyword index as retrieval.
 
+use crate::services::canvas_block;
 use crate::services::knowledge_store::KnowledgeStore;
 use crate::services::search::SearchService;
 use serde::{Deserialize, Serialize};
@@ -27,7 +28,7 @@ pub fn find_contradictions(
 
     // Find similar notes
     let similar = search
-        .find_similar(note_id, &note.content, 10)
+        .find_similar(note_id, &canvas_block::without_markers(&note.content), 10)
         .map_err(|e| e.to_string())?;
 
     // BM25 scores aren't 0-1: judge similarity relative to the best match.
@@ -112,7 +113,6 @@ mod tests {
                 tags: Vec::new(),
                 schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
                 migration_source: None,
-                optimizer_managed: false,
                 properties: Default::default(),
             })
             .unwrap();

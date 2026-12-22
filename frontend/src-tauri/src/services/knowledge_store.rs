@@ -3,20 +3,23 @@ use crate::models::note::{
     CURRENT_NOTE_SCHEMA_VERSION,
 };
 use crate::services::atomic_io::write_atomic;
+use crate::services::note_versions::{self, NoteVersion};
+use crate::services::twin::shared::fnv1a64;
 use anyhow::{Context, Result};
 use chrono::Utc;
-use gray_matter::{engine::YAML, Matter};
+use gray_matter::{
+    engine::{Engine, YAML},
+    Matter,
+};
 use lazy_static::lazy_static;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 lazy_static! {
-    /// Regex for extracting wikilinks: [[Target]] or [[Target|Display]]
-    static ref WIKILINK_REGEX: Regex = Regex::new(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]").unwrap();
     /// Regex for extracting typed wikilinks: [[Target]] (relation_type)
     static ref TYPED_WIKILINK_REGEX: Regex =
         Regex::new(r"\[\[([^\]|]+)(?:\|[^\]]+)?\]\]\s*(?:\((\w+)\))?").unwrap();
@@ -25,8 +28,10 @@ lazy_static! {
         Regex::new(r"\[[^\]]+\]\(([^)]+?\.md(?:#[^)]+)?)\)").unwrap();
     /// First markdown H1 heading.
     static ref H1_REGEX: Regex = Regex::new(r"(?m)^\#\s+(.+?)\s*$").unwrap();
-    /// Inline hashtag extraction for topic seeding.
-    static ref HASHTAG_REGEX: Regex = Regex::new(r"(?m)(?:^|[^\w/])#([A-Za-z][\w/-]+)").unwrap();
+    /// Inline hashtags. A `#` after one of the excluded characters is a link target
+    /// (`(#part)`, `[[#Part]]`), a character entity (`&#x27;`) or a heading.
+    static ref HASHTAG_REGEX: Regex =
+        Regex::new(r"(?m)(?:^|[^\w/(\[&#])#([A-Za-z][\w/-]+)").unwrap();
     /// Fenced and inline code (same patterns as link_discovery::clean_markdown).
     static ref FENCED_CODE_REGEX: Regex = Regex::new(r"(?s)```.*?```").unwrap();
     static ref INLINE_CODE_REGEX: Regex = Regex::new(r"`[^`]+`").unwrap();
@@ -42,7 +47,7 @@ fn insert_first_wins(index: &mut HashMap<String, String>, key: String, id: &str)
     }
 }
 
-/// Removes fenced and inline code so link syntax inside code samples creates no graph edges.
+/// Removes fenced and inline code so link and tag syntax inside code samples is ignored.
 fn strip_code(content: &str) -> String {
     let without_fences = FENCED_CODE_REGEX.replace_all(content, " ");
     INLINE_CODE_REGEX
@@ -61,8 +66,6 @@ struct OverlayNoteData {
     #[serde(default)]
     migration_source: Option<String>,
     #[serde(default)]
-    optimizer_managed: Option<bool>,
-    #[serde(default)]
     properties: HashMap<String, Value>,
 }
 
@@ -78,6 +81,7 @@ type FileStamp = (Option<std::time::SystemTime>, u64);
 struct CachedNote {
     note: Note,
     stamp: FileStamp,
+    file_created: Option<std::time::SystemTime>,
     overlay_stamp: Option<FileStamp>,
 }
 
@@ -86,6 +90,8 @@ struct CachedNote {
 pub struct KnowledgeStore {
     vault_path: PathBuf,
     overlay_notes_dir: PathBuf,
+    overlays_apply: bool,
+    versions_root: PathBuf,
     /// In-memory cache of note metadata, kept in sync with disk.
     meta_cache: Vec<NoteMeta>,
     /// Parsed notes by file path; `refresh_cache` re-reads only files whose stamp moved.
@@ -94,6 +100,9 @@ pub struct KnowledgeStore {
     title_index: HashMap<String, String>,
     alias_index: HashMap<String, String>,
     relative_path_index: HashMap<String, String>,
+    /// Ids whose files `refresh_cache` re-read or found missing, until a hub sync
+    /// carries them into the search and chunk indexes.
+    externally_changed: HashSet<String>,
 }
 
 impl KnowledgeStore {
@@ -110,19 +119,23 @@ impl KnowledgeStore {
             .join("vault_migration")
             .join("overlay")
             .join("notes");
-        let _ = std::fs::create_dir_all(&overlay_notes_dir);
 
         let mut store = Self {
+            overlays_apply: overlays_belong_to(&overlay_notes_dir, &vault_path),
             vault_path,
             overlay_notes_dir,
+            versions_root: data_path.join("note_versions"),
             meta_cache: Vec::new(),
             note_cache: HashMap::new(),
             path_index: HashMap::new(),
             title_index: HashMap::new(),
             alias_index: HashMap::new(),
             relative_path_index: HashMap::new(),
+            externally_changed: HashSet::new(),
         };
         store.refresh_cache();
+        // Whoever opens a vault indexes all of it.
+        store.externally_changed.clear();
         store
     }
 
@@ -135,8 +148,14 @@ impl KnowledgeStore {
                 error
             );
         }
+        self.overlays_apply = overlays_belong_to(&self.overlay_notes_dir, &vault_path);
         self.vault_path = vault_path;
         self.refresh_cache();
+        self.externally_changed.clear();
+    }
+
+    pub(crate) fn take_externally_changed(&mut self) -> HashSet<String> {
+        std::mem::take(&mut self.externally_changed)
     }
 
     /// Rebuild the metadata cache and lookups from disk. Walks the vault (and the
@@ -167,20 +186,22 @@ impl KnowledgeStore {
                 continue;
             }
 
-            let stamp = entry
-                .metadata()
-                .ok()
-                .map(|meta| (meta.modified().ok(), meta.len()));
-            if let Some(cached) = previous.remove(path).filter(|cached| {
-                Some(cached.stamp) == stamp
+            let meta = entry.metadata().ok();
+            let stamp = meta.as_ref().map(|meta| (meta.modified().ok(), meta.len()));
+            if let Some(cached) = previous.remove(path) {
+                if Some(cached.stamp) == stamp
                     && overlay_stamps.get(&cached.note.id) == cached.overlay_stamp.as_ref()
-            }) {
-                cache.insert(path.to_path_buf(), cached);
-                continue;
+                {
+                    cache.insert(path.to_path_buf(), cached);
+                    continue;
+                }
+                // The edit may have given the file another id.
+                self.externally_changed.insert(cached.note.id);
             }
 
-            match self.read_note_file(path) {
+            match self.read_note_file(path, None) {
                 Ok(note) => {
+                    self.externally_changed.insert(note.id.clone());
                     let overlay_stamp = overlay_stamps.get(&note.id).copied();
                     cache.insert(
                         path.to_path_buf(),
@@ -188,6 +209,7 @@ impl KnowledgeStore {
                             note,
                             // An unknown stamp never matches again, so the file is re-read next time.
                             stamp: stamp.unwrap_or((None, u64::MAX)),
+                            file_created: meta.as_ref().and_then(creation_time),
                             overlay_stamp,
                         },
                     );
@@ -202,31 +224,62 @@ impl KnowledgeStore {
             }
         }
 
+        self.externally_changed
+            .extend(previous.into_values().map(|cached| cached.note.id));
         self.note_cache = cache;
         self.rebuild_lookups();
     }
 
-    /// Rebuilds the id/title/alias/path lookups from `note_cache`. Sorted by
-    /// (id, path) with first-wins, matching `GraphIndex`'s duplicate-title rule.
+    /// Leaves an id that several files share with the file that already had it and gives
+    /// the others their own, so no edit or delete can land on another note's file.
+    fn separate_shared_ids(&mut self) {
+        let mut owners = self
+            .note_cache
+            .iter()
+            .map(|(path, cached)| (cached.note.id.clone(), path.clone()))
+            .collect::<Vec<_>>();
+        // Without a known owner the older file wins, then the shorter path: a copy is
+        // younger and its name is usually the longer one.
+        owners.sort_by_cached_key(|(id, path)| {
+            let is_owner = self.path_index.get(id) == Some(path);
+            let created = self.note_cache[path].file_created;
+            let path_len = path.as_os_str().len();
+            (id.clone(), !is_owner, created, path_len, path.clone())
+        });
+        let mut taken = HashSet::new();
+        for (shared_id, path) in owners {
+            let mut id = shared_id.clone();
+            while !taken.insert(id.clone()) {
+                let relative_path = &self.note_cache[&path].note.relative_path;
+                id = format!("{id}-{:016x}", fnv1a64(relative_path));
+            }
+            if id == shared_id {
+                continue;
+            }
+            self.externally_changed.insert(id.clone());
+            // Re-read rather than rename: the parse merged the overlay of the shared id.
+            match self.read_cached_note(&path, &id) {
+                Some(cached) => self.note_cache.insert(path, cached),
+                None => self.note_cache.remove(&path),
+            };
+        }
+    }
+
+    /// Rebuilds the id/title/alias/path lookups from `note_cache`. Sorted by id
+    /// with first-wins, matching `GraphIndex`'s duplicate-title rule.
     fn rebuild_lookups(&mut self) {
+        self.separate_shared_ids();
         self.path_index.clear();
         self.title_index.clear();
         self.alias_index.clear();
         self.relative_path_index.clear();
 
         let mut entries = self.note_cache.iter().collect::<Vec<_>>();
-        entries.sort_by(|(left_path, left), (right_path, right)| {
-            left.note
-                .id
-                .cmp(&right.note.id)
-                .then_with(|| left_path.cmp(right_path))
-        });
+        entries.sort_by(|(_, left), (_, right)| left.note.id.cmp(&right.note.id));
         let mut notes = Vec::with_capacity(entries.len());
         for (path, cached) in entries {
             let note = &cached.note;
-            self.path_index
-                .entry(note.id.clone())
-                .or_insert_with(|| path.clone());
+            self.path_index.insert(note.id.clone(), path.clone());
             self.relative_path_index
                 .insert(normalize_lookup_key(&note.relative_path), note.id.clone());
             self.title_index
@@ -248,24 +301,12 @@ impl KnowledgeStore {
     /// `id` to the cache without walking the vault. A full `refresh_cache` on every
     /// write made each save O(vault) and every batch of writes (import, first topic-hub
     /// sync) O(vault^2). Falls back to the full refresh for the rare cases the
-    /// incremental path doesn't model: duplicate note ids, or an unreadable file.
+    /// incremental path doesn't model: a path owned by another note, or an unreadable file.
     fn apply_own_write(&mut self, id: &str, new_path: Option<&Path>) {
-        let old_paths = self
-            .note_cache
-            .iter()
-            .filter(|(_, cached)| cached.note.id == id)
-            .map(|(path, _)| path.clone())
-            .collect::<Vec<_>>();
-        if old_paths.len() > 1 {
-            self.evict_cached_note(id);
-            self.refresh_cache();
-            return;
-        }
-
         let new_entry = match new_path {
-            Some(path) => match self.read_cached_note(path) {
-                Some(cached) if cached.note.id == id => Some((path.to_path_buf(), cached)),
-                _ => {
+            Some(path) => match self.read_cached_note(path, id) {
+                Some(cached) => Some((path.to_path_buf(), cached)),
+                None => {
                     self.evict_cached_note(id);
                     self.refresh_cache();
                     return;
@@ -273,8 +314,6 @@ impl KnowledgeStore {
             },
             None => None,
         };
-        // Another file already carrying this id would make it a duplicate: let the
-        // full rebuild apply the first-wins rule.
         if let Some((path, _)) = &new_entry {
             if let Some(existing) = self.note_cache.get(path) {
                 if existing.note.id != id {
@@ -285,17 +324,18 @@ impl KnowledgeStore {
             }
         }
 
-        let old_entry = old_paths
-            .into_iter()
-            .next()
-            .and_then(|path| self.note_cache.remove(&path).map(|cached| (path, cached)));
+        let old_note = self
+            .path_index
+            .get(id)
+            .and_then(|path| self.note_cache.remove(path))
+            .map(|cached| cached.note);
         if let Some((path, cached)) = &new_entry {
             self.note_cache.insert(path.clone(), cached.clone());
         }
 
         self.update_lookups(
             id,
-            old_entry.as_ref().map(|(_, cached)| &cached.note),
+            old_note.as_ref(),
             new_entry
                 .as_ref()
                 .map(|(path, cached)| (path, &cached.note)),
@@ -303,16 +343,17 @@ impl KnowledgeStore {
     }
 
     /// Reads one note file plus its stamps, as `refresh_cache` would cache it.
-    fn read_cached_note(&self, path: &Path) -> Option<CachedNote> {
+    fn read_cached_note(&self, path: &Path, id: &str) -> Option<CachedNote> {
         let meta = std::fs::metadata(path).ok()?;
         let stamp = (meta.modified().ok(), meta.len());
-        let note = self.read_note_file(path).ok()?;
+        let note = self.read_note_file(path, Some(id)).ok()?;
         let overlay_stamp = std::fs::metadata(self.overlay_path(&note.id))
             .ok()
             .map(|meta| (meta.modified().ok(), meta.len()));
         Some(CachedNote {
             note,
             stamp,
+            file_created: creation_time(&meta),
             overlay_stamp,
         })
     }
@@ -437,30 +478,67 @@ impl KnowledgeStore {
             .collect()
     }
 
+    /// The cached note, without touching disk.
+    pub(crate) fn cached_note(&self, id: &str) -> Option<&Note> {
+        let path = self.path_index.get(id)?;
+        self.note_cache.get(path).map(|cached| &cached.note)
+    }
+
     /// Drops a note's cached parse so the next refresh re-reads it even if its stamp looks unchanged.
     fn evict_cached_note(&mut self, id: &str) {
         self.note_cache.retain(|_, cached| cached.note.id != id);
+    }
+
+    /// The oldest note with this property value, by the last `refresh_cache`.
+    pub(crate) fn oldest_with_property(&self, key: &str, value: &str) -> Option<Note> {
+        self.note_cache
+            .values()
+            .map(|cached| &cached.note)
+            .filter(|note| note.properties.get(key).and_then(Value::as_str) == Some(value))
+            .min_by_key(|note| (note.created_at, note.id.as_str()))
+            .cloned()
+    }
+
+    /// The note's file as it is on disk, frontmatter included.
+    pub(crate) fn file_text(&self, id: &str) -> Result<String> {
+        let path = self.note_path(id)?;
+        std::fs::read_to_string(&path)
+            .with_context(|| format!("Failed to read file: {}", path.display()))
+    }
+
+    /// The folder with a note's earlier versions. Its name comes from the note alone, so it is
+    /// still found after the vault moves. Vaults share the data folder; the creation time
+    /// tells their notes with the same id apart. Milliseconds, as some YAML tools drop the rest.
+    pub(crate) fn versions_dir(&self, note: &Note) -> PathBuf {
+        let created = note.created_at.timestamp_millis();
+        let key = fnv1a64(&format!("{}\n{created}", note.id));
+        self.versions_root.join(format!("{key:016x}"))
+    }
+
+    pub fn list_versions(&self, id: &str) -> Result<Vec<NoteVersion>> {
+        note_versions::list(&self.versions_dir(&self.get_note(id)?))
+    }
+
+    /// The text of an earlier version, without its frontmatter.
+    pub fn read_version(&self, id: &str, version: &str) -> Result<String> {
+        let text = note_versions::read(&self.versions_dir(&self.get_note(id)?), version)?;
+        Ok(parse_note_text(&text).content)
     }
 
     pub fn list_notes(&self) -> Result<Vec<NoteMeta>> {
         Ok(self.meta_cache.clone())
     }
 
-    pub fn list_full_notes(&self) -> Result<Vec<Note>> {
-        let mut notes = Vec::with_capacity(self.meta_cache.len());
-        for meta in &self.meta_cache {
-            notes.push(self.get_note(&meta.id)?);
-        }
-        Ok(notes)
-    }
-
     pub fn get_note(&self, id: &str) -> Result<Note> {
         Self::validate_note_id(id)?;
         let path = self.note_path(id)?;
-        self.read_note_file(&path)
+        // An indexed id wins over the one in the file, which another file may share.
+        let indexed_id = self.path_index.contains_key(id).then_some(id);
+        self.read_note_file(&path, indexed_id)
             .with_context(|| format!("Note not found: {}", id))
     }
 
+    #[cfg(test)]
     pub fn find_note_by_title_case_insensitive(&self, title: &str) -> Result<Option<Note>> {
         let normalized = normalize_lookup_key(title);
         if normalized.is_empty() {
@@ -478,6 +556,7 @@ impl KnowledgeStore {
         Ok(None)
     }
 
+    #[cfg(test)]
     pub fn find_note_by_relative_path(&self, relative_path: &str) -> Result<Option<Note>> {
         let normalized = normalize_lookup_key(relative_path);
         let Some(note_id) = self.relative_path_index.get(&normalized) else {
@@ -506,17 +585,14 @@ impl KnowledgeStore {
             updated_at: now,
             schema_version: create.schema_version.max(CURRENT_NOTE_SCHEMA_VERSION),
             migration_source: create.migration_source,
-            optimizer_managed: create.optimizer_managed,
-            wikilinks: Vec::new(),
             parsed_links: Vec::new(),
             properties: create.properties,
-            frontmatter_raw_fallback: None,
+            has_broken_frontmatter: false,
         };
 
-        note.wikilinks = self.extract_wikilinks(&note.content);
         note.parsed_links = self.extract_links(&note.content, &note.relative_path);
 
-        self.write_note_file(&note)?;
+        self.write_note_file(&note, &Note::default(), "")?;
         let path = self.resolve_vault_relative_path(&note.relative_path)?;
         self.apply_own_write(&note.id, Some(&path));
         self.get_note(&note.id)
@@ -527,23 +603,30 @@ impl KnowledgeStore {
         let mut note = self.get_note(id)?;
         let old_path = self.note_path(id)?;
 
-        // A note may be carrying an unparsable original frontmatter block
-        // (`frontmatter_raw_fallback`, see doc comment on `Note`). Any of these fields
-        // being explicitly set means the caller consciously wants new frontmatter
-        // written, so the fallback is cleared below and normal serialization takes
-        // over. A content-only update (only `content` and/or `relative_path` set)
-        // leaves the fallback in place, so the original frontmatter is re-emitted
-        // verbatim by `write_note_file` instead of being replaced by defaults.
-        let explicit_frontmatter_edit = update.title.is_some()
-            || update.aliases.is_some()
-            || update.status.is_some()
-            || update.tags.is_some()
-            || update.schema_version.is_some()
-            || update.migration_source.is_some()
-            || update.optimizer_managed.is_some()
-            || update.properties.is_some();
+        let mut loaded = note.clone();
+        let keeps_content = update.content.is_none();
+        // The topic-hub sync only sets `properties`; that is not an edit by the user.
+        let properties_only = matches!(
+            update,
+            NoteUpdate {
+                title: None,
+                content: None,
+                relative_path: None,
+                aliases: None,
+                status: None,
+                tags: None,
+                schema_version: None,
+                migration_source: None,
+                properties: Some(_),
+            }
+        );
 
         if let Some(title) = update.title {
+            if title.to_lowercase() != note.title.to_lowercase() {
+                // Keeps `[[old title]]` links in other notes resolving.
+                note.aliases.push(std::mem::take(&mut note.title));
+                note.aliases = dedupe_strings(note.aliases);
+            }
             note.title = title;
         }
         if let Some(content) = update.content {
@@ -565,6 +648,10 @@ impl KnowledgeStore {
                     note.relative_path
                 );
             }
+            if target != old_path {
+                // The old file name stops being an alias by itself, so the aliases are rewritten.
+                loaded.aliases.clear();
+            }
         }
         if let Some(aliases) = update.aliases {
             note.aliases = dedupe_strings(aliases);
@@ -581,22 +668,22 @@ impl KnowledgeStore {
         if update.migration_source.is_some() {
             note.migration_source = update.migration_source;
         }
-        if let Some(optimizer_managed) = update.optimizer_managed {
-            note.optimizer_managed = optimizer_managed;
-        }
         if let Some(properties) = update.properties {
             note.properties = properties;
         }
 
-        if explicit_frontmatter_edit {
-            note.frontmatter_raw_fallback = None;
+        if !properties_only {
+            note.updated_at = Utc::now();
         }
-
-        note.updated_at = Utc::now();
-        note.wikilinks = self.extract_wikilinks(&note.content);
         note.parsed_links = self.extract_links(&note.content, &note.relative_path);
 
-        self.write_note_file(&note)?;
+        let original = std::fs::read_to_string(&old_path)
+            .with_context(|| format!("Failed to read file: {}", old_path.display()))?;
+        // Reading a note drops its last line break; an edit of other fields must not.
+        if keeps_content && !note.content.is_empty() && original.ends_with('\n') {
+            note.content.push('\n');
+        }
+        self.write_note_file(&note, &loaded, &original)?;
         let new_path = self.resolve_vault_relative_path(&note.relative_path)?;
         if old_path != new_path && old_path.exists() && !renamed_onto_self {
             std::fs::remove_file(&old_path).with_context(|| {
@@ -611,50 +698,25 @@ impl KnowledgeStore {
         self.get_note(&note.id)
     }
 
-
     pub fn delete_note(&mut self, id: &str) -> Result<()> {
         Self::validate_note_id(id)?;
         let path = self.note_path(id)?;
+        // First, so a failure leaves the note to try again instead of hidden copies of it.
+        // A damaged note must still be deletable; as last read, it still names its versions.
+        let note = self.get_note(id).ok();
+        if let Some(note) = note.or_else(|| self.cached_note(id).cloned()) {
+            note_versions::remove(&self.versions_dir(&note))?;
+        }
         std::fs::remove_file(&path).with_context(|| format!("Failed to delete note: {}", id))?;
-        let overlay_path = self.overlay_path(id);
-        if overlay_path.exists() {
-            let _ = std::fs::remove_file(&overlay_path);
+        if self.overlays_apply {
+            let _ = std::fs::remove_file(self.overlay_path(id));
         }
         self.apply_own_write(id, None);
         Ok(())
     }
 
-    pub fn overlay_path(&self, note_id: &str) -> PathBuf {
+    fn overlay_path(&self, note_id: &str) -> PathBuf {
         self.overlay_notes_dir.join(format!("{}.json", note_id))
-    }
-
-    pub fn write_overlay(&self, note_id: &str, overlay: &serde_json::Value) -> Result<()> {
-        Self::validate_note_id(note_id)?;
-        if let Some(parent) = self.overlay_path(note_id).parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        write_atomic(
-            &self.overlay_path(note_id),
-            serde_json::to_string_pretty(overlay)?.as_bytes(),
-        )
-        .with_context(|| format!("Failed to write overlay for '{}'", note_id))?;
-        Ok(())
-    }
-
-    pub fn delete_overlay(&self, note_id: &str) -> Result<()> {
-        let path = self.overlay_path(note_id);
-        if path.exists() {
-            std::fs::remove_file(path)?;
-        }
-        Ok(())
-    }
-
-    pub fn extract_wikilinks(&self, content: &str) -> Vec<String> {
-        WIKILINK_REGEX
-            .captures_iter(&strip_code(content))
-            .filter_map(|cap| cap.get(1).map(|m| m.as_str().trim().to_string()))
-            .filter(|value| !value.is_empty())
-            .collect()
     }
 
     pub fn extract_links(&self, content: &str, source_relative_path: &str) -> Vec<ParsedLink> {
@@ -696,8 +758,9 @@ impl KnowledgeStore {
                 if raw_target.contains("://") || raw_target.starts_with("mailto:") {
                     return None;
                 }
-                let joined = base_dir.join(raw_target);
-                let target_path = normalize_note_relative_path(&joined.to_string_lossy()).ok()?;
+                let joined = base_dir.join(raw_target.replace("%20", " "));
+                let in_vault = resolve_dot_segments(&joined.to_string_lossy())?;
+                let target_path = normalize_note_relative_path(&in_vault).ok()?;
                 let title = Path::new(&target_path)
                     .file_stem()
                     .and_then(|stem| stem.to_str())
@@ -767,44 +830,24 @@ impl KnowledgeStore {
         Ok(joined)
     }
 
-    fn read_note_file(&self, path: &Path) -> Result<Note> {
+    /// `id` overrides the id in the file, for a note the store has indexed under another one.
+    fn read_note_file(&self, path: &Path, id: Option<&str>) -> Result<Note> {
         #[cfg(test)]
         NOTE_READS.with(|reads| reads.set(reads.get() + 1));
         let content = std::fs::read_to_string(path)
             .with_context(|| format!("Failed to read file: {}", path.display()))?;
 
-        let matter = Matter::<YAML>::new();
-        let parsed = matter.parse(&content);
-
-        // `parsed.matter` holds the raw text between the `---` delimiters verbatim,
-        // regardless of whether it deserialized successfully. We capture it before
-        // consuming `parsed.data` so a note can fall back to it below.
-        let raw_frontmatter_block = parsed.matter.clone();
-        let has_frontmatter_block = !raw_frontmatter_block.trim().is_empty();
-
-        let deserialized_frontmatter: Option<NoteFrontmatter> = parsed
-            .data
-            .map(|data| data.deserialize())
-            .transpose()
-            .unwrap_or(None);
-
-        // If a frontmatter block exists but failed to deserialize (malformed YAML,
-        // missing required fields, etc.), preserve the raw block instead of silently
-        // discarding it. See `frontmatter_raw_fallback` doc comment on `Note` for the
-        // full preserve/clear contract.
-        let frontmatter_raw_fallback = if has_frontmatter_block
-            && deserialized_frontmatter.is_none()
-        {
+        let parsed = parse_note_text(&content);
+        let values = frontmatter_values(&parsed.matter);
+        let has_broken_frontmatter = values.is_none();
+        if has_broken_frontmatter {
             log::warn!(
-                "Frontmatter for note '{}' failed to parse; preserving raw block verbatim instead of defaulting metadata",
+                "Frontmatter for note '{}' is not valid YAML; edits will only touch their own lines",
                 path.display()
             );
-            Some(raw_frontmatter_block)
-        } else {
-            None
-        };
-
-        let frontmatter = deserialized_frontmatter.unwrap_or_default();
+        }
+        let frontmatter =
+            NoteFrontmatter::from(values.unwrap_or_else(|| readable_entries(&parsed.matter)));
 
         let file_metadata = std::fs::metadata(path)?;
         let file_modified = file_metadata.modified().ok();
@@ -825,7 +868,14 @@ impl KnowledgeStore {
             .unwrap_or("note");
 
         let now = Utc::now();
-        let created_at = frontmatter.created_at.unwrap_or(now);
+        let created_at = frontmatter
+            .created_at
+            .or_else(|| {
+                let file_dates = [file_metadata.created().ok(), file_modified];
+                let earliest = file_dates.into_iter().flatten().min();
+                earliest.map(chrono::DateTime::<Utc>::from)
+            })
+            .unwrap_or(now);
         let updated_at = frontmatter
             .updated_at
             .or_else(|| file_modified.map(chrono::DateTime::<Utc>::from))
@@ -843,21 +893,23 @@ impl KnowledgeStore {
             humanize_filename(file_stem)
         };
 
-        let frontmatter_aliases = dedupe_strings(frontmatter.aliases);
-        let aliases = dedupe_strings(
-            frontmatter_aliases
-                .into_iter()
-                .chain(alias_candidates(&title, file_stem)),
-        );
+        // Every hub page is named index.md, so its file name says nothing about the hub.
+        let file_aliases = if relative_path.starts_with("_grafyn/hubs/") {
+            Vec::new()
+        } else {
+            alias_candidates(&title, file_stem)
+        };
+        let aliases = dedupe_strings(frontmatter.aliases.into_iter().chain(file_aliases));
         let tags = dedupe_strings(
             frontmatter
                 .tags
                 .into_iter()
                 .chain(extract_inline_hashtags(&body)),
         );
-        let note_id = frontmatter
-            .note_id
-            .filter(|value| !value.trim().is_empty())
+        let note_id = id
+            .map(str::to_string)
+            .or(frontmatter.note_id)
+            .filter(|value| !value.trim().is_empty() && Self::validate_note_id(value).is_ok())
             .unwrap_or_else(|| slugify(&relative_path));
 
         let mut note = Note {
@@ -872,11 +924,9 @@ impl KnowledgeStore {
             updated_at,
             schema_version: frontmatter.schema_version.max(CURRENT_NOTE_SCHEMA_VERSION),
             migration_source: frontmatter.migration_source,
-            optimizer_managed: frontmatter.optimizer_managed,
-            wikilinks: self.extract_wikilinks(&body),
             parsed_links: self.extract_links(&body, &relative_path),
             properties: frontmatter.extra,
-            frontmatter_raw_fallback,
+            has_broken_frontmatter,
         };
 
         self.merge_overlay(&mut note);
@@ -884,6 +934,9 @@ impl KnowledgeStore {
     }
 
     fn merge_overlay(&self, note: &mut Note) {
+        if !self.overlays_apply {
+            return;
+        }
         let overlay_path = self.overlay_path(&note.id);
         let overlay = std::fs::read_to_string(&overlay_path)
             .ok()
@@ -900,15 +953,14 @@ impl KnowledgeStore {
         if overlay.migration_source.is_some() {
             note.migration_source = overlay.migration_source;
         }
-        if let Some(optimizer_managed) = overlay.optimizer_managed {
-            note.optimizer_managed = optimizer_managed;
-        }
         for (key, value) in overlay.properties {
             note.properties.insert(key, value);
         }
     }
 
-    fn write_note_file(&self, note: &Note) -> Result<()> {
+    /// `loaded` is the note before this change and `original` the file text it came from,
+    /// empty for a new note.
+    fn write_note_file(&self, note: &Note, loaded: &Note, original: &str) -> Result<()> {
         let relative_path = if note.relative_path.trim().is_empty() {
             format!("{}.md", note.id)
         } else {
@@ -919,104 +971,18 @@ impl KnowledgeStore {
             std::fs::create_dir_all(parent)?;
         }
 
-        // If the note's original frontmatter couldn't be parsed on read and the
-        // caller hasn't explicitly replaced it (see `update_note`, which clears
-        // `frontmatter_raw_fallback` on any explicit frontmatter-field edit), re-emit
-        // the original raw block byte-for-byte rather than serializing the (defaulted)
-        // `NoteFrontmatter` struct. This is what prevents a content-only save from
-        // silently destroying unparsable frontmatter.
-        if let Some(raw_frontmatter) = &note.frontmatter_raw_fallback {
-            log::warn!(
-                "Writing note '{}' with its original unparsable frontmatter preserved verbatim",
-                note.id
-            );
-            let file_content = format!("---\n{}\n---\n\n{}", raw_frontmatter.trim(), note.content);
-            write_atomic(&path, file_content.as_bytes())
-                .with_context(|| format!("Failed to write note: {}", path.display()))?;
-            return Ok(());
-        }
-
-        let mut frontmatter = serde_yaml::Mapping::new();
-        frontmatter.insert(
-            serde_yaml::Value::String("note_id".to_string()),
-            serde_yaml::Value::String(note.id.clone()),
-        );
-        frontmatter.insert(
-            serde_yaml::Value::String("title".to_string()),
-            serde_yaml::Value::String(note.title.clone()),
-        );
-        frontmatter.insert(
-            serde_yaml::Value::String("aliases".to_string()),
-            serde_yaml::Value::Sequence(
-                note.aliases
-                    .iter()
-                    .map(|alias| serde_yaml::Value::String(alias.clone()))
-                    .collect(),
-            ),
-        );
-        frontmatter.insert(
-            serde_yaml::Value::String("status".to_string()),
-            serde_yaml::Value::String(note.status.to_string()),
-        );
-        frontmatter.insert(
-            serde_yaml::Value::String("tags".to_string()),
-            serde_yaml::Value::Sequence(
-                note.tags
-                    .iter()
-                    .map(|tag| serde_yaml::Value::String(tag.clone()))
-                    .collect(),
-            ),
-        );
-        frontmatter.insert(
-            serde_yaml::Value::String("schema_version".to_string()),
-            serde_yaml::Value::Number(note.schema_version.into()),
-        );
-        if let Some(migration_source) = &note.migration_source {
-            frontmatter.insert(
-                serde_yaml::Value::String("migration_source".to_string()),
-                serde_yaml::Value::String(migration_source.clone()),
-            );
-        }
-        if note.optimizer_managed {
-            frontmatter.insert(
-                serde_yaml::Value::String("optimizer_managed".to_string()),
-                serde_yaml::Value::Bool(true),
-            );
-        }
-        frontmatter.insert(
-            serde_yaml::Value::String("created_at".to_string()),
-            serde_yaml::Value::String(note.created_at.to_rfc3339()),
-        );
-        frontmatter.insert(
-            serde_yaml::Value::String("updated_at".to_string()),
-            serde_yaml::Value::String(note.updated_at.to_rfc3339()),
-        );
-
-        for (key, value) in &note.properties {
-            if matches!(
-                key.as_str(),
-                "note_id"
-                    | "title"
-                    | "aliases"
-                    | "status"
-                    | "tags"
-                    | "schema_version"
-                    | "migration_source"
-                    | "optimizer_managed"
-                    | "created_at"
-                    | "updated_at"
-            ) {
-                continue;
-            }
-            if let Ok(yaml_value) = serde_yaml::to_value(value) {
-                frontmatter.insert(serde_yaml::Value::String(key.clone()), yaml_value);
-            }
-        }
-
-        let yaml = serde_yaml::to_string(&frontmatter)?;
-        let file_content = format!("---\n{}---\n\n{}", yaml, note.content);
-        write_atomic(&path, file_content.as_bytes())
-            .with_context(|| format!("Failed to write note: {}", path.display()))?;
+        let yaml = edit_frontmatter(&parse_note_text(original).matter, loaded, note)?;
+        let byte_order_mark = if original.starts_with('\u{feff}') {
+            "\u{feff}"
+        } else {
+            ""
+        };
+        let file_content = format!("{byte_order_mark}---\n{yaml}---\n\n{}", note.content);
+        write_atomic(
+            &path,
+            with_line_endings_of(original, file_content).as_bytes(),
+        )
+        .with_context(|| format!("Failed to write note: {}", path.display()))?;
 
         Ok(())
     }
@@ -1074,6 +1040,248 @@ impl KnowledgeStore {
         };
         normalize_relative_path_for_output(relative).eq_ignore_ascii_case("_grafyn/program.md")
     }
+}
+
+/// Overlay files, left by removed features, are keyed by note id alone, so they count
+/// for one vault only: the first one opened with them, recorded beside them.
+fn overlays_belong_to(overlay_notes_dir: &Path, vault_path: &Path) -> bool {
+    if !overlay_notes_dir.exists() {
+        return true;
+    }
+    let vault = std::fs::canonicalize(vault_path).unwrap_or_else(|_| vault_path.to_path_buf());
+    let vault = vault.to_string_lossy();
+    let marker = overlay_notes_dir.with_file_name("vault.txt");
+    if let Ok(owner) = std::fs::read_to_string(&marker) {
+        return owner == vault;
+    }
+    if let Err(error) = write_atomic(&marker, vault.as_bytes()) {
+        log::warn!("Failed to record the vault of the note overlays: {error}");
+    }
+    true
+}
+
+/// `None` on Linux, where `write_atomic` cannot keep the creation time: a saved original
+/// would count as younger than its copy.
+fn creation_time(meta: &std::fs::Metadata) -> Option<std::time::SystemTime> {
+    meta.created().ok().filter(|_| !cfg!(target_os = "linux"))
+}
+
+fn with_line_endings_of(original: &str, text: String) -> String {
+    if original.matches("\r\n").count() * 2 > original.matches('\n').count() {
+        text.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        text
+    }
+}
+
+fn parse_note_text(text: &str) -> gray_matter::ParsedEntity {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut matter = Matter::<YAML>::new();
+    if text.contains("\n...") {
+        // YAML may end a document with `...`. In a note that only starts with a rule, or lacks
+        // the closing line, those dots are part of the text.
+        matter.close_delimiter = Some("...".to_string());
+        let parsed = with_shared_indent_removed(text, matter.parse(text));
+        if !parsed.matter.is_empty() && frontmatter_values(&parsed.matter).is_some() {
+            return parsed;
+        }
+        matter.close_delimiter = None;
+    }
+    let mut parsed = matter.parse(text);
+    // The parser returns nothing for a text no longer than `---`, such as one CJK character.
+    if text.len() <= 3 {
+        parsed.content = text.trim_end().to_string();
+    }
+    with_shared_indent_removed(text, parsed)
+}
+
+/// The parser trims the block, so of indented keys only the first one loses its indent.
+fn with_shared_indent_removed(
+    text: &str,
+    mut parsed: gray_matter::ParsedEntity,
+) -> gray_matter::ParsedEntity {
+    let block = text
+        .lines()
+        .skip(1)
+        .skip_while(|line| line.trim().is_empty())
+        .take(parsed.matter.lines().count())
+        .collect::<Vec<_>>();
+    let mut entries = block
+        .iter()
+        .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'));
+    let first = entries.next().copied().unwrap_or_default();
+    let indent = &first[..first.len() - first.trim_start().len()];
+    if !indent.is_empty() && entries.all(|line| line.starts_with(indent)) {
+        parsed.matter = block
+            .iter()
+            .map(|line| line.strip_prefix(indent).unwrap_or(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    parsed
+}
+
+/// The values of a frontmatter block, `None` when it is not a valid YAML mapping.
+fn frontmatter_values(block: &str) -> Option<HashMap<String, Value>> {
+    if block.is_empty() {
+        return Some(HashMap::new());
+    }
+    YAML::parse(block).deserialize().ok()
+}
+
+/// The entries that can be read on their own in a block that is not valid YAML.
+fn readable_entries(block: &str) -> HashMap<String, Value> {
+    let mut entries = Vec::new();
+    let mut is_entry = false;
+    for line in block.lines() {
+        if top_level_key(line).is_some() {
+            entries.push(String::new());
+            is_entry = true;
+        } else if !can_continue(line) {
+            is_entry = false;
+        }
+        if let Some(entry) = entries.last_mut().filter(|_| is_entry) {
+            entry.extend([line, "\n"]);
+        }
+    }
+    entries
+        .iter()
+        .filter_map(|entry| {
+            // Lines that do not belong to the key must not make its own line unreadable.
+            frontmatter_values(entry).or_else(|| frontmatter_values(entry.lines().next()?))
+        })
+        .flatten()
+        .collect()
+}
+
+/// The frontmatter of `note`, in the order a new file gets it.
+fn frontmatter_fields(note: &Note) -> Vec<(&str, Value)> {
+    let mut fields = vec![
+        ("note_id", json!(note.id)),
+        ("title", json!(note.title)),
+        ("aliases", json!(note.aliases)),
+        ("status", json!(note.status)),
+        ("tags", json!(note.tags)),
+        ("schema_version", json!(note.schema_version)),
+        ("migration_source", json!(note.migration_source)),
+        ("created_at", json!(note.created_at.to_rfc3339())),
+        ("updated_at", json!(note.updated_at.to_rfc3339())),
+    ];
+    for (key, value) in &note.properties {
+        if !fields.iter().any(|(known, _)| known == key) {
+            fields.push((key, value.clone()));
+        }
+    }
+    fields.retain(|(key, value)| *key != "migration_source" || !value.is_null());
+    fields
+}
+
+/// `block` with only the lines replaced of the fields that differ between `loaded` and
+/// `note`: reading and writing a value can alter it (`0042` becomes 42), and comments would
+/// be lost. Required keys that are missing are added, unless the block is not valid YAML.
+fn edit_frontmatter(block: &str, loaded: &Note, note: &Note) -> Result<String> {
+    let on_disk = frontmatter_values(block);
+    let old = HashMap::<_, _>::from_iter(frontmatter_fields(loaded));
+    let fields = frontmatter_fields(note);
+    let new = HashMap::<_, _>::from_iter(fields.iter().map(|(key, value)| (*key, value)));
+    // A copied file still names the id of its original; a save gives it its own.
+    let has_foreign_id = NoteFrontmatter::from(on_disk.clone().unwrap_or_default())
+        .note_id
+        .is_some_and(|id| id != note.id && KnowledgeStore::validate_note_id(&id).is_ok());
+    let changed =
+        |key: &str| old.get(key) != new.get(key).copied() || (key == "note_id" && has_foreign_id);
+    let is_missing = |key: &str| {
+        on_disk
+            .as_ref()
+            .is_some_and(|on_disk| !on_disk.contains_key(key) && !note.properties.contains_key(key))
+    };
+
+    let entry = |key: &str| {
+        new.get(key)
+            .map_or(Ok(String::new()), |value| yaml_entry(key, value))
+    };
+
+    let mut edited = String::new();
+    let mut seen = HashSet::new();
+    let mut keep = true;
+    for line in block.lines() {
+        let key = top_level_key(line);
+        if let Some(key) = key {
+            keep = !changed(key);
+            if seen.insert(key) && !keep {
+                edited.push_str(&entry(key)?);
+            }
+        } else if !can_continue(line) && (on_disk.is_none() || !line.is_empty()) {
+            // In a broken block this may be the user's text.
+            keep = true;
+        }
+        if keep || line.starts_with('#') {
+            edited.extend([line, "\n"]);
+        }
+        // In a broken block, what follows a key with a value on its own line may be anything.
+        if on_disk.is_none() && key.is_some() && !line.trim_end().ends_with(':') {
+            keep = true;
+        }
+    }
+
+    let mut whole = BTreeMap::new();
+    for (key, value) in on_disk.iter().flatten() {
+        if !changed(key) {
+            whole.insert(key.as_str(), value);
+        }
+    }
+    for (key, value) in &fields {
+        if changed(key) || is_missing(key) {
+            whole.insert(key, value);
+            // An unreadable block stays as it is when only the content changes.
+            if !seen.contains(key) && (on_disk.is_some() || *key != "updated_at") {
+                edited.push_str(&entry(key)?);
+            }
+        }
+    }
+    // A block with an anchor or in `{...}` form cannot be edited by line, so it is written whole.
+    let is_intact = frontmatter_values(&edited).is_some_and(|edited| {
+        edited.len() == whole.len()
+            && whole
+                .iter()
+                .all(|(key, value)| edited.get(*key) == Some(value))
+    });
+    if on_disk.is_some() && !is_intact {
+        return whole
+            .iter()
+            .map(|(key, value)| yaml_entry(key, value))
+            .collect();
+    }
+    Ok(edited)
+}
+
+/// `key: value` as YAML that reads back as the same value.
+fn yaml_entry(key: &str, value: &Value) -> Result<String> {
+    let entry = serde_yaml::to_string(&HashMap::from([(key, value)]))?;
+    let is_faithful = frontmatter_values(&entry).is_some_and(|read| read.get(key) == Some(value));
+    // The writer leaves text such as `NaN` unquoted. JSON is YAML too and quotes all text.
+    Ok(if is_faithful {
+        entry
+    } else {
+        format!("{}: {value}\n", json!(key))
+    })
+}
+
+/// Whether `line` can belong to the value of the key above it. An empty line can too, but only
+/// a valid block tells.
+fn can_continue(line: &str) -> bool {
+    line.starts_with([' ', '\t', '-', '#'])
+}
+
+/// The key when `line` starts a top-level `key: value` entry.
+fn top_level_key(line: &str) -> Option<&str> {
+    if line.starts_with([' ', '\t', '#', '-']) {
+        return None;
+    }
+    let end = line
+        .find(": ")
+        .or_else(|| line.trim_end().strip_suffix(':').map(str::len))?;
+    Some(line[..end].trim().trim_matches(['"', '\'']))
 }
 
 fn normalize_lookup_key(value: &str) -> String {
@@ -1174,6 +1382,22 @@ fn normalize_note_relative_path(value: &str) -> Result<String> {
     }
 }
 
+/// Resolves `.` and `..` by name only; `None` when the path leaves the vault.
+fn resolve_dot_segments(path: &str) -> Option<String> {
+    let path = path.replace('\\', "/");
+    let mut segments = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop()?;
+            }
+            _ => segments.push(segment),
+        }
+    }
+    Some(segments.join("/"))
+}
+
 fn slugify(value: &str) -> String {
     value
         .to_lowercase()
@@ -1206,24 +1430,18 @@ fn humanize_filename(value: &str) -> String {
 }
 
 fn alias_candidates(title: &str, file_stem: &str) -> Vec<String> {
-    let mut candidates = Vec::new();
-    let humanized = humanize_filename(file_stem);
-    if !humanized.trim().is_empty() && !humanized.eq_ignore_ascii_case(title.trim()) {
-        candidates.push(humanized);
-    }
-    let compact = file_stem.replace(['-', '_'], "");
-    if !compact.is_empty()
-        && !compact.eq_ignore_ascii_case(file_stem)
-        && !compact.eq_ignore_ascii_case(title)
-    {
-        candidates.push(compact);
-    }
+    let mut candidates = vec![
+        file_stem.to_string(),
+        humanize_filename(file_stem),
+        file_stem.replace(['-', '_'], ""),
+    ];
+    candidates.retain(|candidate| !candidate.eq_ignore_ascii_case(title.trim()));
     candidates
 }
 
-fn extract_inline_hashtags(content: &str) -> Vec<String> {
+pub(crate) fn extract_inline_hashtags(content: &str) -> Vec<String> {
     HASHTAG_REGEX
-        .captures_iter(content)
+        .captures_iter(&strip_code(content))
         .filter_map(|caps| caps.get(1).map(|value| value.as_str().trim().to_string()))
         .filter(|value| !value.is_empty())
         .collect()
@@ -1250,774 +1468,4 @@ where
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::models::note::NoteStatus;
-    use crate::services::atomic_io::assert_no_tmp_siblings;
-    use tempfile::tempdir;
-
-    fn write_raw(vault: &Path, file: &str, id: &str, title: &str, body: &str) {
-        std::fs::write(
-            vault.join(file),
-            format!("---\nnote_id: {id}\ntitle: {title}\n---\n\n{body}"),
-        )
-        .expect("raw note write");
-    }
-
-    #[test]
-    fn duplicate_titles_resolve_to_lowest_id_regardless_of_walk_order() {
-        let vault_dir = tempdir().expect("vault tempdir");
-        let data_dir = tempdir().expect("data tempdir");
-        // Walk order is by file name here, so the first file walked holds the highest id.
-        write_raw(vault_dir.path(), "a.md", "zeta", "Meeting Notes", "one");
-        write_raw(vault_dir.path(), "b.md", "alpha", "Meeting Notes", "two");
-        write_raw(vault_dir.path(), "c.md", "mid", "Meeting Notes", "three");
-        let store = KnowledgeStore::new(
-            vault_dir.path().to_path_buf(),
-            data_dir.path().to_path_buf(),
-        );
-        let found = store
-            .find_note_by_title_case_insensitive("meeting notes")
-            .expect("lookup")
-            .expect("a match");
-        assert_eq!(found.id, "alpha");
-    }
-
-    #[test]
-    fn refresh_rereads_only_changed_notes_and_sees_external_and_overlay_edits() {
-        let vault_dir = tempdir().expect("vault tempdir");
-        let data_dir = tempdir().expect("data tempdir");
-        for index in 0..50 {
-            write_raw(
-                vault_dir.path(),
-                &format!("n{index}.md"),
-                &format!("n{index}"),
-                &format!("Note {index}"),
-                "body",
-            );
-        }
-        let mut store = KnowledgeStore::new(
-            vault_dir.path().to_path_buf(),
-            data_dir.path().to_path_buf(),
-        );
-
-        NOTE_READS.with(|reads| reads.set(0));
-        store
-            .update_note(
-                "n3",
-                NoteUpdate {
-                    content: Some("saved".into()),
-                    ..Default::default()
-                },
-            )
-            .expect("update");
-        // get_note before the write, the evicted re-parse, and get_note after it.
-        assert!(NOTE_READS.with(|reads| reads.get()) <= 3);
-
-        // External edit (different length, so the stamp moves) and an overlay tag.
-        write_raw(
-            vault_dir.path(),
-            "n7.md",
-            "n7",
-            "Note 7",
-            "edited elsewhere",
-        );
-        store
-            .write_overlay("n9", &serde_json::json!({ "tags": ["from-overlay"] }))
-            .expect("overlay");
-        store.refresh_cache();
-        let notes = store.cached_full_notes();
-        let by_id = |id: &str| notes.iter().find(|note| note.id == id).expect("note");
-        assert_eq!(by_id("n3").content.trim(), "saved");
-        assert_eq!(by_id("n7").content.trim(), "edited elsewhere");
-        assert!(by_id("n9").tags.contains(&"from-overlay".to_string()));
-        assert_eq!(notes.len(), 50);
-    }
-
-    #[test]
-    fn note_and_overlay_writes_are_atomic_with_no_tmp_litter() {
-        let vault_dir = tempdir().expect("vault tempdir");
-        let data_dir = tempdir().expect("data tempdir");
-        let mut store = KnowledgeStore::new(
-            vault_dir.path().to_path_buf(),
-            data_dir.path().to_path_buf(),
-        );
-
-        let note = store
-            .create_note(NoteCreate {
-                title: "Atomic Adoption".to_string(),
-                content: "Body content survives the temp+rename write.".to_string(),
-                relative_path: None,
-                aliases: Vec::new(),
-                status: Default::default(),
-                tags: vec!["adoption".to_string()],
-                schema_version: CURRENT_NOTE_SCHEMA_VERSION,
-                migration_source: None,
-                optimizer_managed: false,
-                properties: HashMap::new(),
-            })
-            .expect("note should be created");
-
-        let note_path = vault_dir.path().join(&note.relative_path);
-        let persisted = std::fs::read_to_string(&note_path).expect("note file should exist");
-        assert!(persisted.contains("Atomic Adoption"));
-        assert!(persisted.contains("Body content survives the temp+rename write."));
-        assert_no_tmp_siblings(vault_dir.path());
-
-        store
-            .write_overlay(
-                &note.id,
-                &serde_json::json!({"aliases": ["Adoption Alias"]}),
-            )
-            .expect("overlay should be written");
-        let overlay = std::fs::read_to_string(store.overlay_path(&note.id))
-            .expect("overlay file should exist");
-        assert!(overlay.contains("Adoption Alias"));
-        assert_no_tmp_siblings(&store.overlay_notes_dir);
-    }
-
-    #[test]
-    fn validate_note_id_rejects_colon_variants() {
-        assert!(
-            KnowledgeStore::validate_note_id("C:foo").is_err(),
-            "drive-relative id must be rejected"
-        );
-        assert!(
-            KnowledgeStore::validate_note_id("foo:bar").is_err(),
-            "alternate-data-stream id must be rejected"
-        );
-    }
-
-    #[test]
-    fn validate_note_id_rejects_reserved_device_stems_case_insensitively() {
-        for candidate in [
-            "con",
-            "CON",
-            "con.md",
-            "CON.backup",
-            "prn",
-            "PRN.md",
-            "aux",
-            "AUX",
-            "nul",
-            "NUL.md",
-            "com1",
-            "COM1.md",
-            "com9",
-            "COM9",
-            "lpt1",
-            "LPT1.md",
-            "lpt9",
-            "LPT9",
-            // Windows strips trailing spaces and dots before device-name
-            // resolution, so these variants still reach the device.
-            "con ",
-            "con .md",
-            "CON. .md",
-            "nul.",
-            "aux . .md",
-        ] {
-            assert!(
-                KnowledgeStore::validate_note_id(candidate).is_err(),
-                "expected '{}' to be rejected as a reserved device name",
-                candidate
-            );
-        }
-    }
-
-    #[test]
-    fn validate_note_id_accepts_normal_unicode_titles() {
-        for candidate in [
-            "my-note",
-            "笔记-notes",
-            "my.note.v2",
-            "project-plan-2026",
-            "console-notes",
-            "company",
-            // Trailing space on a non-reserved stem must stay accepted:
-            // trimmed stem is "console", which is not a device name.
-            "console ",
-        ] {
-            assert!(
-                KnowledgeStore::validate_note_id(candidate).is_ok(),
-                "expected '{}' to be accepted",
-                candidate
-            );
-        }
-    }
-
-    #[test]
-    fn normalize_note_relative_path_rejects_colon_variants() {
-        assert!(
-            normalize_note_relative_path("C:foo").is_err(),
-            "drive-relative path must be rejected"
-        );
-        assert!(
-            normalize_note_relative_path("foo:bar.md").is_err(),
-            "alternate-data-stream path must be rejected"
-        );
-        assert!(
-            normalize_note_relative_path("sub/c:d.md").is_err(),
-            "colon in a nested component must be rejected"
-        );
-    }
-
-    #[test]
-    fn normalize_note_relative_path_rejects_reserved_device_components() {
-        for candidate in [
-            "con",
-            "CON.md",
-            "prn.md",
-            "aux",
-            "nul.md",
-            "com1.md",
-            "lpt9",
-            "con.backup.md",
-            "sub/CON/note.md",
-            "sub/prn.md/note.md",
-            // Trailing spaces/dots are stripped by Windows before device-name
-            // resolution, so these still reach the device.
-            "con .md",
-            "sub/CON. .md",
-            "sub/nul ./note.md",
-        ] {
-            assert!(
-                normalize_note_relative_path(candidate).is_err(),
-                "expected '{}' to be rejected",
-                candidate
-            );
-        }
-    }
-
-    #[test]
-    fn normalize_note_relative_path_accepts_normal_unicode_paths() {
-        for candidate in [
-            "笔记-notes.md",
-            "folder/my.note.v2.md",
-            "notes/2026/plan.md",
-            "console-notes.md",
-            "folder/console .md",
-        ] {
-            assert!(
-                normalize_note_relative_path(candidate).is_ok(),
-                "expected '{}' to be accepted",
-                candidate
-            );
-        }
-    }
-
-    #[test]
-    fn ensure_path_within_vault_rejects_parent_dir_escape() {
-        let vault_dir = tempdir().expect("vault tempdir");
-        let vault_path = vault_dir.path();
-        let joined = vault_path.join(Path::new("../../outside.md"));
-        assert!(
-            ensure_path_within_vault(vault_path, &joined).is_err(),
-            "parent-dir escape must be rejected"
-        );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn ensure_path_within_vault_rejects_drive_relative_escape_on_windows() {
-        let vault_dir = tempdir().expect("vault tempdir");
-        let vault_path = vault_dir.path();
-        // On Windows, PathBuf::join replaces the base entirely when the
-        // argument carries its own drive prefix (drive-relative path).
-        let joined = vault_path.join("C:secret.md");
-        assert!(
-            ensure_path_within_vault(vault_path, &joined).is_err(),
-            "drive-relative escape must be rejected"
-        );
-    }
-
-    #[test]
-    fn store_rejects_hostile_note_ids_and_paths_end_to_end() {
-        let vault_dir = tempdir().expect("vault tempdir");
-        let data_dir = tempdir().expect("data tempdir");
-        let mut store = KnowledgeStore::new(
-            vault_dir.path().to_path_buf(),
-            data_dir.path().to_path_buf(),
-        );
-
-        assert!(store.get_note("C:secret").is_err());
-        assert!(store.get_note("con").is_err());
-        assert!(store.delete_note("con").is_err());
-        assert!(store
-            .create_note(NoteCreate {
-                title: "Hostile".to_string(),
-                content: "x".to_string(),
-                relative_path: Some("C:evil.md".to_string()),
-                aliases: Vec::new(),
-                status: Default::default(),
-                tags: Vec::new(),
-                schema_version: CURRENT_NOTE_SCHEMA_VERSION,
-                migration_source: None,
-                optimizer_managed: false,
-                properties: HashMap::new(),
-            })
-            .is_err());
-    }
-
-    /// Frontmatter block with a tab character used as block-sequence indentation,
-    /// which yaml-rust2 rejects ("tab cannot be used as indentation"). This is not
-    /// well-formed YAML, so `YamlLoader::load_from_str` errors and the gray_matter
-    /// engine falls back to `Pod::Null`, which then fails to deserialize into
-    /// `NoteFrontmatter` (a non-map `Pod` is an invalid type for the struct,
-    /// regardless of field defaults).
-    const MALFORMED_FRONTMATTER_NOTE: &str = "---\ntitle: Original Title\ntags:\n\t- alpha\nstatus: canonical\n---\n\nOriginal body content.";
-
-    #[test]
-    fn read_note_with_malformed_yaml_frontmatter_survives_without_error() {
-        let vault_dir = tempdir().expect("vault tempdir");
-        let data_dir = tempdir().expect("data tempdir");
-
-        let note_path = vault_dir.path().join("broken.md");
-        std::fs::write(&note_path, MALFORMED_FRONTMATTER_NOTE)
-            .expect("note file should be written");
-
-        let store = KnowledgeStore::new(
-            vault_dir.path().to_path_buf(),
-            data_dir.path().to_path_buf(),
-        );
-
-        let note = store
-            .find_note_by_relative_path("broken.md")
-            .expect("lookup should not error")
-            .expect("malformed note should still be readable");
-        assert!(
-            note.content.contains("Original body content."),
-            "body content should be preserved even though frontmatter failed to parse"
-        );
-        assert!(
-            note.frontmatter_raw_fallback.is_some(),
-            "unparsable frontmatter should be retained as a raw fallback"
-        );
-        assert!(
-            note.frontmatter_raw_fallback
-                .as_ref()
-                .unwrap()
-                .contains("Original Title"),
-            "raw fallback should contain the original frontmatter text"
-        );
-    }
-
-    #[test]
-    fn content_only_update_preserves_original_raw_frontmatter_verbatim() {
-        let vault_dir = tempdir().expect("vault tempdir");
-        let data_dir = tempdir().expect("data tempdir");
-
-        let note_path = vault_dir.path().join("broken.md");
-        std::fs::write(&note_path, MALFORMED_FRONTMATTER_NOTE)
-            .expect("note file should be written");
-
-        let mut store = KnowledgeStore::new(
-            vault_dir.path().to_path_buf(),
-            data_dir.path().to_path_buf(),
-        );
-        let note_id = store
-            .find_note_by_relative_path("broken.md")
-            .expect("lookup should not error")
-            .expect("malformed note should still be readable")
-            .id;
-
-        store
-            .update_note(
-                &note_id,
-                NoteUpdate {
-                    content: Some("Updated body content.".to_string()),
-                    ..Default::default()
-                },
-            )
-            .expect("content-only update should succeed on a malformed-frontmatter note");
-
-        let persisted = std::fs::read_to_string(&note_path).expect("note file should still exist");
-        assert!(
-            persisted.contains("title: Original Title\ntags:\n\t- alpha\nstatus: canonical"),
-            "original raw frontmatter block should be preserved byte-for-byte:\n{persisted}"
-        );
-        assert!(
-            persisted.contains("Updated body content."),
-            "new content should be written:\n{persisted}"
-        );
-        assert!(
-            !persisted.contains("Original body content."),
-            "old content should be replaced, not appended:\n{persisted}"
-        );
-    }
-
-    #[test]
-    fn explicit_frontmatter_update_replaces_malformed_original() {
-        let vault_dir = tempdir().expect("vault tempdir");
-        let data_dir = tempdir().expect("data tempdir");
-
-        let note_path = vault_dir.path().join("broken.md");
-        std::fs::write(&note_path, MALFORMED_FRONTMATTER_NOTE)
-            .expect("note file should be written");
-
-        let mut store = KnowledgeStore::new(
-            vault_dir.path().to_path_buf(),
-            data_dir.path().to_path_buf(),
-        );
-        let note_id = store
-            .find_note_by_relative_path("broken.md")
-            .expect("lookup should not error")
-            .expect("malformed note should still be readable")
-            .id;
-
-        let updated = store
-            .update_note(
-                &note_id,
-                NoteUpdate {
-                    status: Some(NoteStatus::Evidence),
-                    ..Default::default()
-                },
-            )
-            .expect("explicit frontmatter update should succeed");
-
-        assert!(
-            updated.frontmatter_raw_fallback.is_none(),
-            "explicitly editing a frontmatter field should clear the raw fallback"
-        );
-
-        let persisted = std::fs::read_to_string(&note_path).expect("note file should still exist");
-        assert!(
-            !persisted.contains("\t- alpha"),
-            "malformed original frontmatter should no longer be present:\n{persisted}"
-        );
-        assert!(
-            persisted.contains("status: evidence"),
-            "newly serialized frontmatter should reflect the explicit edit:\n{persisted}"
-        );
-    }
-
-    #[test]
-    fn well_formed_frontmatter_has_no_raw_fallback() {
-        let vault_dir = tempdir().expect("vault tempdir");
-        let data_dir = tempdir().expect("data tempdir");
-        let mut store = KnowledgeStore::new(
-            vault_dir.path().to_path_buf(),
-            data_dir.path().to_path_buf(),
-        );
-
-        let note = store
-            .create_note(NoteCreate {
-                title: "Well Formed".to_string(),
-                content: "Body.".to_string(),
-                relative_path: None,
-                aliases: Vec::new(),
-                status: Default::default(),
-                tags: Vec::new(),
-                schema_version: CURRENT_NOTE_SCHEMA_VERSION,
-                migration_source: None,
-                optimizer_managed: false,
-                properties: HashMap::new(),
-            })
-            .expect("note should be created");
-
-        assert!(
-            note.frontmatter_raw_fallback.is_none(),
-            "a freshly created, well-formed note must not carry a raw fallback"
-        );
-
-        let fetched = store.get_note(&note.id).expect("note should be readable");
-        assert!(
-            fetched.frontmatter_raw_fallback.is_none(),
-            "re-reading a well-formed note must not carry a raw fallback"
-        );
-    }
-
-    /// Valid YAML frontmatter that simply omits `title:` — the norm for
-    /// Obsidian-style and imported vaults. This must NOT be treated as a parse
-    /// failure: title falls back to the H1 heading downstream, and custom fields
-    /// must flow into `properties` and round-trip through writes.
-    const TITLE_LESS_VALID_FRONTMATTER_NOTE: &str = "---\nstatus: evidence\ntags:\n  - alpha\ncustom_field: keep-me\n---\n\n# Heading Title\n\nBody text.";
-
-    #[test]
-    fn title_less_valid_frontmatter_parses_without_fallback_and_round_trips() {
-        let vault_dir = tempdir().expect("vault tempdir");
-        let data_dir = tempdir().expect("data tempdir");
-
-        let note_path = vault_dir.path().join("no-title.md");
-        std::fs::write(&note_path, TITLE_LESS_VALID_FRONTMATTER_NOTE)
-            .expect("note file should be written");
-
-        let mut store = KnowledgeStore::new(
-            vault_dir.path().to_path_buf(),
-            data_dir.path().to_path_buf(),
-        );
-
-        let note = store
-            .find_note_by_relative_path("no-title.md")
-            .expect("lookup should not error")
-            .expect("title-less note should be readable");
-        assert!(
-            note.frontmatter_raw_fallback.is_none(),
-            "valid frontmatter without a title must NOT be treated as a parse failure"
-        );
-        assert_eq!(
-            note.title, "Heading Title",
-            "title should fall back to the H1 heading"
-        );
-        assert_eq!(note.status, NoteStatus::Evidence);
-        assert!(note.tags.contains(&"alpha".to_string()));
-        assert_eq!(
-            note.properties.get("custom_field").and_then(|v| v.as_str()),
-            Some("keep-me"),
-            "custom frontmatter fields should flow into properties"
-        );
-
-        // Content-only edit: custom field must survive on disk.
-        store
-            .update_note(
-                &note.id,
-                NoteUpdate {
-                    content: Some("# Heading Title\n\nEdited body.".to_string()),
-                    ..Default::default()
-                },
-            )
-            .expect("content-only update should succeed");
-        let persisted = std::fs::read_to_string(&note_path).expect("note file should still exist");
-        assert!(
-            persisted.contains("custom_field: keep-me"),
-            "custom field should round-trip through a content edit:\n{persisted}"
-        );
-        assert!(persisted.contains("Edited body."));
-
-        // Explicit frontmatter edit: custom field must STILL survive, because the
-        // frontmatter deserialized successfully and custom fields live in properties.
-        store
-            .update_note(
-                &note.id,
-                NoteUpdate {
-                    status: Some(NoteStatus::Canonical),
-                    ..Default::default()
-                },
-            )
-            .expect("explicit status update should succeed");
-        let persisted = std::fs::read_to_string(&note_path).expect("note file should still exist");
-        assert!(
-            persisted.contains("custom_field: keep-me"),
-            "custom field should round-trip through an explicit status edit:\n{persisted}"
-        );
-        assert!(
-            persisted.contains("status: canonical"),
-            "status edit should be reflected:\n{persisted}"
-        );
-    }
-
-    fn simple_create(title: &str, content: &str) -> NoteCreate {
-        NoteCreate {
-            title: title.to_string(),
-            content: content.to_string(),
-            relative_path: None,
-            aliases: Vec::new(),
-            status: Default::default(),
-            tags: Vec::new(),
-            schema_version: CURRENT_NOTE_SCHEMA_VERSION,
-            migration_source: None,
-            optimizer_managed: false,
-            properties: HashMap::new(),
-        }
-    }
-
-    #[test]
-    fn update_relative_path_onto_another_notes_file_errors_and_leaves_it_untouched() {
-        let vault_dir = tempdir().expect("vault tempdir");
-        let data_dir = tempdir().expect("data tempdir");
-        let mut store = KnowledgeStore::new(
-            vault_dir.path().to_path_buf(),
-            data_dir.path().to_path_buf(),
-        );
-        let a = store
-            .create_note(simple_create("Alpha", "alpha body"))
-            .unwrap();
-        let b = store
-            .create_note(simple_create("Beta", "beta body"))
-            .unwrap();
-        let b_path = vault_dir.path().join(&b.relative_path);
-        let b_before = std::fs::read_to_string(&b_path).unwrap();
-
-        let result = store.update_note(
-            &a.id,
-            NoteUpdate {
-                relative_path: Some(b.relative_path.clone()),
-                ..Default::default()
-            },
-        );
-
-        assert!(
-            result.is_err(),
-            "rename onto another note's file must error"
-        );
-        assert_eq!(std::fs::read_to_string(&b_path).unwrap(), b_before);
-        assert!(vault_dir.path().join(&a.relative_path).exists());
-    }
-
-    #[test]
-    fn update_relative_path_to_free_location_still_moves_note() {
-        let vault_dir = tempdir().expect("vault tempdir");
-        let data_dir = tempdir().expect("data tempdir");
-        let mut store = KnowledgeStore::new(
-            vault_dir.path().to_path_buf(),
-            data_dir.path().to_path_buf(),
-        );
-        let a = store
-            .create_note(simple_create("Alpha", "alpha body"))
-            .unwrap();
-        let moved = store
-            .update_note(
-                &a.id,
-                NoteUpdate {
-                    relative_path: Some("sub/alpha-moved.md".to_string()),
-                    ..Default::default()
-                },
-            )
-            .expect("move to a free path should succeed");
-        assert_eq!(moved.relative_path, "sub/alpha-moved.md");
-        assert!(!vault_dir.path().join(&a.relative_path).exists());
-    }
-
-    #[test]
-    fn generate_note_id_skips_ids_whose_file_exists_on_disk_but_not_in_cache() {
-        let vault_dir = tempdir().expect("vault tempdir");
-        let data_dir = tempdir().expect("data tempdir");
-        let mut store = KnowledgeStore::new(
-            vault_dir.path().to_path_buf(),
-            data_dir.path().to_path_buf(),
-        );
-        // Simulates a note written by another process after this store's last refresh.
-        std::fs::write(
-            vault_dir.path().join("shared-title.md"),
-            "---\nnote_id: shared-title\ntitle: Shared Title\n---\n\nother process",
-        )
-        .unwrap();
-
-        let created = store
-            .create_note(simple_create("Shared Title", "this process"))
-            .unwrap();
-        assert_ne!(created.id, "shared-title");
-    }
-
-    #[test]
-    fn wikilinks_inside_code_create_no_links() {
-        let vault_dir = tempdir().expect("vault tempdir");
-        let data_dir = tempdir().expect("data tempdir");
-        let store = KnowledgeStore::new(
-            vault_dir.path().to_path_buf(),
-            data_dir.path().to_path_buf(),
-        );
-        let content = "See [[Real]] (supports).\n\n```md\n[[Phantom]] (supports)\n[x](ghost.md)\n```\n\nInline `[[AlsoPhantom]]` too.";
-
-        assert_eq!(store.extract_wikilinks(content), vec!["Real".to_string()]);
-        let links = store.extract_links(content, "note.md");
-        assert_eq!(
-            links.len(),
-            1,
-            "only the prose link should parse: {links:?}"
-        );
-        assert_eq!(links[0].target_title, "Real");
-        assert_eq!(links[0].relation, RelationType::Supports);
-    }
-
-    type LookupSnapshot = (
-        Vec<String>,
-        Vec<(String, PathBuf)>,
-        Vec<(String, String)>,
-        Vec<(String, String)>,
-        Vec<(String, String)>,
-    );
-
-    /// Snapshot of every lookup, for comparing the incremental path to a full rebuild.
-    fn lookup_snapshot(store: &KnowledgeStore) -> LookupSnapshot {
-        let sorted = |index: &HashMap<String, String>| {
-            let mut entries = index.clone().into_iter().collect::<Vec<_>>();
-            entries.sort();
-            entries
-        };
-        let mut paths = store.path_index.clone().into_iter().collect::<Vec<_>>();
-        paths.sort();
-        (
-            store
-                .meta_cache
-                .iter()
-                .map(|meta| meta.id.clone())
-                .collect(),
-            paths,
-            sorted(&store.title_index),
-            sorted(&store.alias_index),
-            sorted(&store.relative_path_index),
-        )
-    }
-
-    #[test]
-    fn incremental_writes_keep_lookups_identical_to_a_full_rebuild() {
-        let vault_dir = tempdir().expect("vault tempdir");
-        let data_dir = tempdir().expect("data tempdir");
-        let mut store = KnowledgeStore::new(
-            vault_dir.path().to_path_buf(),
-            data_dir.path().to_path_buf(),
-        );
-
-        let mut ids = Vec::new();
-        for index in 0..12 {
-            let mut create = simple_create(&format!("Shared {}", index % 4), "body");
-            create.aliases = vec![format!("alias {}", index % 3)];
-            ids.push(store.create_note(create).unwrap().id);
-        }
-        store
-            .update_note(
-                &ids[0],
-                NoteUpdate {
-                    title: Some("Renamed".to_string()),
-                    aliases: Some(vec!["alias 9".to_string()]),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        store
-            .update_note(
-                &ids[1],
-                NoteUpdate {
-                    relative_path: Some("moved/elsewhere.md".to_string()),
-                    content: Some("changed".to_string()),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        store.delete_note(&ids[4]).unwrap();
-        store.delete_note(&ids[5]).unwrap();
-
-        let incremental = lookup_snapshot(&store);
-        store.rebuild_lookups();
-        assert_eq!(incremental, lookup_snapshot(&store));
-
-        let mut fresh = KnowledgeStore::new(
-            vault_dir.path().to_path_buf(),
-            data_dir.path().to_path_buf(),
-        );
-        fresh.refresh_cache();
-        assert_eq!(incremental.1.len(), lookup_snapshot(&fresh).1.len());
-    }
-
-    #[test]
-    fn a_write_does_not_reparse_other_notes() {
-        let vault_dir = tempdir().expect("vault tempdir");
-        let data_dir = tempdir().expect("data tempdir");
-        let mut store = KnowledgeStore::new(
-            vault_dir.path().to_path_buf(),
-            data_dir.path().to_path_buf(),
-        );
-        for index in 0..20 {
-            store
-                .create_note(simple_create(&format!("Note {}", index), "body"))
-                .unwrap();
-        }
-        NOTE_READS.with(|reads| reads.set(0));
-        store
-            .create_note(simple_create("One more", "body"))
-            .unwrap();
-        // One read to cache the new file, one for `get_note`'s return value.
-        assert!(NOTE_READS.with(|reads| reads.get()) <= 2);
-    }
-}
+mod tests;

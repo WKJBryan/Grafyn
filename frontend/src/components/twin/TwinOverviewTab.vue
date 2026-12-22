@@ -58,19 +58,28 @@
       </div>
       <p>
         Start decisions in Canvas, then use Twin Workspace for review, setup, outcomes,
-        configuration, and benchmark export.
+        and benchmark export.
       </p>
     </section>
 
     <section class="workspace-band">
       <div class="band-header">
         <h2>Recent Decisions</h2>
-        <button
-          class="text-button"
-          @click="twinStore.activeTab = 'decisions'"
-        >
-          View all
-        </button>
+        <div class="header-actions compact">
+          <button
+            class="text-button"
+            :disabled="twinStore.exportingBenchmark"
+            @click="twinStore.exportDecisionBenchmark"
+          >
+            {{ twinStore.exportingBenchmark ? 'Exporting...' : 'Export Benchmark' }}
+          </button>
+          <button
+            class="text-button"
+            @click="twinStore.activeTab = 'decisions'"
+          >
+            View all
+          </button>
+        </div>
       </div>
       <div
         v-if="twinStore.recentDecisions.length === 0"
