@@ -1,6 +1,6 @@
 # Learning decision cases with AI
 
-Status: **approved by the owner on 2026-12-22. Nothing is built.** Building starts when PR 152 and the belief-dates project are both merged.
+Status: **approved by the owner on 2026-12-22. Nothing is built.** PR 152 and belief dates (PR 153) are merged. Building waits for the PR that fixes the problems a review found in belief dates, unless the owner says to start sooner.
 
 This is the design for Phase 2 of `TWIN_ACCURACY_ROADMAP.md` ("Case Mining"). It is based on commit `34fc8aa` of `fix/architecture-audit`, which was not merged when this was written. If the audit review changes the twin, import or Canvas routing code, check this spec again before building.
 
@@ -108,6 +108,11 @@ What code cannot check: whether you meant it, whether it was only a wish, and wh
 - **Local stays local.** If any answer in a Canvas chat came from Ollama, the whole chat is read only by the local model. Old tiles with no stored provider count as cloud only if every model id on them is an OpenRouter id. With no local model set up, these chats are listed as "not read: needs a local model". There is no fallback.
 - **A case from a local chat stays local too.** It is marked `local_only` and is left out of any prompt that goes to OpenRouter, also after you approve it.
 - **Private and No-train are left out.** Export already works out which events and answers may hold private text. That code moves into one shared function, and the miner uses it: private events and decisions are skipped, and answers that may quote private text are not sent. A case that quotes a private event is private too, through `private_ids`.
+- **One private text hides every copy of it.** This rule comes with the belief-dates fixes: while a statement is Private or No-train, no other statement with the same text may reach a prompt or the export. For cases it works both ways:
+  - A case is left out when any whole sentence in its quotes, or an option you picked, has the same text as a private statement.
+  - A private case hides records, Constitution items, gaps and other cases that have the text of one of its sentences.
+  - The miner's own request is a prompt too, so a message holding such a sentence is not sent.
+  - This is worked out each time and not saved on the case, so the case comes back if you lift the mark. It uses the shared text comparison from the fixes, not a second one.
 - Marking a case Private or No-train also stops its messages from being sent again.
 - Any source can be set to "Never read". This is the No-train switch that notes lack today.
 - Cloud requests ask for zero data retention (`provider.zdr`). Both cheap models still answered with it on.
@@ -181,14 +186,16 @@ The likely shape: one `Claim` with a kind (fact, preference, rule, gap), your wo
 
 ## Building it
 
-**Order:** the audit (PR 152) merges first. Then belief dates, then this project. A merge of the claim types, if you want it, comes after both. All of them change the twin models, store, prompts and export, so no two are built at the same time.
+**Order:** the audit (PR 152) and belief dates (PR 153) are merged. Next is the PR with the belief-dates fixes, then this project. A merge of the claim types, if you want it, comes after both. All of them change the twin models, store, prompts and export, so no two are built at the same time.
+
+Before PR 1: check this spec against the merged code, and split `commands/canvas/context.rs`. It has about 2,480 lines and CI stops at 2,500. Belief dates use bundle version 7 and `ctx-v4-belief-dates`, so this project takes the next free numbers.
 
 Small PRs, each useful alone. Each one updates the docs and passes all suites, and clippy for both feature sets.
 
 | PR | What | Main tests |
 |---|---|---|
-| 1 | Case store, cases from verdicts, rankings and accept/reject with a reason, the "Why?" field, a simple review tab, use in prompts, export | An unapproved case is in no prompt. Private cases are in no prompt or export. A decision does not see cases from its own chat. |
-| 2 | The miner on Canvas chats, with corrections and insights: pieces, quote check, repeat runs, local rule, cost | Invented, altered, joined and other-speaker quotes are rejected. A hidden "not" is restored. `。` against `.` passes. A local chat never reaches OpenRouter, also when Ollama is down. A second run sends nothing. |
+| 1 | Case store, cases from verdicts, rankings and accept/reject with a reason, the "Why?" field, a simple review tab, use in prompts, export | An unapproved case is in no prompt. Private cases are in no prompt or export. A case with the text of a private record is in neither, and the other way round; both come back when the mark is lifted. A decision does not see cases from its own chat. |
+| 2 | The miner on Canvas chats, with corrections and insights: pieces, quote check, repeat runs, local rule, cost | Invented, altered, joined and other-speaker quotes are rejected. A hidden "not" is restored. `。` against `.` passes. A local chat never reaches OpenRouter, also when Ollama is down. A message with the text of a private record is not sent. A second run sends nothing. |
 | 3 | Fast review: keys, groups, undo, "Show in chat" | Bulk actions touch only the ticked cases. Undo restores the old state. |
 | 4 | Imported chats: message dates, unknown senders, heading escapes, reading | A pasted "### Message 9: User" is not read as yours. An unknown sender is never you. Old imports without message dates still work. |
 | 5 | Transcripts: names, WebVTT, "which one is you"; remove the leftover fixed sentence | Another speaker's decision is rejected. No chosen speaker means nothing is read. |
