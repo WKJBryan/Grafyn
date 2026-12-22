@@ -1,12 +1,12 @@
 # Start and end dates for twin records
 
-Status: the owner approved the Changed form (type or pick), dates on Constitution items, and dates on past decisions on 2026-12-22. The owner also decided that closed records stay in the training files, so that a model can learn how they change their mind, and that this must rest on the reason for the change. Open: whether the twin's own prompt shows changes too (section 6). Nothing is built. This is Phase 4 of `TWIN_ACCURACY_ROADMAP.md`, reduced to the smallest version that works end to end.
+Status: approved by the owner on 2026-12-22. Nothing is built. This is Phase 4 of `TWIN_ACCURACY_ROADMAP.md`, reduced to the smallest version that works end to end.
 
 Written against commit `34fc8aa` (PR #152), which is not merged yet. All file references are to that commit.
 
 ## Outcome
 
-When the owner changes their mind, the old statement is closed, not overwritten. The twin uses only what is true now. The old statement stays visible as history, and an old prediction keeps what was known when it was made. Each change also keeps the owner's reason, because the reason shows how they think.
+When the owner changes their mind, the old statement is closed, not overwritten. The twin treats only what is true now as current, and sees an old statement only as the past, next to the reason it changed. The old statement stays visible as history, and an old prediction keeps what was known when it was made. Each change also keeps the owner's reason, because the reason shows how they think.
 
 "Statement" below means a User Record or a Constitution item.
 
@@ -88,7 +88,9 @@ The record filter gets a **No longer true** choice. Closed records appear there 
 - The set of records in a prompt changes, so `TWIN_CONTEXT_VERSION` moves to `ctx-v4`, and the harness can keep old and new predictions apart.
 - A sealed prediction stores the ids of what it saw. A replacement is a new record and no text is edited, so an old id always leads to the old text.
 - Each past decision in the prompt gets the date it was recorded, and the prompt says that a newer statement may reflect a change of mind but is not right merely because it is newer.
-- **Open question for the owner:** Grafyn trains no model, so its own twin learns from a change only if the prompt shows it. Proposed: a short "How I changed my mind" section with at most three changes that fit the question and have a reason, written as "I used to think …. Now I think …, because …". The old text is then in the prompt only as the past, never as a current record. Changes with a private or rejected statement on either side are left out. The ids of both statements go into `context_refs`, so a prediction's text is still withheld if one becomes private later. If the owner says no, `why` is stored and exported all the same, and the section can be added later.
+- Grafyn trains no model, so its own twin learns from a change only if the prompt shows it. A new section, "How I changed my mind", holds at most three changes that fit the question and have a reason, written as "I used to think …. Now I think …, because …", or "I no longer think that, because …" when nothing replaced it. The old text is in the prompt only there, as the past, never as a current record or principle.
+- A change without a reason does not appear there. Changes with a private or rejected statement on either side are left out.
+- The ids of the statements shown go into `context_refs`, so a prediction's text is still withheld if one becomes private later. The section shares the existing token budget and is part of `ctx-v4`.
 
 ### 7. Export, `bundle_schema_version: 7`
 
@@ -101,7 +103,7 @@ The record filter gets a **No longer true** choice. Closed records appear there 
 
 ## Tests
 
-1. A closed record is in no prompt, and is in History.
+1. A closed record is never in a prompt as a current record or principle, and is in History.
 2. The same for its Constitution copy, an exact duplicate, and a gap made only from it.
 3. An unknown start or end stays empty after save, reload and export.
 4. A record file from before this change loads, is valid and is in prompts.
@@ -113,7 +115,8 @@ The record filter gets a **No longer true** choice. Closed records appear there 
 10. The reason is stored and exported word for word, an empty one stays empty, and it is on no record row.
 11. A change row takes the stricter split of its two statements, and no record changes its split when it is closed.
 12. A change with a private statement on either side has no row and leaks no reason.
-13. Frontend: the form sends empty dates and an empty reason as empty, and closed records leave the review count.
+13. "How I changed my mind" shows a closed statement with its reason, with or without a replacement. It leaves out changes without a reason and any with a private or rejected statement. The ids shown are in `context_refs`.
+14. Frontend: the form sends empty dates and an empty reason as empty, and closed records leave the review count.
 
 Then all suites, and clippy for both feature sets. The real app is not started.
 
