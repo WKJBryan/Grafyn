@@ -162,15 +162,18 @@ The 20,000 characters are an assumption, not a measurement of your data. The app
 
 ## One claim type for records, Constitution items and action gaps?
 
-**Recommendation: yes, as its own project, and before belief dates.**
+**Recommendation: yes, later, as its own project. Not decided yet.**
+
+**The order is decided** (owner, 2026-12-22): belief dates are built first, on today's separate types.
 
 Why merge: one sentence of yours can exist three times today. The Constitution step copies records into items and gaps, and each copy has its own state. `private_ids` then has to compare texts to find the copies of a private sentence. With one type there would be one copy, one state and one place to hide it.
 
-Why before belief dates: a good part of the dates design exists only because of these copies. It has to close every copy together, add dates to two types, show history in two tabs, stop "Run Constitution" from bringing a closed copy back, and export one row for several copies. After a merge, that work would be removed again, and saved date histories would have to be converted too.
+What a later merge has to do, because the dates come first:
 
-What it costs: belief dates start later. The merge also converts your real twin data and changes the export your harness reads, so it needs its own design, a backup and a review.
-
-**This is your decision, and it is needed before PR 152 merges.** The dates design says "if yes, that merge comes first". You also told that session to start as soon as PR 152 is merged. If you say nothing, your instruction stands and the dates come first.
+- Carry over every `valid_from`, `valid_until` and `validity_history`, with the reasons you typed. When copies of one sentence have different histories, keep all entries and show you the conflict. Never pick one silently.
+- Keep old ids findable, because sealed predictions and `supersedes` links name them.
+- Remove the parts of the dates project that only keep copies in step.
+- Convert your real twin data and change the export your harness reads. That needs its own design, a backup and a review.
 
 Learning decision cases does not need the merge. A case is a moment, not a claim, and the miner writes nothing into those three stores.
 
@@ -178,7 +181,7 @@ The likely shape: one `Claim` with a kind (fact, preference, rule, gap), your wo
 
 ## Building it
 
-**Order:** the audit (PR 152) merges first. Then the claim merge if you want it, then belief dates, then this project. All of them change the twin models, store, prompts and export, so no two are built at the same time.
+**Order:** the audit (PR 152) merges first. Then belief dates, then this project. A merge of the claim types, if you want it, comes after both. All of them change the twin models, store, prompts and export, so no two are built at the same time.
 
 Small PRs, each useful alone. Each one updates the docs and passes all suites, and clippy for both feature sets.
 
@@ -194,7 +197,7 @@ After PR 2, read about 20 real chats first and look at how many cases you approv
 
 ## Left out on purpose
 
-- **Facts and self-statements as claims.** Better after the claim types are merged. Until then, your corrections and insights stay records, as today.
+- **Facts and self-statements as claims.** Better once the claim-type question is settled. Until then, your corrections and insights stay records, as today.
 - **Linking a change of mind to the old belief.** You want this, and it needs the "Replaced" action from the belief-dates project. It is the first follow-up once both are in: the miner suggests which record a case replaces, quotes your reason, and you click. Until then, a change of mind you state in a chat shows up as an ordinary case with your reason.
 - **New knowledge notes from transcripts.** The imported note already holds that knowledge in the original words. An AI-written copy would be a paraphrase.
 - **The decision-style interview and the voice bank.** Both are in Phase 2 of the roadmap, but neither needs the miner. Each is a small project of its own.
@@ -208,7 +211,7 @@ You can approve without answering these. The default then applies.
 
 1. **Which tool makes your meeting transcripts?** Default: `Name: text` lines and WebVTT. A made-up or cleaned sample file would help PR 5.
 2. **Should cases from local chats stay out of cloud prompts even after you approve them?** Default: yes.
-3. **Should the claim types be merged before belief dates are built?** I recommend yes. Default if you don't answer: no, the dates come first, as you told that session.
+3. **Should the three claim types be merged at all, later?** I recommend yes. Default: it stays open, and nothing here depends on it.
 4. **Do you want the decision-style interview or the voice bank in this project?** Default: no.
 
 ## Trial results
