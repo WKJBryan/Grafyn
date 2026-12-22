@@ -125,9 +125,10 @@ fn blocks_same_text(status: &ConstitutionStatus, id: &str, hidden_ids: &HashSet<
 }
 
 /// Note inference stores the sentence under one of these prefixes.
-const NOTE_CLAIM_PREFIXES: [&str; 2] = [
+const NOTE_CLAIM_PREFIXES: [&str; 3] = [
     "Note-backed preference: ",
     "Note-backed reasoning pattern: ",
+    "Interview finding: ",
 ];
 
 fn without_note_prefix(content: &str) -> &str {
@@ -560,6 +561,7 @@ type TwinContext = (
 );
 
 /// What must not leave the machine or reach a model.
+#[derive(Default)]
 pub(super) struct PrivateIds {
     pub(super) ids: HashSet<String>,
     /// The normalized text of every private statement, open or ended.
@@ -1426,7 +1428,7 @@ impl TwinStore {
         let gaps = self.list_action_gaps()?;
         let private = self.private_ids(&items, &gaps)?;
         let mut hidden_ids = self.hidden_ids(&private, &items, &gaps);
-        let changes = self.select_belief_changes(&items, &hidden_ids, &private.texts, query);
+        let changes = self.select_belief_changes(&items, &hidden_ids, &private, query);
         self.hide_what_is_not_current(&items, &gaps, &mut hidden_ids);
         let (approved, candidates) = self.select_context_records(record_query, &hidden_ids);
         let (items, gaps) =

@@ -2150,6 +2150,9 @@ fn a_new_setup_line_takes_the_dates_of_a_user_record_copy() {
     let error = store.change_statement(&rent, replaced_by_id(&house, None));
     let error = error.unwrap_err().to_string();
     assert_eq!(error, "Pick a statement that is true now");
+    let error = store.change_statement(&rent, replaced_by_text("I own a house", None, None));
+    let error = error.unwrap_err().to_string();
+    assert_eq!(error, "Give a date: the new statement has not started yet");
     assert_eq!(
         current_ids(&mut store, "rent city house"),
         std::slice::from_ref(&rent)
@@ -2169,7 +2172,7 @@ fn a_private_unprefixed_sentence_hides_the_note_backed_copy() {
         let id = add_record(&mut store, sentence, PromotionState::Endorsed);
         store.run_constitution_inference_with_notes(&notes).unwrap();
         assert_eq!(items_with(&store, &claim).len(), 1);
-        promote(&mut store, &id, record_state);
+        promote(&mut store, &id, record_state.clone());
         assert_stays_in(&mut store, "secret trains", sentence);
 
         let (_dir, mut store) = new_store();
@@ -2180,6 +2183,13 @@ fn a_private_unprefixed_sentence_hides_the_note_backed_copy() {
         save_lines(&mut store, &[sentence]);
         assert_stays_in(&mut store, "secret trains", claim.as_str());
         assert!(items_with(&store, sentence).is_empty());
+
+        let (_dir, mut store) = new_store();
+        let finding = format!("Interview finding: {sentence}");
+        add_record(&mut store, &finding, PromotionState::Endorsed);
+        let id = add_record(&mut store, sentence, PromotionState::Endorsed);
+        promote(&mut store, &id, record_state);
+        assert_stays_in(&mut store, "secret trains", finding.as_str());
     }
 }
 
@@ -2215,4 +2225,128 @@ fn a_closed_unprefixed_sentence_blocks_the_note_backed_copy() {
     let notes = [note("n1", sentence)];
     store.run_constitution_inference_with_notes(&notes).unwrap();
     assert!(items_with(&store, &claim).is_empty());
+}
+
+#[test]
+fn typed_text_never_continues_a_statement_the_twin_does_not_use() {
+    use super::super::records::fixed_sentence;
+    let sentence = "Captures durable facts";
+    for by_app in [false, true] {
+        for date in [None, day(3)] {
+            let (_dir, mut store) = new_store();
+            let endorsed = PromotionState::Endorsed;
+            let (earlier, state) = if by_app {
+                let record = fixed_sentence(&mut store, sentence, endorsed, Vec::new());
+                (record.id, PromotionState::Private)
+            } else {
+                let id = add_record(&mut store, sentence, endorsed);
+                (id, PromotionState::Rejected)
+            };
+            store.run_constitution_inference().unwrap();
+            promote(&mut store, &earlier, state);
+            assert!(!prompt_has(&mut store, sentence));
+
+            let old = add_record(&mut store, "Old view", PromotionState::Endorsed);
+            let change = replaced_by_text(sentence, date, None);
+            store.change_statement(&old, change).unwrap();
+            assert!(prompt_has(&mut store, sentence), "{by_app} {date:?}");
+            let approved = rows(&export(&mut store).approved_user_records.path);
+            assert!(approved.iter().any(|row| row["content"] == sentence));
+        }
+    }
+
+    // Also when it is the replacement that the old statement already has.
+    for has_ended in [true, false] {
+        let (_dir, mut store) = new_store();
+        let rent = add_record(&mut store, "I rent in the city", PromotionState::Endorsed);
+        let house = || replaced_by_text("I own a house", None, None);
+        store.change_statement(&rent, house()).unwrap();
+        let validity = store.get_user_record(&rent).unwrap().validity;
+        let first = validity.replaced_by().unwrap();
+        if has_ended {
+            store.change_statement(first, ended(None, None)).unwrap();
+        } else {
+            promote(&mut store, first, PromotionState::Rejected);
+        }
+        assert!(current_ids(&mut store, "own house").is_empty());
+        store.change_statement(&rent, house()).unwrap();
+        assert_eq!(current_ids(&mut store, "own house").len(), 1);
+    }
+
+    // And when it is a principle that the user marked as not theirs.
+    let (_dir, mut store) = new_store();
+    save_lines(&mut store, &["I rent in the city"]);
+    let rent = items_with(&store, "I rent in the city").remove(0).id;
+    let house = || replaced_by_text("I own a house", None, None);
+    store.change_statement(&rent, house()).unwrap();
+    let first = items_with(&store, "I own a house").remove(0).id;
+    review(&mut store, &first, MemoryDigestAction::NotMe);
+    store.change_statement(&rent, house()).unwrap();
+    assert_eq!(current_ids(&mut store, "own house").len(), 1);
+}
+
+#[test]
+fn a_private_sentence_of_the_app_leaves_the_users_own_principle_alone() {
+    use super::super::records::fixed_sentence;
+    let sentence = "Captures durable facts";
+    for typed in [true, false] {
+        let (_dir, mut store) = new_store();
+        fixed_sentence(&mut store, sentence, PromotionState::Private, Vec::new());
+        save_lines(&mut store, &[sentence]);
+        let own = items_with(&store, sentence).remove(0).id;
+        let old = add_record(&mut store, "Old view", PromotionState::Endorsed);
+        let change = if typed {
+            replaced_by_text(sentence, None, None)
+        } else {
+            replaced_by_id(&own, None)
+        };
+        store.change_statement(&old, change).unwrap();
+        let items = items_with(&store, sentence);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].status, ConstitutionStatus::Active);
+        assert!(prompt_has(&mut store, sentence), "typed: {typed}");
+    }
+}
+
+#[test]
+fn a_lost_replacement_does_not_block_a_new_one() {
+    for typed in ["I live on a boat", "I own a house"] {
+        for damaged in [true, false] {
+            let (dir, mut store) = new_store();
+            let rent = add_record(&mut store, "I rent in the city", PromotionState::Endorsed);
+            let house = replaced_by_text("I own a house", None, None);
+            store.change_statement(&rent, house).unwrap();
+            let validity = store.get_user_record(&rent).unwrap().validity;
+            let path = record_path(&dir, validity.replaced_by().unwrap());
+            if damaged {
+                std::fs::write(&path, "{broken").unwrap();
+            } else {
+                std::fs::remove_file(&path).unwrap();
+            }
+            let mut store = TwinStore::new(dir.path().to_path_buf());
+            let change = replaced_by_text(typed, None, None);
+            store.change_statement(&rent, change).unwrap();
+            assert!(prompt_has(&mut store, typed), "{typed} {damaged}");
+        }
+    }
+}
+
+#[test]
+fn a_ranking_does_not_tell_the_reason_of_a_private_principle() {
+    let (_dir, mut store) = new_store();
+    let ranking = add_ranking(&mut store, PromotionState::Endorsed);
+    let other = add_ranking(&mut store, PromotionState::Endorsed);
+    let text = store.get_user_record(&ranking).unwrap().content;
+    // Older versions made a principle from a ranking.
+    save_lines(&mut store, &[&text]);
+    let item = items_with(&store, &text).remove(0).id;
+    let change = ended(None, Some("WHYSEC model"));
+    assert_eq!(store.change_statement(&ranking, change).unwrap(), 2);
+    let change = ended(None, Some("The model changed"));
+    store.change_statement(&other, change).unwrap();
+    assert_eq!(export(&mut store).belief_changes.count, 2);
+    review(&mut store, &item, MemoryDigestAction::Private);
+    assert_stays_in(&mut store, "WHYSEC", "the principle");
+    // The other ranking ended in a change of its own.
+    assert_eq!(export(&mut store).belief_changes.count, 1);
 }

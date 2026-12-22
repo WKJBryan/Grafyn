@@ -2,7 +2,7 @@
 //! says it is still true, no longer true or replaced; nothing here decides that by itself.
 
 use super::constitution::{
-    constitution_context_allowed, is_copy_of_any, is_ranking, normalize_key_text,
+    constitution_context_allowed, is_copy_of_any, is_ranking, normalize_key_text, PrivateIds,
 };
 use super::records::is_fixed_sentence;
 use super::shared::shared_terms;
@@ -130,14 +130,27 @@ impl TwinStore {
         })
     }
 
+    /// The statements that typed text does not continue, because the twin does not use them:
+    /// it would be saved and have no effect. If the text itself is private there are none, so
+    /// that a retry finds its first copy.
+    fn unused_ids(&mut self, text: &str, items: &[ConstitutionItem]) -> Result<HashSet<String>> {
+        let gaps = self.list_action_gaps()?;
+        let private = self.private_ids(items, &gaps)?;
+        if is_copy_of_any(text, &private.user_texts) {
+            return Ok(HashSet::new());
+        }
+        Ok(self.hidden_ids(&private, items, &gaps))
+    }
+
     /// An open statement with the text that the user typed as the new one. A save that failed
     /// can have made it already. The app's own sentences do not count: they are not the user's.
     fn open_statement_with(
-        &self,
+        &mut self,
         text: &str,
         items: &[ConstitutionItem],
         changed_on: Option<DateTime<Utc>>,
-    ) -> Option<String> {
+    ) -> Result<Option<String>> {
+        let unused_ids = self.unused_ids(text, items)?;
         let now = Utc::now();
         let key = normalize_key_text(text);
         let is_app_text = |id: &str| self.record_cache.get(id).is_some_and(is_fixed_sentence);
@@ -145,7 +158,7 @@ impl TwinStore {
             .possible_copies(items)
             .filter(|(_, text, _)| normalize_key_text(text) == key)
             .filter(|(.., validity)| !validity.has_end())
-            .filter(|(id, ..)| !is_app_text(id))
+            .filter(|(id, ..)| !is_app_text(id) && !unused_ids.contains(*id))
             .map(|(id, _, validity)| (id, validity))
             .collect::<Vec<_>>();
         // With a date, that date becomes its start. Without one, a planned copy is still
@@ -159,7 +172,7 @@ impl TwinStore {
                 .min_by_key(|id| (!self.record_cache.contains_key(*id), *id))
                 .cloned()
         };
-        pick(true).or_else(|| pick(false))
+        Ok(pick(true).or_else(|| pick(false)))
     }
 
     /// Adds one entry to the history of every statement in the group. The one the user chose
@@ -316,7 +329,7 @@ impl TwinStore {
         let made_before;
         let statement_id = match (new_text, statement_id) {
             (Some(text), None) => {
-                made_before = self.open_statement_with(text, items, changed_on);
+                made_before = self.open_statement_with(text, items, changed_on)?;
                 made_before.as_deref()
             }
             (None, Some(id)) => Some(id),
@@ -357,11 +370,17 @@ impl TwinStore {
             if picked.validities().any(|v| v.has_ended(now))
                 || (changed_on.is_none() && !picked.validities().any(is_current))
             {
+                if new_text.is_some() {
+                    bail!("Give a date: the new statement has not started yet");
+                }
                 bail!("Pick a statement that is true now");
             }
             check_start(picked, changed_on)?;
             let record = picked.records.iter().find(|record| record.id == id);
-            let record = record.or_else(|| picked.records.first());
+            // The app's private sentence does not make the user's own principle private.
+            let is_usable =
+                |r: &&UserRecord| !is_fixed_sentence(r) || !is_private(&r.promotion_state);
+            let record = record.or_else(|| picked.records.iter().find(is_usable));
             if let Some(record) = record {
                 replacement.record_id = Some(record.id.clone());
                 dates = record.validity.clone();
@@ -560,15 +579,24 @@ impl TwinStore {
 
     /// Every statement that ended by the user's word, one per group of copies. A change with an
     /// excluded or rejected statement on either side is left out, and so is one with a private
-    /// text: every copy has the reason, also a copy that is not private itself. Only a ranking
-    /// never shares its reason, because it is no copy of anything.
+    /// text: every copy has the reason, also a copy that is not private itself. The text of a
+    /// ranking says nothing about another one, so there only a private statement that took part
+    /// in the same change counts.
     pub(super) fn belief_changes(
         &self,
         items: &[ConstitutionItem],
         excluded_ids: &HashSet<String>,
-        private_texts: &HashSet<String>,
+        private: &PrivateIds,
     ) -> Vec<BeliefChange> {
         let now = Utc::now();
+        // A ranking and the principles that ended with it have the same time of recording.
+        let records = self.record_cache.values().map(|r| (&r.id, &r.validity));
+        let private_changes = records
+            .chain(items.iter().map(|item| (&item.id, &item.validity)))
+            .filter(|(id, _)| private.ids.contains(*id))
+            .flat_map(|(_, validity)| &validity.validity_history)
+            .map(|change| change.recorded_at)
+            .collect::<HashSet<_>>();
         // Records first and in a fixed order, so a change keeps its id from export to export.
         let mut records = self
             .record_cache
@@ -586,8 +614,14 @@ impl TwinStore {
         let mut statements = records;
         statements.extend(from_items);
         let is_ranking = |id: &String| self.record_cache.get(id).is_some_and(is_ranking);
-        statements.retain(|(id, text, _)| {
-            !excluded_ids.contains(*id) && (is_ranking(id) || !is_copy_of_any(text, private_texts))
+        statements.retain(|(id, text, validity)| {
+            let is_private = if is_ranking(id) {
+                let mut history = validity.validity_history.iter();
+                history.any(|change| private_changes.contains(&change.recorded_at))
+            } else {
+                is_copy_of_any(text, &private.texts)
+            };
+            !excluded_ids.contains(*id) && !is_private
         });
         let by_id = statements
             .iter()
@@ -635,7 +669,7 @@ impl TwinStore {
         &self,
         items: &[ConstitutionItem],
         hidden_ids: &HashSet<String>,
-        private_texts: &HashSet<String>,
+        private: &PrivateIds,
         query: &str,
     ) -> Vec<BeliefChange> {
         let now = Utc::now();
@@ -646,7 +680,7 @@ impl TwinStore {
             .collect::<HashSet<_>>();
         let is_current = |text: &str| current.contains(&normalize_key_text(text));
         let mut changes = self
-            .belief_changes(items, hidden_ids, private_texts)
+            .belief_changes(items, hidden_ids, private)
             .into_iter()
             .filter(|change| !is_current(&change.old_text))
             .filter_map(|mut change| {
@@ -676,33 +710,29 @@ impl TwinStore {
         copies
     }
 
-    /// The saved replacement, including when the form typed that same text again.
+    /// The saved replacement, also when the user typed its text again. If it has ended since, is
+    /// gone or is not used, typing it makes a new statement, as for any other text.
     fn saved_or_typed_replacement(
-        &self,
+        &mut self,
         group: &StatementGroup,
         change: &StatementChange,
         items: &[ConstitutionItem],
     ) -> Result<Option<String>> {
-        if let Some(id) = saved_replacement(group, change) {
-            return Ok(Some(id));
-        }
         let StatementChange::Replaced {
             new_text: Some(text),
             statement_id: None,
+            changed_on,
             ..
         } = change
         else {
+            return Ok(saved_replacement(group, change));
+        };
+        let Some(open) = self.open_statement_with(text.trim(), items, *changed_on)? else {
             return Ok(None);
         };
-        let text = text.trim();
-        if text.is_empty() {
-            return Ok(None);
-        }
-        let Some(id) = group.validities().find_map(Validity::replaced_by) else {
-            return Ok(None);
-        };
-        let new = self.statement_group(id, items)?;
-        Ok((normalize_key_text(&new.text) == normalize_key_text(text)).then(|| id.to_string()))
+        let copies = self.statement_group(&open, items)?.ids();
+        let mut saved = group.validities().filter_map(Validity::replaced_by);
+        Ok(saved.find(|id| copies.contains(*id)).map(str::to_string))
     }
 
     /// The Constitution items for the workspace, with what it cannot work out itself.

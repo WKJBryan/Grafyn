@@ -1,4 +1,4 @@
-use super::constitution::normalize_key_text;
+use super::constitution::{normalize_key_text, PrivateIds};
 #[cfg(test)]
 use super::decisions::parse_twin_prediction;
 #[cfg(test)]
@@ -224,11 +224,11 @@ impl TwinStore {
         // From every item, because a private copy, or a rejected record that the item was made
         // from, speaks for the whole change.
         let hidden_ids = self.hidden_ids(&private, &items, &gaps);
-        let belief_changes = self.belief_changes(&items, &hidden_ids, &private.texts);
+        let belief_changes = self.belief_changes(&items, &hidden_ids, &private);
         // Only what privacy leaves out is counted, so a rejected change is in neither.
         let not_private = &hidden_ids - &private.ids;
         let all_belief_changes = self
-            .belief_changes(&items, &not_private, &HashSet::new())
+            .belief_changes(&items, &not_private, &PrivateIds::default())
             .len();
         let private_ids = private.ids;
         let (private_items, mut constitution_items): (Vec<_>, Vec<_>) = items
