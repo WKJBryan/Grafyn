@@ -30,11 +30,15 @@ Context assembly:
 - Include approved twin records: `endorsed` only. Records that older versions approved by themselves (`auto_promoted`) load as `candidate`. The fixed sentences older versions wrote (`local-signal-v1`) are left out of prompts, review and the exported records unless the user endorsed them; their files stay on disk, and old reflection cards and predictions still quote them. A Constitution item copied only from such left-out sentences is left out too, also an Active one, unless the user reviewed the item itself.
 - Include candidate records only when locally relevant to the prompt.
 - Exclude `rejected`, `private`, and `no_train` records from live answer context, together with every Constitution item and action gap copied from them. Marking such a copy `private` or `no_train` hides its source record too, until the copy is taken out of that state.
-- Store used note ids and twin record ids on the prompt tile and trace event.
+- Exclude records and Constitution items that have ended or have not started yet. A statement with unknown dates counts as true.
+- Include at most three changes of mind that fit the prompt and have the user's own reason. The old text appears only there, as the past.
+- Store used note ids, twin record ids and the ids of both sides of each change of mind on the prompt tile and trace event.
 
 The model receives a system prompt with separated sections:
 
 - `Twin Identity`
+- `Past Decision Cases`, each with the day it was recorded
+- `How I Changed My Mind`, only when a change is selected
 - `Reviewed Constitution`
 - `Action Gap Risks`
 - `Relevant Evidence`
@@ -58,6 +62,8 @@ Advisor stays a decision-support assistant. Simulation maximizes mimicry in the 
 Twin Mode prompt context includes:
 
 - Twin Identity
+- past decisions
+- changes of mind
 - reviewed Constitution
 - action gaps
 - notes
@@ -65,6 +71,8 @@ Twin Mode prompt context includes:
 - tentative candidate twin records
 
 Twin Review remains the place to endorse, reject, private, or no-train records. Canvas feedback continues to feed the evidence loop after each answer.
+
+**Changed…** on a record or Constitution item says that it is still true, no longer true, or replaced, with an optional date and the user's own reason. The old statement moves to history and is never overwritten. A newer statement never closes an older one by itself.
 
 ## Decision Ledger Follow-Up
 

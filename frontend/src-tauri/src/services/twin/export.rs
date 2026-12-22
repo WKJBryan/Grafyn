@@ -13,10 +13,12 @@ use crate::models::twin::{
 use crate::models::twin::{
     DecisionEpisode, EvidenceRef, ExportBundle, ExportFileSummary, PromotionState, ReflectionCard,
     SessionTrace, TraceEvent, TraceEventType, TwinExportRequest, TwinPrediction, UserRecord,
+    Validity,
 };
 use crate::services::atomic_io::write_atomic;
 use anyhow::{Context, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -24,11 +26,32 @@ use std::path::Path;
 const DEFAULT_EVAL_PERCENTAGE: u8 = 10;
 const DEFAULT_HOLDOUT_PERCENTAGE: u8 = 10;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// From the least to the most strict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
 enum ExportSplit {
     Train,
     Eval,
     Holdout,
+}
+
+/// Adds whether the statement is true now and how its dates changed. The reasons are only in
+/// the belief changes, and the ids of private replacements nowhere.
+fn finish_validity(
+    value: &mut Value,
+    validity: &Validity,
+    now: DateTime<Utc>,
+    private_ids: &HashSet<String>,
+) {
+    let mut history = validity.validity_history.clone();
+    for change in &mut history {
+        change.why = None;
+        change
+            .replaced_by
+            .take_if(|new_id| private_ids.contains(new_id));
+    }
+    value["is_current"] = json!(validity.is_current(now));
+    value["validity_history"] = json!(history);
 }
 
 /// Removes what the model wrote from its context, and returns how many predictions had some.
@@ -139,6 +162,7 @@ fn prompt_sources(traces: &[SessionTrace]) -> HashMap<String, Option<HashSet<Str
                             "constitution_item_ids",
                             "action_gap_ids",
                             "decision_case_ids",
+                            "belief_change_ids",
                         ] {
                             let values = payload[key].as_array().into_iter().flatten();
                             ids.extend(values.filter_map(Value::as_str).map(str::to_string));
@@ -185,6 +209,7 @@ impl TwinStore {
         let train_path = output_dir.join("train.jsonl");
         let eval_path = output_dir.join("eval.jsonl");
         let holdout_path = output_dir.join("holdout.jsonl");
+        let belief_changes_path = output_dir.join("belief_changes.jsonl");
         let benchmark_path = output_dir.join("decision_mirror_benchmark.jsonl");
         let constitution_path = output_dir.join("constitution_items.jsonl");
         let action_gaps_path = output_dir.join("action_gaps.jsonl");
@@ -197,6 +222,7 @@ impl TwinStore {
         let items = self.list_constitution_items()?;
         let gaps = self.list_action_gaps()?;
         let private_ids = self.private_ids(&items, &gaps)?;
+        let all_belief_changes = self.belief_changes(&items, &HashSet::new()).len();
         let (private_items, mut constitution_items): (Vec<_>, Vec<_>) = items
             .into_iter()
             .partition(|item| private_ids.contains(&item.id));
@@ -359,6 +385,11 @@ impl TwinStore {
         let mut holdout_lines = Vec::new();
         let mut included_record_ids = Vec::new();
 
+        let now = Utc::now();
+        let ended_records = records
+            .iter()
+            .filter(|record| record.validity.has_ended(now))
+            .count();
         for mut record in records {
             let withheld = quotes_its_events(&&record)
                 && record
@@ -366,7 +397,11 @@ impl TwinStore {
                     .iter()
                     .any(|evidence| withheld_event_ids.contains(&evidence.event_id));
             clean_evidence(&mut record.evidence_refs);
+            record
+                .links
+                .retain(|link| !private_ids.contains(&link.target_record_id));
             let mut value = Self::record_to_export_value(&record);
+            finish_validity(&mut value, &record.validity, now, &private_ids);
             if withheld {
                 withhold_feedback_text(&mut value["metadata"]);
             }
@@ -376,7 +411,7 @@ impl TwinStore {
                 PromotionState::Endorsed => {
                     included_record_ids.push(record.id.clone());
                     approved_lines.push(line.clone());
-                    match Self::split_for_record(&record, eval_percentage, holdout_percentage) {
+                    match Self::split_for_id(&record.id, eval_percentage, holdout_percentage) {
                         ExportSplit::Train => train_lines.push(line),
                         ExportSplit::Eval => eval_lines.push(line),
                         ExportSplit::Holdout => holdout_lines.push(line),
@@ -398,6 +433,22 @@ impl TwinStore {
         self.write_jsonl_file(&train_path, &train_lines)?;
         self.write_jsonl_file(&eval_path, &eval_lines)?;
         self.write_jsonl_file(&holdout_path, &holdout_lines)?;
+
+        let belief_change_lines = self
+            .belief_changes(&constitution_items, &private_ids)
+            .iter()
+            .map(|change| {
+                // The stricter split of the two: a training row must not tell a held-out belief.
+                let split = std::iter::once(&change.old_id)
+                    .chain(&change.new_id)
+                    .map(|id| Self::split_for_id(id, eval_percentage, holdout_percentage))
+                    .max();
+                let mut value = serde_json::to_value(change)?;
+                value["split"] = json!(split);
+                serde_json::to_string(&value)
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.write_jsonl_file(&belief_changes_path, &belief_change_lines)?;
 
         let mut withheld_predictions = 0_usize;
         let benchmark_lines = self
@@ -430,7 +481,9 @@ impl TwinStore {
             .iter_mut()
             .map(|item| {
                 clean_evidence(&mut item.evidence_refs);
-                serde_json::to_string(item)
+                let mut value = serde_json::to_value(&*item)?;
+                finish_validity(&mut value, &item.validity, now, &private_ids);
+                serde_json::to_string(&value)
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
         self.write_jsonl_file(&constitution_path, &constitution_lines)?;
@@ -525,7 +578,13 @@ impl TwinStore {
             // unendorsed fixed sentences of older versions are in no record or Constitution file;
             // old cards and predictions still quote them. Benchmark lines have no "config"; reflection cards have no "scores", and their evidence packets no
             // "weight" or "config_snapshot".
-            "bundle_schema_version": 6,
+            // v7: records and Constitution items carry validity_history and is_current. Ended
+            // ones stay in their split files, so a reader must check is_current, or it takes an
+            // old belief for a current one. What Grafyn knew at a time T is the last history
+            // entry recorded by then; before the first, the dates were unknown and the statement
+            // counted as true. belief_changes has each change of mind with the user's reason and
+            // its own split.
+            "bundle_schema_version": 7,
             // shortcut: split assignments changed once when the hash moved to FNV-1a over
             // record.id; external harnesses must not mix holdouts across split_method values.
             "split_method": "fnv1a64-id",
@@ -534,6 +593,7 @@ impl TwinStore {
             "eval_percentage": eval_percentage,
             "holdout_percentage": holdout_percentage,
             "included_record_ids": included_record_ids,
+            "ended_user_records": ended_records,
             "record_files": {
                 "approved_user_records": {
                     "path": approved_path.display().to_string(),
@@ -546,6 +606,10 @@ impl TwinStore {
                 "rejected_user_records": {
                     "path": rejected_path.display().to_string(),
                     "count": rejected_lines.len(),
+                },
+                "belief_changes": {
+                    "path": belief_changes_path.display().to_string(),
+                    "count": belief_change_lines.len(),
                 },
                 "decision_mirror_benchmark": {
                     "path": benchmark_path.display().to_string(),
@@ -578,6 +642,7 @@ impl TwinStore {
                 "feedback_events": excluded_feedback_events,
                 "prediction_texts": withheld_predictions,
                 "feedback_texts": withheld_feedback_texts,
+                "belief_changes": all_belief_changes.saturating_sub(belief_change_lines.len()),
             }
         });
         self.write_pretty_json(&manifest_path, &manifest)?;
@@ -595,6 +660,10 @@ impl TwinStore {
             rejected_user_records: ExportFileSummary {
                 path: rejected_path.display().to_string(),
                 count: rejected_lines.len(),
+            },
+            belief_changes: ExportFileSummary {
+                path: belief_changes_path.display().to_string(),
+                count: belief_change_lines.len(),
             },
             decision_mirror_benchmark: ExportFileSummary {
                 path: benchmark_path.display().to_string(),
@@ -634,13 +703,9 @@ impl TwinStore {
         })
     }
 
-    fn split_for_record(
-        record: &UserRecord,
-        eval_percentage: u8,
-        holdout_percentage: u8,
-    ) -> ExportSplit {
+    fn split_for_id(id: &str, eval_percentage: u8, holdout_percentage: u8) -> ExportSplit {
         // Id only: edits must never move a record between splits (holdout contamination).
-        let bucket = Self::stable_bucket(&record.id);
+        let bucket = Self::stable_bucket(id);
 
         if bucket < holdout_percentage {
             ExportSplit::Holdout
@@ -665,8 +730,8 @@ impl TwinStore {
             "confidence": record.confidence,
             "created_at": record.created_at,
             "updated_at": record.updated_at,
-            "valid_from": record.valid_from,
-            "valid_until": record.valid_until,
+            "valid_from": record.validity.valid_from,
+            "valid_until": record.validity.valid_until,
             "links": record.links,
             "evidence_refs": record.evidence_refs,
             "metadata": record.metadata,

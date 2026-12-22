@@ -108,7 +108,7 @@ const navGroups = computed(() => [
     label: 'Review',
     tabs: [
       { id: 'memory', label: 'Memory Review', count: twinStore.pendingReviewCount },
-      { id: 'constitution', label: 'Constitution', count: twinStore.constitutionItems.length },
+      { id: 'constitution', label: 'Constitution', count: twinStore.openConstitutionItems.length },
       { id: 'action_gaps', label: 'Action Gaps', count: twinStore.actionGaps.length }
     ]
   },

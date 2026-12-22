@@ -417,7 +417,7 @@ fn a_private_action_gap_hides_the_decisions_it_quotes() {
         store
             .review_action_gap(&gaps[0].id, request)
             .expect("review should apply");
-        let (.., cases) = store
+        let (.., cases, _) = store
             .select_twin_context("Relocation", "Relocation", None, 5)
             .expect("context should select");
         assert_eq!(cases.len(), expected);
@@ -426,7 +426,7 @@ fn a_private_action_gap_hides_the_decisions_it_quotes() {
     // With the cited decision unreadable its question is unknown, so equal text is enough.
     let cited_file = temp_dir.path().join(format!("decisions/{cited}.json"));
     std::fs::write(cited_file, "{ not json").expect("file should write");
-    let (.., cases) = store
+    let (.., cases, _) = store
         .select_twin_context("Relocation", "Relocation", None, 5)
         .expect("context should select");
     let ids = cases

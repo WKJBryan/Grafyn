@@ -55,11 +55,44 @@
             :key="scope"
           >{{ scope }}</span>
         </div>
+        <StatementDates
+          :id="item.id"
+          :text="item.claim"
+          :dates="item"
+          :state="item.status"
+          :has-ended="item.has_ended"
+          :copies="item.copies"
+        />
         <ReviewActions
           @review="action => twinStore.reviewConstitutionItem(item.id, action)"
         />
       </article>
     </section>
+
+    <details
+      v-if="twinStore.endedConstitutionItems.length"
+      class="dimension-section"
+    >
+      <summary>History: {{ twinStore.endedConstitutionItems.length }} no longer true</summary>
+      <article
+        v-for="item in twinStore.endedConstitutionItems"
+        :key="item.id"
+        class="constitution-card"
+      >
+        <div class="card-topline">
+          <span class="status-pill">{{ statusLabel(item.status) }}</span>
+          <span>{{ dimensionLabel(item.dimension) }}</span>
+        </div>
+        <p>{{ item.claim }}</p>
+        <StatementDates
+          :id="item.id"
+          :text="item.claim"
+          :dates="item"
+          :state="item.status"
+          :has-ended="item.has_ended"
+        />
+      </article>
+    </details>
   </section>
 </template>
 
@@ -73,6 +106,7 @@ import {
   constitutionEvidenceLabels
 } from '@/utils/twinFormat'
 import ReviewActions from './ReviewActions.vue'
+import StatementDates from './StatementDates.vue'
 
 const twinStore = useTwinStore()
 </script>

@@ -279,6 +279,7 @@ fn main() {
             commands::twin::get_twin_review,
             commands::twin::resolve_user_record_evidence,
             commands::twin::set_user_record_promotion,
+            commands::twin::change_twin_statement,
             commands::twin::record_canvas_feedback,
             commands::twin::export_twin_data,
             commands::twin::list_decision_episodes,

@@ -43,6 +43,10 @@ export function statusLabel(value) {
     .join(' ')
 }
 
+export function recordFilterLabel(value) {
+  return value === 'ended' ? 'No longer true' : statusLabel(value)
+}
+
 export function kindLabel(value) {
   return statusLabel(value)
 }
@@ -113,6 +117,22 @@ export function feedbackEventNote(event = {}) {
     || event.payload?.response?.response_excerpt
     || event.payload?.response?.response_content
     || 'Feedback recorded'
+}
+
+export function formatDay(value) {
+  return value ? new Date(value).toLocaleDateString() : ''
+}
+
+// A date input holds a local day; it is stored as the local midnight of that day.
+export function isoToDay(value) {
+  if (!value) return ''
+  const date = new Date(value)
+  const pad = (number, length) => String(number).padStart(length, '0')
+  return `${pad(date.getFullYear(), 4)}-${pad(date.getMonth() + 1, 2)}-${pad(date.getDate(), 2)}`
+}
+
+export function dayToIso(day) {
+  return day ? new Date(`${day}T00:00`).toISOString() : null
 }
 
 export function formatDate(value) {

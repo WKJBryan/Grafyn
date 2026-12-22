@@ -12,7 +12,8 @@ use crate::models::canvas::{
     TwinAnswerMode,
 };
 use crate::models::twin::{
-    ActionGap, ConstitutionItem, ConstitutionSetup, DecisionEpisode, TwinContextRecord,
+    ActionGap, BeliefChange, ConstitutionItem, ConstitutionSetup, DecisionEpisode,
+    TwinContextRecord,
 };
 use crate::services::canvas_block;
 use crate::services::knowledge_store::KnowledgeStore;
@@ -23,6 +24,7 @@ use crate::services::twin::{parse_twin_prediction, TwinStore};
 use crate::services::words::{distinct_words, is_cjk, is_filler, lone_characters, pieces};
 use crate::services::yake::STOPWORDS;
 use crate::AppState;
+use chrono::{DateTime, Local, Utc};
 use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -54,7 +56,7 @@ const FAIR_SCORE_SHARE: f32 = 0.25;
 const PINNED_NOTES_TOKEN_BUDGET: usize = 4000;
 
 // Twin context assembly
-pub(super) const TWIN_CONTEXT_VERSION: &str = "ctx-v3-no-leaning";
+pub(super) const TWIN_CONTEXT_VERSION: &str = "ctx-v4-belief-dates";
 const TWIN_CONTEXT_TOKEN_BUDGET: usize = 4000;
 const MAX_TWIN_CASE_CONTEXT: usize = 5;
 const TWIN_CASE_FIELD_MAX_CHARS: usize = 800;
@@ -74,6 +76,7 @@ pub(super) struct ResolvedPromptContext {
     pub(super) twin_context_prompt: Option<(String, Vec<String>)>,
     pub(super) context_version: Option<String>,
     pub(super) decision_case_ids: Vec<String>,
+    pub(super) belief_change_ids: Vec<String>,
 }
 
 /// A note's id, its title and the text of it that the model is sent.
@@ -264,6 +267,7 @@ pub(super) async fn resolve_prompt_context(
         twin_context_prompt: None,
         context_version: None,
         decision_case_ids: Vec::new(),
+        belief_change_ids: Vec::new(),
     })
 }
 
@@ -294,13 +298,14 @@ async fn resolve_twin_prompt_context(
         constitution_items,
         action_gaps,
         decision_cases,
+        belief_changes,
     ) = {
         let mut twin_store = state.twin_store.write().await;
         let setup = twin_store
             .get_constitution_setup()
             .map_err(|error| error.to_string())?;
         validate_twin_identity_for_answer_mode(&setup, &request.twin_answer_mode)?;
-        let (approved, candidate, constitution_items, action_gaps, decision_cases) = twin_store
+        let (approved, candidate, items, gaps, cases, changes) = twin_store
             .select_twin_context(
                 &retrieval_query,
                 &constitution_query,
@@ -308,18 +313,12 @@ async fn resolve_twin_prompt_context(
                 MAX_TWIN_CASE_CONTEXT,
             )
             .map_err(|error| error.to_string())?;
-        (
-            setup,
-            approved,
-            candidate,
-            constitution_items,
-            action_gaps,
-            decision_cases,
-        )
+        (setup, approved, candidate, items, gaps, cases, changes)
     };
 
     let selection = apply_twin_context_budget(
         decision_cases,
+        belief_changes,
         constitution_items,
         approved_twin_records,
         candidate_twin_records,
@@ -334,11 +333,13 @@ async fn resolve_twin_prompt_context(
         .iter()
         .map(|episode| episode.id.clone())
         .collect::<Vec<_>>();
+    let belief_change_ids = belief_change_ids(&selection.belief_changes).collect();
     let context_refs = selection.ids();
 
     let twin_prompt = build_twin_context_prompt(
         &setup,
         &selection.cases,
+        &selection.belief_changes,
         &selection.notes,
         &selection.approved,
         &selection.candidates,
@@ -364,6 +365,7 @@ async fn resolve_twin_prompt_context(
         twin_context_prompt: Some((twin_prompt, context_refs)),
         context_version: Some(TWIN_CONTEXT_VERSION.to_string()),
         decision_case_ids,
+        belief_change_ids,
     })
 }
 
@@ -521,9 +523,18 @@ fn build_note_context_prompt(notes: &[PromptNote]) -> String {
     prompt
 }
 
+/// The day as the user sees it: a picked date is stored as their midnight, in UTC.
+fn local_date(time: DateTime<Utc>) -> String {
+    time.with_timezone(&Local).format("%Y-%m-%d").to_string()
+}
+
 /// Render one past decision episode as a verbatim behavioral case.
 fn format_decision_case(episode: &DecisionEpisode) -> String {
-    let mut case = format!("### Past decision: {}\n", episode.decision.trim());
+    let mut case = format!(
+        "### Past decision: {}\n- Recorded: {}\n",
+        episode.decision.trim(),
+        local_date(episode.created_at)
+    );
     if !episode.options.is_empty() {
         case.push_str(&format!("- Options: {}\n", episode.options.join(" | ")));
     }
@@ -563,8 +574,36 @@ fn format_decision_case(episode: &DecisionEpisode) -> String {
     case
 }
 
+fn format_belief_change(change: &BeliefChange) -> String {
+    let short = |text: &str| truncate_note_context_content(text.trim(), TWIN_CASE_FIELD_MAX_CHARS);
+    let mut text = format!("- I used to think: {}\n", short(&change.old_text));
+    match &change.new_text {
+        Some(new) if change.new_is_current => {
+            text.push_str(&format!("  Now I think: {}\n", short(new)));
+        }
+        Some(new) => text.push_str(&format!("  Then I thought: {}\n", short(new))),
+        None => text.push_str("  I no longer think that.\n"),
+    }
+    if let Some(changed_on) = change.changed_on {
+        text.push_str(&format!("  Changed: {}\n", local_date(changed_on)));
+    }
+    if let Some(why) = &change.why {
+        text.push_str(&format!("  Because: {}\n", short(why)));
+    }
+    text
+}
+
+/// Both sides of every change, because the prompt quotes both.
+fn belief_change_ids(changes: &[BeliefChange]) -> impl Iterator<Item = String> + '_ {
+    changes
+        .iter()
+        .flat_map(|change| std::iter::once(&change.old_id).chain(&change.new_id))
+        .cloned()
+}
+
 struct TwinContextSelection {
     cases: Vec<DecisionEpisode>,
+    belief_changes: Vec<BeliefChange>,
     constitution_items: Vec<ConstitutionItem>,
     approved: Vec<TwinContextRecord>,
     candidates: Vec<TwinContextRecord>,
@@ -577,6 +616,7 @@ impl TwinContextSelection {
     fn ids(&self) -> Vec<String> {
         let mut ids = Vec::new();
         ids.extend(self.cases.iter().map(|episode| episode.id.clone()));
+        ids.extend(belief_change_ids(&self.belief_changes));
         ids.extend(self.constitution_items.iter().map(|item| item.id.clone()));
         ids.extend(self.approved.iter().map(|record| record.id.clone()));
         ids.extend(self.candidates.iter().map(|record| record.id.clone()));
@@ -589,13 +629,14 @@ impl TwinContextSelection {
 }
 
 /// Greedy-fill the variable twin context sections into a hard token budget,
-/// in priority order: cases > constitution > approved records > candidate
-/// records > action gaps > evidence notes. Pinned notes are charged to the
+/// in priority order: cases > changes of mind > constitution > approved records >
+/// candidate records > action gaps > evidence notes. Pinned notes are charged to the
 /// budget but never dropped. Fixed scaffolding (operating contract, identity,
 /// answer instructions, decision metadata) sits outside the budget.
 #[allow(clippy::too_many_arguments)]
 fn apply_twin_context_budget(
     cases: Vec<DecisionEpisode>,
+    belief_changes: Vec<BeliefChange>,
     constitution_items: Vec<ConstitutionItem>,
     approved: Vec<TwinContextRecord>,
     candidates: Vec<TwinContextRecord>,
@@ -617,6 +658,10 @@ fn apply_twin_context_budget(
     let cases = cases
         .into_iter()
         .filter(|episode| take_within_budget(estimate_tokens(&format_decision_case(episode))))
+        .collect();
+    let belief_changes = belief_changes
+        .into_iter()
+        .filter(|change| take_within_budget(estimate_tokens(&format_belief_change(change))))
         .collect();
     let constitution_items = constitution_items
         .into_iter()
@@ -644,6 +689,7 @@ fn apply_twin_context_budget(
 
     TwinContextSelection {
         cases,
+        belief_changes,
         constitution_items,
         approved,
         candidates,
@@ -759,9 +805,10 @@ pub(super) async fn run_sealed_twin_prediction(
                 MAX_TWIN_CASE_CONTEXT,
             );
             match selections {
-                Ok((approved, candidates, constitution_items, action_gaps, cases)) => {
+                Ok((approved, candidates, constitution_items, action_gaps, cases, changes)) => {
                     let selection = apply_twin_context_budget(
                         cases,
+                        changes,
                         constitution_items,
                         approved,
                         candidates,
@@ -778,6 +825,7 @@ pub(super) async fn run_sealed_twin_prediction(
                     let prompt = build_twin_context_prompt(
                         &setup,
                         &selection.cases,
+                        &selection.belief_changes,
                         &selection.notes,
                         &selection.approved,
                         &selection.candidates,
@@ -892,6 +940,7 @@ fn compact_token_threshold(settings: &crate::models::settings::UserSettings) -> 
 fn build_twin_context_prompt(
     setup: &ConstitutionSetup,
     decision_cases: &[DecisionEpisode],
+    belief_changes: &[BeliefChange],
     notes: &[(String, String, String)],
     approved_records: &[TwinContextRecord],
     candidate_records: &[TwinContextRecord],
@@ -918,11 +967,24 @@ fn build_twin_context_prompt(
     } else {
         prompt.push_str(
             "These are this person's actual past decisions, verbatim. \
-             Weight them above abstracted records: they show how tradeoffs were really made.\n",
+             Weight them above abstracted records: they show how tradeoffs were really made. \
+             The person can have changed their mind since an older one, but newer alone does not make a view right.\n",
         );
         for episode in decision_cases {
             prompt.push_str(&format_decision_case(episode));
         }
+    }
+
+    if !belief_changes.is_empty() {
+        prompt.push_str(
+            "## How I Changed My Mind\n\n\
+             These are this person's own changes of mind, with their own reasons. What they used to think is past: \
+             never use it as a current view. Use the reasons to see what makes them change their mind.\n",
+        );
+        for change in belief_changes {
+            prompt.push_str(&format_belief_change(change));
+        }
+        prompt.push('\n');
     }
 
     let reviewed_constitution = constitution_items
@@ -1226,7 +1288,6 @@ mod tests {
     use crate::commands::{commit_note_write_tests::build_test_state, commit_note_writes};
     use crate::models::twin::{ConstitutionSetup, PrimitiveDecisionAssessment};
     use crate::services::retrieval::{RetrievalConfig, RetrievalService};
-    use chrono::Utc;
 
     fn build_root_request(prompt: &str, context_mode: ContextMode) -> PromptRequest {
         PromptRequest {
@@ -1268,6 +1329,7 @@ mod tests {
             source: Some("interview_behavior_inference".to_string()),
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            validity: Default::default(),
         }
     }
 
@@ -1384,6 +1446,7 @@ mod tests {
         let prompt = build_twin_context_prompt(
             &ConstitutionSetup::default(),
             &[],
+            &[],
             &[(
                 "note-1".into(),
                 "Decision Notes".into(),
@@ -1424,6 +1487,7 @@ mod tests {
         let setup = test_twin_identity_setup();
         let prompt = build_twin_context_prompt(
             &setup,
+            &[],
             &[],
             &[],
             &[],
@@ -1478,6 +1542,7 @@ mod tests {
             &[],
             &[],
             &[],
+            &[],
             &TwinAnswerMode::Advisor,
             &PromptType::Decision,
             Some(&metadata),
@@ -1505,6 +1570,7 @@ mod tests {
         });
         let twin_prompt = build_twin_context_prompt(
             &ConstitutionSetup::default(),
+            &[],
             &[],
             &[],
             &[],
@@ -1539,12 +1605,65 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             vec![note("first chunk"), note("second chunk")],
             &[],
             TWIN_CONTEXT_TOKEN_BUDGET,
         );
         assert_eq!(selection.notes.len(), 2);
         assert_eq!(selection.ids(), ["case-1", "note-1"]);
+    }
+
+    #[test]
+    fn a_change_of_mind_is_in_the_prompt_as_the_past_and_both_sides_are_refs() {
+        let change = |new: Option<&str>, new_is_current| BeliefChange {
+            old_id: "old-1".to_string(),
+            old_text: "I want to live near family".to_string(),
+            new_id: new.map(|_| "new-1".to_string()),
+            new_text: new.map(str::to_string),
+            new_is_current,
+            changed_on: "2026-03-04T11:00:00Z".parse().ok(),
+            recorded_at: Utc::now(),
+            why: Some("They moved".to_string()),
+        };
+        let selection = apply_twin_context_budget(
+            vec![test_decision_case("case-1", "Ship?", None, None)],
+            vec![change(Some("I can live abroad"), true)],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            &[],
+            TWIN_CONTEXT_TOKEN_BUDGET,
+        );
+        assert_eq!(selection.ids(), ["case-1", "old-1", "new-1"]);
+        let prompt = |changes: &[BeliefChange]| {
+            build_twin_context_prompt(
+                &test_twin_identity_setup(),
+                &selection.cases,
+                changes,
+                &[],
+                &[],
+                &[],
+                &[],
+                &[],
+                &TwinAnswerMode::Simulation,
+                &PromptType::Standard,
+                None,
+            )
+        };
+
+        let shown = prompt(&selection.belief_changes);
+        assert!(shown.contains(
+            "- I used to think: I want to live near family\n  Now I think: I can live abroad\n  \
+             Changed: 2026-03-04\n  Because: They moved\n"
+        ));
+        let today = local_date(Utc::now());
+        assert!(shown.contains(&format!("### Past decision: Ship?\n- Recorded: {today}\n")));
+        assert!(!prompt(&[]).contains("How I Changed My Mind"));
+        assert!(prompt(&[change(Some("Later view"), false)]).contains("Then I thought: Later view"));
+        assert!(prompt(&[change(None, false)]).contains("I no longer think that."));
     }
 
     #[test]
@@ -1560,6 +1679,7 @@ mod tests {
 
         let prompt = build_twin_context_prompt(
             &test_twin_identity_setup(),
+            &[],
             &[],
             &[],
             &[],
@@ -1640,6 +1760,7 @@ mod tests {
             &[],
             &[],
             &[],
+            &[],
             &TwinAnswerMode::Advisor,
             &PromptType::Standard,
             None,
@@ -1671,6 +1792,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             vec![big_note("pinned"), big_note("found")],
             &["pinned".to_string()],
             60,
@@ -1692,6 +1814,7 @@ mod tests {
         );
         let system_prompt = build_twin_context_prompt(
             &setup,
+            &[],
             &[],
             &[],
             &[],

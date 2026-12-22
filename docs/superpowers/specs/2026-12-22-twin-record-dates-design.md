@@ -1,8 +1,8 @@
 # Start and end dates for twin records
 
-Status: approved by the owner on 2026-12-22. Nothing is built. This is Phase 4 of `TWIN_ACCURACY_ROADMAP.md`, reduced to the smallest version that works end to end.
+Status: approved by the owner on 2026-12-22 and built. This is Phase 4 of `TWIN_ACCURACY_ROADMAP.md`, reduced to the smallest version that works end to end.
 
-Written against commit `34fc8aa` (PR #152), which is not merged yet. All file references are to that commit.
+Written against commit `34fc8aa` (PR #152, since merged as `0f89ea0`). "What the code does today" describes that commit, before this change.
 
 ## Outcome
 
@@ -60,7 +60,7 @@ One new button, **Changed…**, on each User Record and Constitution card. It op
 
 - **Still true:** set or correct the start date. On a closed statement it opens it again.
 - **No longer true:** with an optional end date.
-- **Replaced:** type the new text or pick an existing record, with an optional date of change. The new statement gets a `supersedes` link to the old one and counts as endorsed, because the owner said it.
+- **Replaced:** type the new text or pick a record or Constitution item that is true now, with an optional date of change. The new statement gets a `supersedes` link to the old one and counts as endorsed, because the owner said it.
 
 **No longer true** and **Replaced** also ask "What changed your mind?". The answer is stored word for word. It can stay empty and be added later, and Grafyn never fills in a reason of its own.
 
@@ -85,7 +85,7 @@ The record filter gets a **No longer true** choice. Closed records appear there 
 ### 6. Prompts and sealed predictions
 
 - Closed and not-yet-started statements join `hidden_ids`. That one place covers records, Constitution items, gaps and sealed predictions. The memory digest skips them too.
-- The set of records in a prompt changes, so `TWIN_CONTEXT_VERSION` moves to `ctx-v4`, and the harness can keep old and new predictions apart.
+- The set of records in a prompt changes, so `TWIN_CONTEXT_VERSION` moves to `ctx-v4-belief-dates`, and the harness can keep old and new predictions apart.
 - A sealed prediction stores the ids of what it saw. A replacement is a new record and no text is edited, so an old id always leads to the old text.
 - Each past decision in the prompt gets the date it was recorded, and the prompt says that a newer statement may reflect a change of mind but is not right merely because it is newer.
 - Grafyn trains no model, so its own twin learns from a change only if the prompt shows it. A new section, "How I changed my mind", holds at most three changes that fit the question and have a reason, written as "I used to think …. Now I think …, because …", or "I no longer think that, because …" when nothing replaced it. The old text is in the prompt only there, as the past, never as a current record or principle.
@@ -97,7 +97,7 @@ The record filter gets a **No longer true** choice. Closed records appear there 
 - User Record and Constitution rows carry `valid_from`, `valid_until`, `is_current` and `validity_history`.
 - To know what Grafyn knew at time T, the harness reads the history entries with `recorded_at` up to T. No entry means valid with unknown dates.
 - Closed records stay in `approved_user_records.jsonl` and in their own `train`, `eval` or `holdout` file, with `is_current: false`. No record ever moves between those files. A training tool must read `is_current`, or it learns old beliefs as current ones; the manifest says so and counts them.
-- A new file, `belief_changes.jsonl`, holds the teaching examples. One row is one change: the old text, the new text if there is one, when it changed, when Grafyn learned it, and `why`. A change without a reason has `why: null`, so the harness can leave it out.
+- A new file, `belief_changes.jsonl`, holds the teaching examples. One row is one change: the old text, the new text if there is one, when it changed, when Grafyn first learned that it ended (a reason added later does not move this), and `why`. A change without a reason has `why: null`, so the harness can leave it out.
 - A change row names its `split`: `holdout` if either statement is in holdout, else `eval` if either is, else `train`. Otherwise a training row could give away a held-out belief. For the same reason `why` is only in this file and never on the record rows.
 - Exact copies give one row, not one each. Changes of rejected statements are left out.
 
@@ -136,5 +136,5 @@ Then all suites, and clippy for both feature sets. The real app is not started.
 ## Order of work
 
 1. PR #152 is merged.
-2. The learning project (`Teach the twin from your real words`) says whether User Records, Constitution items and Action Gaps become one type. If yes, that merge comes first and the dates are added once. If no, the dates come first, so new records can fill `valid_from` from their source.
+2. The learning project (`Teach the twin from your real words`) says whether User Records, Constitution items and Action Gaps become one type. If yes, that merge comes first and the dates are added once. If no, the dates come first, so new records can fill `valid_from` from their source. The owner decided on 2026-12-22: dates first.
 3. The two projects are not built at the same time. Both change `models/twin.rs`, `records.rs`, `constitution.rs`, `digest.rs`, `export.rs` and the Memory and Constitution tabs.

@@ -104,6 +104,8 @@ export const twin = {
   setPromotion: (id, promotionState, rationale = null) =>
     invoke('set_user_record_promotion', { id, promotionState, rationale }),
 
+  changeStatement: (id, change) => invoke('change_twin_statement', { id, change }),
+
   recordCanvasFeedback: (sessionId, request) =>
     invoke('record_canvas_feedback', { sessionId, request }),
 

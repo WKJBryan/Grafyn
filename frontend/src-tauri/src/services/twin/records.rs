@@ -1,4 +1,5 @@
 use super::shared::{load_or_quarantine, shared_terms};
+use super::validity::other_copies;
 use super::TwinStore;
 #[cfg(test)]
 use crate::models::twin::TwinExportRequest;
@@ -6,7 +7,7 @@ use crate::models::twin::TwinExportRequest;
 use crate::models::twin::{EvidenceRef, RecordOrigin, UserRecordKind};
 use crate::models::twin::{
     PromotionState, ResolvedEvidenceRef, TwinContextRecord, TwinReviewRecord, UserRecord,
-    UserRecordCreate, UserRecordUpdate,
+    UserRecordCreate, UserRecordUpdate, Validity, ValidityChange,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
@@ -123,6 +124,18 @@ impl TwinStore {
             .promotion_state
             .unwrap_or_else(|| PromotionState::default_for_origin(&create.origin));
 
+        let mut validity = Validity::default();
+        if create.valid_from.is_some() || create.valid_until.is_some() {
+            validity.apply(ValidityChange {
+                recorded_at: now,
+                valid_from: create.valid_from,
+                valid_until: create.valid_until,
+                ended: create.valid_until.is_some(),
+                replaced_by: None,
+                why: None,
+            });
+        }
+
         let record = UserRecord {
             id: uuid::Uuid::new_v4().to_string(),
             kind: create.kind,
@@ -133,8 +146,7 @@ impl TwinStore {
             promotion_state,
             created_at: now,
             updated_at: now,
-            valid_from: create.valid_from,
-            valid_until: create.valid_until,
+            validity,
             links: create.links,
             metadata: create.metadata,
         };
@@ -158,12 +170,6 @@ impl TwinStore {
         if let Some(promotion_state) = update.promotion_state {
             record.promotion_state = promotion_state;
         }
-        if let Some(valid_from) = update.valid_from {
-            record.valid_from = Some(valid_from);
-        }
-        if let Some(valid_until) = update.valid_until {
-            record.valid_until = Some(valid_until);
-        }
         if let Some(links) = update.links {
             record.links = links;
         }
@@ -181,12 +187,16 @@ impl TwinStore {
     pub fn get_twin_review(&mut self) -> Result<Vec<TwinReviewRecord>> {
         let records = self.list_user_records()?;
         let mut review = Vec::with_capacity(records.len());
+        let now = Utc::now();
+        let counts = self.current_text_counts(&self.list_constitution_items()?, now);
 
         for record in records {
             let evidence = self.resolve_evidence_refs(&record.evidence_refs)?;
             review.push(TwinReviewRecord {
                 evidence_count: record.evidence_refs.len(),
                 latest_evidence: evidence.into_iter().max_by_key(|item| item.created_at),
+                has_ended: record.validity.has_ended(now),
+                copies: other_copies(&counts, &record.content, &record.validity, now),
                 record,
             });
         }
@@ -380,6 +390,12 @@ impl TwinStore {
             }
         }
         Ok(ids)
+    }
+
+    pub(super) fn save_record(&mut self, record: UserRecord) -> Result<()> {
+        self.write_record_file(&record)?;
+        self.cache_record(record);
+        Ok(())
     }
 
     fn record_file_path(&self, record_id: &str) -> PathBuf {

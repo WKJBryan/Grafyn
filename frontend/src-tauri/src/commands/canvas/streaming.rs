@@ -453,6 +453,7 @@ pub async fn send_prompt(
             "action_gap_ids": resolved_context.action_gaps.iter().map(|gap| gap.id.clone()).collect::<Vec<_>>(),
             "context_version": resolved_context.context_version.clone(),
             "decision_case_ids": resolved_context.decision_case_ids.clone(),
+            "belief_change_ids": resolved_context.belief_change_ids.clone(),
             "web_search": tile.web_search,
             "web_search_max_results": tile.web_search_max_results,
         }),

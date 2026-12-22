@@ -71,6 +71,7 @@ const tutorialButtonGroups = [
       { name: 'Private', description: 'Exclude it from live twin context.' },
       { name: 'No Train', description: 'Preserve locally but exclude from model, training, and export use.' },
       { name: 'Reject', description: 'Remove it from future twin context.' },
+      { name: 'Changed…', description: 'Say that something is still true, no longer true, or replaced, and what changed your mind. The old one moves to history; the twin learns from your reason.' },
       { name: 'Save Setup', description: 'Turns setup entries into evidence-backed Constitution seed items.' },
       { name: 'Export Benchmark', description: 'On the Overview tab. Exports decisions, Reflection Cards, evidence packets, and outcomes.' }
     ]

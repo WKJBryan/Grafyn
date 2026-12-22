@@ -3,6 +3,7 @@ import { computed, reactive, ref } from 'vue'
 import { twin as twinApi } from '@/api/client'
 import { splitLines, constitutionRunSummary, statusLabel } from '@/utils/twinFormat'
 
+const SETUP_LINE_FIELDS = ['values', 'tastes', 'constraints', 'somatic_cues', 'action_tendencies']
 const TUTORIAL_STORAGE_KEY = 'grafyn.twinWorkspaceTutorial.dismissed'
 
 /**
@@ -10,6 +11,9 @@ const TUTORIAL_STORAGE_KEY = 'grafyn.twinWorkspaceTutorial.dismissed'
  * per-tab components under `components/twin/`).
  */
 export const useTwinStore = defineStore('twin', () => {
+  // What the setup form was last loaded with or saved as
+  let savedSetup = {}
+
   // State
   const activeTab = ref('overview')
   const reviewRecords = ref([])
@@ -39,29 +43,49 @@ export const useTwinStore = defineStore('twin', () => {
   })
 
   // Getters
+  const openConstitutionItems = computed(() => constitutionItems.value.filter(item => !item.has_ended))
+  const endedConstitutionItems = computed(() => constitutionItems.value.filter(item => item.has_ended))
+  // Records and Constitution items alike: each can replace the other
+  const statements = computed(() => [
+    ...reviewRecords.value.map(({ record, has_ended }) => ({
+      id: record.id,
+      text: record.content,
+      has_ended,
+      is_rejected: record.promotion_state === 'rejected'
+    })),
+    ...constitutionItems.value.map(item => ({
+      id: item.id,
+      text: item.claim,
+      has_ended: item.has_ended,
+      is_rejected: ['rejected', 'not_me'].includes(item.status)
+    }))
+  ])
   const activeConstitutionCount = computed(() =>
-    constitutionItems.value.filter(item => ['active', 'candidate', 'softened'].includes(item.status)).length
+    openConstitutionItems.value.filter(item => ['active', 'candidate', 'softened'].includes(item.status)).length
   )
   const activeActionGapCount = computed(() =>
     actionGaps.value.filter(gap => ['active', 'candidate', 'softened'].includes(gap.status)).length
   )
   const pendingReviewCount = computed(() =>
-    memoryDigestItems.value.length + reviewRecords.value.filter(item => item.record.promotion_state === 'candidate').length
+    memoryDigestItems.value.length
+      + reviewRecords.value.filter(item => !item.has_ended && item.record.promotion_state === 'candidate').length
   )
   const pendingOutcomeCount = computed(() =>
     decisions.value.filter(item => !item.episode.outcome).length
   )
   const healthSummary = computed(() =>
-    `${constitutionItems.value.length} principles / ${actionGaps.value.length} gaps / ${decisions.value.length} decisions`
+    `${openConstitutionItems.value.length} principles / ${actionGaps.value.length} gaps / ${decisions.value.length} decisions`
   )
   const recentDecisions = computed(() => decisions.value.slice(0, 4))
   const topActionGaps = computed(() => actionGaps.value.slice(0, 4))
   const filteredReviewRecords = computed(() =>
-    reviewRecords.value.filter(item => item.record.promotion_state === selectedRecordState.value)
+    reviewRecords.value.filter(item => selectedRecordState.value === 'ended'
+      ? item.has_ended
+      : !item.has_ended && item.record.promotion_state === selectedRecordState.value)
   )
   const groupedConstitution = computed(() => {
     const groups = new Map()
-    for (const item of constitutionItems.value) {
+    for (const item of openConstitutionItems.value) {
       const key = item.dimension || 'general'
       if (!groups.has(key)) groups.set(key, [])
       groups.get(key).push(item)
@@ -161,6 +185,20 @@ export const useTwinStore = defineStore('twin', () => {
     }
   }
 
+  // Returns whether it was saved, so the form can stay open with what was typed
+  async function changeStatement(id, change) {
+    try {
+      const count = await twinApi.changeStatement(id, change)
+      if (setupLoaded.value) mergeSetupLines(await twinApi.getConstitutionSetup())
+      await loadWorkspace()
+      showMessage('success', count > 1 ? `Updated ${count} statements with this text` : 'Updated', 2500)
+      return true
+    } catch (err) {
+      showMessage('error', err.message || err || 'Failed to save the change')
+      return false
+    }
+  }
+
   async function openEvidence(recordId) {
     selectedRecordId.value = recordId
     selectedEvidence.value = []
@@ -231,7 +269,22 @@ export const useTwinStore = defineStore('twin', () => {
     showTutorialIntro.value = false
   }
 
+  // Closing or replacing a principle from Setup moves its saved line. Take over only such
+  // lines: the form can hold typed text that is not saved yet.
+  function mergeSetupLines(setup) {
+    for (const field of SETUP_LINE_FIELDS) {
+      const before = savedSetup?.[field] || []
+      const after = setup?.[field] || []
+      if (before.join('\n') === after.join('\n')) continue
+      const lines = splitLines(setupDraft[field]).filter(line => after.includes(line) || !before.includes(line))
+      const added = after.filter(line => !before.includes(line) && !lines.includes(line))
+      setupDraft[field] = [...lines, ...added].join('\n')
+    }
+    savedSetup = setup
+  }
+
   function loadSetupDraft(setup) {
+    savedSetup = setup
     setupDraft.twin_name = setup?.twin_name || ''
     setupDraft.twin_role = setup?.twin_role || ''
     setupDraft.source_boundaries = (setup?.source_boundaries || []).join('\n')
@@ -269,6 +322,9 @@ export const useTwinStore = defineStore('twin', () => {
     setupLoaded,
     setupDraft,
     // Getters
+    openConstitutionItems,
+    endedConstitutionItems,
+    statements,
     activeConstitutionCount,
     activeActionGapCount,
     pendingReviewCount,
@@ -286,6 +342,7 @@ export const useTwinStore = defineStore('twin', () => {
     reviewActionGap,
     reviewMemoryDigestItem,
     setPromotion,
+    changeStatement,
     openEvidence,
     updateDecisionOutcome,
     saveSetup,
