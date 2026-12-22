@@ -162,21 +162,23 @@ The 20,000 characters are an assumption, not a measurement of your data. The app
 
 ## One claim type for records, Constitution items and action gaps?
 
-**Recommendation: yes, but as its own project, after this one and after belief dates.**
+**Recommendation: yes, as its own project, and before belief dates.**
 
 Why merge: one sentence of yours can exist three times today. The Constitution step copies records into items and gaps, and each copy has its own state. `private_ids` then has to compare texts to find the copies of a private sentence. With one type there would be one copy, one state and one place to hide it.
 
-Why not now:
+Why before belief dates: a good part of the dates design exists only because of these copies. It has to close every copy together, add dates to two types, show history in two tabs, stop "Run Constitution" from bringing a closed copy back, and export one row for several copies. After a merge, that work would be removed again, and saved date histories would have to be converted too.
 
-- This project does not need it. A case is a moment, not a claim, and the miner writes nothing into those three stores.
-- The belief-dates project is changing the same structures.
-- It means converting your real twin data and changing the export your harness reads. That deserves its own review and backup.
+What it costs: belief dates start later. The merge also converts your real twin data and changes the export your harness reads, so it needs its own design, a backup and a review.
+
+**This is your decision, and it is needed before PR 152 merges.** The dates design says "if yes, that merge comes first". You also told that session to start as soon as PR 152 is merged. If you say nothing, your instruction stands and the dates come first.
+
+Learning decision cases does not need the merge. A case is a moment, not a claim, and the miner writes nothing into those three stores.
 
 The likely shape: one `Claim` with a kind (fact, preference, rule, gap), your words, evidence, state and dates.
 
 ## Building it
 
-**Order:** the audit (PR 152) merges first, then the belief-dates project, then this one. The first PR here changes some of the same files as belief dates (`models/twin.rs`, `records.rs`, `export.rs`), so the two are not built at the same time.
+**Order:** the audit (PR 152) merges first. Then the claim merge if you want it, then belief dates, then this project. All of them change the twin models, store, prompts and export, so no two are built at the same time.
 
 Small PRs, each useful alone. Each one updates the docs and passes all suites, and clippy for both feature sets.
 
@@ -206,7 +208,7 @@ You can approve without answering these. The default then applies.
 
 1. **Which tool makes your meeting transcripts?** Default: `Name: text` lines and WebVTT. A made-up or cleaned sample file would help PR 5.
 2. **Should cases from local chats stay out of cloud prompts even after you approve them?** Default: yes.
-3. **Do you agree that merging the claim types waits for its own project?** Default: yes.
+3. **Should the claim types be merged before belief dates are built?** I recommend yes. Default if you don't answer: no, the dates come first, as you told that session.
 4. **Do you want the decision-style interview or the voice bank in this project?** Default: no.
 
 ## Trial results
