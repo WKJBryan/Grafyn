@@ -10,6 +10,7 @@
       <button
         v-if="!isSetup"
         class="close-btn"
+        :disabled="isSaving"
         @click="handleClose"
       >
         ×
@@ -158,7 +159,7 @@
         LLM Model
       </label>
       <p class="setting-description">
-        Model used for note distillation and link discovery. Faster models are cheaper but may produce lower quality results.
+        Helper model for Canvas: it condenses long conversations, writes debate recaps, and makes sealed twin predictions. Faster models are cheaper but may give weaker results.
       </p>
       <div
         class="model-combobox"
@@ -211,7 +212,7 @@
         Digital Twin Model
       </label>
       <p class="setting-description">
-        Local Ollama keeps Decision Mirror and twin context on this machine. OpenRouter remains available for non-twin canvas, distillation, and discovery features.
+        Local Ollama keeps Decision Mirror and twin context on this machine. OpenRouter remains available for other canvas features.
       </p>
       <div class="provider-options">
         <label
@@ -372,7 +373,7 @@
         Link Discovery
       </label>
       <p class="setting-description">
-        Keep the link inbox warm in the background. The local discovery pass is cheap; optional LLM reranking spends OpenRouter budget only on higher-priority notes.
+        Keep the link inbox warm in the background. Discovery runs on this machine and sends no note text to OpenRouter.
       </p>
       <label class="checkbox-label">
         <input
@@ -380,14 +381,6 @@
           type="checkbox"
         >
         <span>{{ backgroundLinkDiscoveryEnabled ? 'Background discovery enabled' : 'Background discovery paused' }}</span>
-      </label>
-      <label class="checkbox-label secondary-checkbox">
-        <input
-          v-model="backgroundLinkDiscoveryLlmEnabled"
-          type="checkbox"
-          :disabled="!backgroundLinkDiscoveryEnabled || !(openrouterKey || hasStoredOpenRouterKey)"
-        >
-        <span>Allow background LLM reranking for high-priority notes</span>
       </label>
     </div>
 
@@ -450,6 +443,7 @@
       </p>
       <button
         class="action-btn"
+        :disabled="isSaving"
         @click="goToImport"
       >
         Import Content
@@ -470,6 +464,7 @@
       </p>
       <button
         class="action-btn"
+        :disabled="isSaving"
         @click="openFeedback"
       >
         Send Feedback
@@ -480,6 +475,7 @@
       <button
         v-if="!isSetup"
         class="cancel-btn"
+        :disabled="isSaving"
         @click="handleClose"
       >
         Cancel
@@ -512,6 +508,11 @@ const props = defineProps({
     type: Boolean,
     default: false,
   },
+  // Resolves to false to stop a save that would switch the vault
+  beforeVaultSwitch: {
+    type: Function,
+    default: () => true,
+  },
 })
 
 const emit = defineEmits(['update:modelValue', 'saved', 'setup-complete', 'open-feedback'])
@@ -535,14 +536,13 @@ const openrouterKeyDirty = ref(false)
 const editingOpenRouterKey = ref(false)
 const theme = ref('system')
 const savedTheme = ref('system')
-const llmModel = ref('anthropic/claude-3.5-haiku')
+const llmModel = ref('')
 const twinLlmProvider = ref('openrouter')
 const ollamaBaseUrl = ref('http://localhost:11434')
 const ollamaModel = ref('')
 const smartWebSearch = ref(true)
 const twinShadowPredictionsEnabled = ref(false)
 const backgroundLinkDiscoveryEnabled = ref(true)
-const backgroundLinkDiscoveryLlmEnabled = ref(false)
 const keyValidationState = ref(null) // 'validating' | 'valid' | 'invalid' | null
 
 // LLM model state
@@ -672,7 +672,7 @@ const loadCurrentSettings = async () => {
       editingOpenRouterKey.value = false
       theme.value = currentSettings.theme || 'system'
       savedTheme.value = theme.value
-      llmModel.value = currentSettings.llm_model || 'anthropic/claude-3.5-haiku'
+      llmModel.value = currentSettings.llm_model || ''
       twinLlmProvider.value = currentSettings.twin_llm_provider || 'openrouter'
       ollamaBaseUrl.value = currentSettings.ollama_base_url || 'http://localhost:11434'
       ollamaModel.value = currentSettings.ollama_model || ''
@@ -680,8 +680,6 @@ const loadCurrentSettings = async () => {
       twinShadowPredictionsEnabled.value = currentSettings.twin_shadow_predictions_enabled ?? false
       backgroundLinkDiscoveryEnabled.value =
         currentSettings.background_link_discovery_enabled ?? true
-      backgroundLinkDiscoveryLlmEnabled.value =
-        currentSettings.background_link_discovery_llm_enabled ?? false
     }
     const status = await settingsApi.getOpenRouterStatus()
     hasStoredOpenRouterKey.value = Boolean(status?.has_key)
@@ -813,6 +811,7 @@ const saveSettings = async () => {
   isSaving.value = true
   try {
     const vaultPathChanged = props.isSetup || vaultPath.value !== originalVaultPath.value
+    if (vaultPathChanged && !(await props.beforeVaultSwitch())) return
     const modelSourceChanged = openrouterKeyDirty.value
     const update = {
       theme: theme.value,
@@ -823,7 +822,6 @@ const saveSettings = async () => {
       smart_web_search: smartWebSearch.value,
       twin_shadow_predictions_enabled: twinShadowPredictionsEnabled.value,
       background_link_discovery_enabled: backgroundLinkDiscoveryEnabled.value,
-      background_link_discovery_llm_enabled: backgroundLinkDiscoveryLlmEnabled.value,
     }
     if (vaultPathChanged) {
       update.vault_path = vaultPath.value || null
@@ -879,9 +877,9 @@ const openFeedback = () => {
   emit('open-feedback')
 }
 
-// Handle close (only allowed if not in setup mode)
+// Not in setup mode, and not during a save: a vault switch would close a note edited meanwhile
 const handleClose = () => {
-  if (!props.isSetup) {
+  if (!props.isSetup && !isSaving.value) {
     restoreThemePreview()
     isOpen.value = false
   }
@@ -1237,7 +1235,10 @@ onMounted(() => {
   background: var(--accent-hover, #6d28d9);
 }
 
-.save-btn:disabled {
+.save-btn:disabled,
+.cancel-btn:disabled,
+.action-btn:disabled,
+.close-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
 }
@@ -1278,11 +1279,6 @@ onMounted(() => {
   color: var(--text-secondary, #666);
 }
 
-.mcp-status-badge.failed {
-  background: #fee2e2;
-  color: #991b1b;
-}
-
 .mcp-details {
   padding: 12px;
   background: var(--bg-secondary, #f9f9f9);
@@ -1301,16 +1297,6 @@ onMounted(() => {
 .mcp-info-label {
   font-weight: 600;
   color: var(--text-secondary, #666);
-}
-
-.mcp-info-value {
-  font-family: monospace;
-  font-size: 0.8rem;
-  padding: 2px 6px;
-  background: var(--bg-primary, #fff);
-  border: 1px solid var(--border-color, #e0e0e0);
-  border-radius: 4px;
-  color: var(--text-primary, #1a1a1a);
 }
 
 .config-snippet {

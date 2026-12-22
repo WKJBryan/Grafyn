@@ -57,6 +57,27 @@ describe('FeedbackModal', () => {
     expect(submit).not.toHaveBeenCalled()
   })
 
+  it('names a held report and still lets the user send another one', async () => {
+    const message = '1 report could not be confirmed; check GitHub before sending it again'
+    status.mockResolvedValue({ configured: true, pending_count: 0, held_count: 1, message })
+    const wrapper = mount(FeedbackModal)
+    await flushPromises()
+    await wrapper.find('input.text-input').setValue('Canvas crashes on send')
+
+    expect(wrapper.text()).toContain(message)
+
+    await fillAndReview(wrapper)
+    expect(wrapper.find('[data-testid="feedback-send"]').exists()).toBe(true)
+  })
+
+  it('shows no service status when nothing is held', async () => {
+    status.mockResolvedValue({ configured: true, pending_count: 0, held_count: 0, message: 'Feedback service ready' })
+    const wrapper = mount(FeedbackModal)
+    await flushPromises()
+
+    expect(wrapper.text()).not.toContain('Feedback service ready')
+  })
+
   it('sends the previewed logs rather than a fresh capture', async () => {
     const wrapper = mount(FeedbackModal)
     await flushPromises()

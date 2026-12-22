@@ -72,6 +72,7 @@ impl Redactor {
     }
 
     /// Redactor with no known paths (patterns only).
+    #[cfg(test)]
     pub fn patterns_only() -> Self {
         Self {
             literals: Vec::new(),

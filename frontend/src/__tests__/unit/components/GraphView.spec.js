@@ -219,6 +219,24 @@ describe('GraphView', () => {
     expect(firstSim.stop).toHaveBeenCalled()
   })
 
+  it('redraws on a parent reload only when the graph changed, so zoom and pan survive', async () => {
+    wrapper = mount(GraphView, { props: { refreshKey: 0 } })
+    await flushPromises()
+
+    apiClient.graph.full.mockResolvedValueOnce({
+      nodes: [...mockGraphData.nodes].reverse(),
+      links: [...mockGraphData.links].reverse()
+    })
+    await wrapper.setProps({ refreshKey: 1 })
+    await flushPromises()
+    expect(forceSimulation).toHaveBeenCalledTimes(1)
+
+    apiClient.graph.full.mockResolvedValueOnce({ nodes: mockGraphData.nodes, links: [] })
+    await wrapper.setProps({ refreshKey: 2 })
+    await flushPromises()
+    expect(forceSimulation).toHaveBeenCalledTimes(2)
+  })
+
   it('stops the simulation on unmount', async () => {
     wrapper = mount(GraphView)
     await flushPromises()

@@ -10,7 +10,7 @@ describe('Twin Store', () => {
     localStorage.clear()
   })
 
-  it('loadWorkspace loads records, digest, constitution, gaps, decisions, setup, and config', async () => {
+  it('loads records, digest, constitution, gaps, decisions, and setup', async () => {
     vi.spyOn(apiClient.twin, 'getReview').mockResolvedValue([
       { record: { id: 'r1', promotion_state: 'candidate' }, evidence_count: 1 }
     ])
@@ -27,14 +27,10 @@ describe('Twin Store', () => {
       twin_role: 'founder',
       values: ['evidence-backed work']
     })
-    vi.spyOn(apiClient.twin, 'getDecisionMirrorConfig').mockResolvedValue({
-      preset: 'evidence_strict',
-      advanced_enabled: true,
-      weights: { notes_weight: 2 }
-    })
 
     const store = useTwinStore()
     await store.loadWorkspace()
+    await store.loadDrafts()
 
     expect(store.reviewRecords).toHaveLength(1)
     expect(store.memoryDigestItems).toHaveLength(1)
@@ -43,11 +39,6 @@ describe('Twin Store', () => {
     expect(store.decisions).toHaveLength(1)
     expect(store.setupDraft.twin_name).toBe('Alex')
     expect(store.setupDraft.values).toBe('evidence-backed work')
-    expect(store.configDraft.preset).toBe('evidence_strict')
-    expect(store.configDraft.advanced_enabled).toBe(true)
-    expect(store.configDraft.weights.notes_weight).toBe(2)
-    // defaults still merged in for weights not present in the response
-    expect(store.configDraft.weights.action_gaps_weight).toBe(1)
     expect(store.activeConstitutionCount).toBe(1)
     expect(store.activeActionGapCount).toBe(1)
     expect(store.pendingReviewCount).toBe(2)
@@ -62,7 +53,6 @@ describe('Twin Store', () => {
     vi.spyOn(apiClient.twin, 'listActionGaps').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'listDecisionEpisodes').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'getConstitutionSetup').mockResolvedValue({})
-    vi.spyOn(apiClient.twin, 'getDecisionMirrorConfig').mockResolvedValue({})
 
     const store = useTwinStore()
     await store.loadWorkspace()
@@ -77,14 +67,31 @@ describe('Twin Store', () => {
     vi.spyOn(apiClient.twin, 'listActionGaps').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'listDecisionEpisodes').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'getConstitutionSetup').mockResolvedValue({})
-    vi.spyOn(apiClient.twin, 'getDecisionMirrorConfig').mockResolvedValue({})
     const reviewSpy = vi.spyOn(apiClient.twin, 'reviewConstitutionItem').mockResolvedValue({})
 
     const store = useTwinStore()
+    store.setupDraft.values = 'typed but not saved'
     await store.reviewConstitutionItem('c1', 'keep')
 
+    expect(store.setupDraft.values).toBe('typed but not saved')
     expect(reviewSpy).toHaveBeenCalledWith('c1', { action: 'keep' })
     expect(store.message.type).toBe('success')
+  })
+
+  it('loadDrafts marks the setup as loaded only when it could be read', async () => {
+    const setupSpy = vi.spyOn(apiClient.twin, 'getConstitutionSetup').mockRejectedValue(new Error('unreadable'))
+
+    const store = useTwinStore()
+    await store.loadDrafts()
+
+    expect(store.setupLoaded).toBe(false)
+    expect(store.message).toEqual({ type: 'error', text: 'unreadable' })
+
+    setupSpy.mockResolvedValue({ twin_name: 'Alex' })
+    await store.loadDrafts()
+
+    expect(store.setupLoaded).toBe(true)
+    expect(store.setupDraft.twin_name).toBe('Alex')
   })
 
   it('reviewConstitutionItem sets an error message on failure', async () => {
@@ -103,7 +110,6 @@ describe('Twin Store', () => {
     vi.spyOn(apiClient.twin, 'listActionGaps').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'listDecisionEpisodes').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'getConstitutionSetup').mockResolvedValue({})
-    vi.spyOn(apiClient.twin, 'getDecisionMirrorConfig').mockResolvedValue({})
     const gapSpy = vi.spyOn(apiClient.twin, 'reviewActionGap').mockResolvedValue({})
     const digestSpy = vi.spyOn(apiClient.twin, 'reviewMemoryDigestItem').mockResolvedValue({})
 
@@ -122,7 +128,6 @@ describe('Twin Store', () => {
     vi.spyOn(apiClient.twin, 'listActionGaps').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'listDecisionEpisodes').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'getConstitutionSetup').mockResolvedValue({})
-    vi.spyOn(apiClient.twin, 'getDecisionMirrorConfig').mockResolvedValue({})
     const promoSpy = vi.spyOn(apiClient.twin, 'setPromotion').mockResolvedValue({})
 
     const store = useTwinStore()
@@ -150,6 +155,21 @@ describe('Twin Store', () => {
     expect(store.selectedEvidence).toEqual([{ event_id: 'evt-1' }])
   })
 
+  it('openEvidence ignores a slow response for a record that is no longer selected', async () => {
+    let resolveFirst
+    vi.spyOn(apiClient.twin, 'resolveEvidence')
+      .mockReturnValueOnce(new Promise(resolve => { resolveFirst = resolve }))
+      .mockResolvedValueOnce([{ event_id: 'second' }])
+
+    const store = useTwinStore()
+    const first = store.openEvidence('r1')
+    await store.openEvidence('r2')
+    resolveFirst([{ event_id: 'first' }])
+    await first
+
+    expect(store.selectedEvidence).toEqual([{ event_id: 'second' }])
+  })
+
   it('openEvidence sets an error message and stops loading on failure', async () => {
     vi.spyOn(apiClient.twin, 'resolveEvidence').mockRejectedValue(new Error('evidence failed'))
 
@@ -167,8 +187,7 @@ describe('Twin Store', () => {
     vi.spyOn(apiClient.twin, 'listActionGaps').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'listDecisionEpisodes').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'getConstitutionSetup').mockResolvedValue({})
-    vi.spyOn(apiClient.twin, 'getDecisionMirrorConfig').mockResolvedValue({})
-    const saveSpy = vi.spyOn(apiClient.twin, 'saveConstitutionSetup').mockResolvedValue({})
+    const saveSpy = vi.spyOn(apiClient.twin, 'saveConstitutionSetup').mockResolvedValue({ twin_name: 'Alex Chen', values: ['as stored'] })
 
     const store = useTwinStore()
     store.setupDraft.twin_name = ' Alex Chen '
@@ -182,6 +201,7 @@ describe('Twin Store', () => {
       twin_role: 'founder',
       values: ['evidence-backed work', 'fast feedback']
     }))
+    expect(store.setupDraft.values).toBe('as stored')
   })
 
   it('dismissTutorial persists the dismissal and clears the intro flag', () => {
@@ -194,15 +214,16 @@ describe('Twin Store', () => {
     expect(localStorage.getItem('grafyn.twinWorkspaceTutorial.dismissed')).toBe('true')
   })
 
-  it('exportDecisionBenchmark reports the exported decision count', async () => {
+  it('exportDecisionBenchmark reports the exported decision count and the folder', async () => {
     vi.spyOn(apiClient.twin, 'exportData').mockResolvedValue({
+      output_dir: 'C:\\data\\exports\\benchmark',
       decision_mirror_benchmark: { count: 4 }
     })
 
     const store = useTwinStore()
     await store.exportDecisionBenchmark()
 
-    expect(store.message.text).toBe('Exported benchmark: 4 decisions')
+    expect(store.message.text).toBe('Exported benchmark: 4 decisions to C:\\data\\exports\\benchmark')
     expect(store.exportingBenchmark).toBe(false)
   })
 })

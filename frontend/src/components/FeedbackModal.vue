@@ -5,6 +5,13 @@
     @close="$emit('close')"
   >
     <template v-if="!previewData">
+      <div
+        v-if="heldMessage"
+        class="error-message held-message"
+      >
+        {{ heldMessage }}
+      </div>
+
       <!-- Feedback Type Selection -->
       <div class="type-section">
         <label class="section-label">Type</label>
@@ -192,6 +199,7 @@ const previewData = ref(null)
 const isPreviewing = ref(false)
 const isSubmitting = ref(false)
 const errorMessage = ref('')
+const heldMessage = ref('')
 const successMessage = ref('')
 const issueUrl = ref('')
 const submitted = ref(false)
@@ -262,7 +270,7 @@ async function handleSubmit() {
     if (response.success) {
       submitted.value = true
       if (response.queued) {
-        successMessage.value = 'Feedback saved! It will be submitted when you\'re back online.'
+        successMessage.value = 'Feedback saved. It will be sent the next time Grafyn starts.'
       } else {
         successMessage.value = response.message
         issueUrl.value = response.issue_url || ''
@@ -286,6 +294,7 @@ onMounted(async () => {
     if (!status.configured) {
       errorMessage.value = 'Feedback service is not configured. Please contact the administrator.'
     }
+    if (status.held_count > 0) heldMessage.value = status.message
   } catch (e) {
     console.warn('Could not check feedback status:', e)
   }
@@ -484,6 +493,10 @@ onMounted(async () => {
   border-radius: var(--radius-md);
   color: #ef4444;
   font-size: 0.9rem;
+}
+
+.held-message {
+  margin: 0 0 var(--spacing-md);
 }
 
 .success-message {

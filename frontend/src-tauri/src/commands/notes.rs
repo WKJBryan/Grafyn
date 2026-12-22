@@ -1,6 +1,7 @@
 use crate::commands::{commit_note_delete, commit_note_write_deferred};
 use crate::models::note::{Note, NoteCreate, NoteMeta, NoteStatus, NoteUpdate};
 use crate::models::twin::TraceEventType;
+use crate::services::note_versions::NoteVersion;
 use crate::AppState;
 use serde_json::json;
 use tauri::State;
@@ -42,7 +43,7 @@ pub async fn create_note(note: NoteCreate, state: State<'_, AppState>) -> Result
         )
         .await;
     }
-    commit_note_write_deferred(state.inner(), &created_id, "note_created").await?;
+    commit_note_write_deferred(state.inner(), &created_id).await?;
 
     let store = state.knowledge_store.read().await;
     store.get_note(&created_id).map_err(|e| e.to_string())
@@ -78,7 +79,7 @@ pub async fn update_note(
         )
         .await;
     }
-    commit_note_write_deferred(state.inner(), &updated_id, "note_updated").await?;
+    commit_note_write_deferred(state.inner(), &updated_id).await?;
 
     let store = state.knowledge_store.read().await;
     store.get_note(&updated_id).map_err(|e| e.to_string())
@@ -91,7 +92,31 @@ pub async fn delete_note(id: String, state: State<'_, AppState>) -> Result<(), S
     store.delete_note(&id).map_err(|e| e.to_string())?;
     drop(store);
 
-    commit_note_delete(state.inner(), &id, "note_deleted").await
+    commit_note_delete(state.inner(), &id, "note_deleted").await;
+    Ok(())
+}
+
+/// Earlier versions of a note, newest first
+#[tauri::command]
+pub async fn list_note_versions(
+    note_id: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<NoteVersion>, String> {
+    let store = state.knowledge_store.read().await;
+    store.list_versions(&note_id).map_err(|e| e.to_string())
+}
+
+/// The text of one earlier version
+#[tauri::command]
+pub async fn get_note_version(
+    note_id: String,
+    version: String,
+    state: State<'_, AppState>,
+) -> Result<String, String> {
+    let store = state.knowledge_store.read().await;
+    store
+        .read_version(&note_id, &version)
+        .map_err(|e| e.to_string())
 }
 
 async fn append_note_trace(state: &AppState, event_type: TraceEventType, note: &Note) {

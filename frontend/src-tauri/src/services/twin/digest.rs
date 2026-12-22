@@ -1,14 +1,15 @@
 use super::constitution::normalize_key_text;
-use super::shared::lexical_terms;
+use super::shared::{lexical_terms, load_or_default};
 use super::TwinStore;
-use super::{AUTO_PROMOTE_CONFIDENCE, AUTO_PROMOTE_SUPPORT_COUNT};
+use super::{REVIEW_CONFIDENCE, REVIEW_SUPPORT_COUNT};
 #[cfg(test)]
 use crate::models::twin::{EvidenceRef, RecordOrigin, UserRecordCreate};
 use crate::models::twin::{
     MemoryDigestAction, MemoryDigestItem, MemoryDigestReviewRequest, MemoryDigestState,
     PromotionState, UserRecord, UserRecordKind, UserRecordUpdate,
 };
-use anyhow::{Context, Result};
+use crate::services::words::is_cjk;
+use anyhow::Result;
 use chrono::Utc;
 use serde_json::Value;
 use std::collections::hash_map::DefaultHasher;
@@ -24,23 +25,17 @@ fn memory_digest_trigger(record: &UserRecord) -> Option<&'static str> {
 
     match record.promotion_state {
         PromotionState::Rejected | PromotionState::Private | PromotionState::NoTrain => None,
-        PromotionState::AutoPromoted
-            if record.evidence_refs.len() >= AUTO_PROMOTE_SUPPORT_COUNT =>
-        {
-            Some("3+ evidence points support this durable pattern")
-        }
-        PromotionState::Candidate if record.evidence_refs.len() >= AUTO_PROMOTE_SUPPORT_COUNT => {
+        PromotionState::Candidate if record.evidence_refs.len() >= REVIEW_SUPPORT_COUNT => {
             Some("candidate pattern has enough evidence for review")
         }
         PromotionState::Candidate
-            if record.confidence >= AUTO_PROMOTE_CONFIDENCE && !record.evidence_refs.is_empty() =>
+            if record.confidence >= REVIEW_CONFIDENCE && !record.evidence_refs.is_empty() =>
         {
             Some("high-confidence candidate pattern needs review")
         }
         PromotionState::Endorsed if stale_for_review(record) => {
             Some("endorsed pattern may be stale")
         }
-        PromotionState::AutoPromoted => None,
         PromotionState::Endorsed => None,
         PromotionState::Candidate => None,
     }
@@ -58,6 +53,8 @@ fn memory_digest_cluster_key(record: &UserRecord) -> String {
 
     let mut terms = lexical_terms(&record.content)
         .into_iter()
+        // Six pairs of characters are too few to tell records apart, so CJK text is its own key.
+        .filter(|_| !record.content.contains(is_cjk))
         .collect::<Vec<_>>();
     terms.sort();
     terms.truncate(6);
@@ -113,6 +110,8 @@ impl TwinStore {
     pub fn list_memory_digest(&mut self) -> Result<Vec<MemoryDigestItem>> {
         self.ensure_record_cache()?;
         let mut existing = self.read_memory_digest_file()?;
+        // Rebuilt below from the records as they are now; a saved copy may list reviewed ones.
+        existing.retain(|item| item.state != MemoryDigestState::Pending);
         let mut existing_by_id = existing
             .iter()
             .cloned()
@@ -279,22 +278,7 @@ impl TwinStore {
     }
 
     fn read_memory_digest_file(&self) -> Result<Vec<MemoryDigestItem>> {
-        if !self.digest_path.exists() {
-            return Ok(Vec::new());
-        }
-
-        let content = std::fs::read_to_string(&self.digest_path).with_context(|| {
-            format!(
-                "Failed to read memory digest file: {}",
-                self.digest_path.display()
-            )
-        })?;
-        serde_json::from_str(&content).with_context(|| {
-            format!(
-                "Failed to parse memory digest file: {}",
-                self.digest_path.display()
-            )
-        })
+        load_or_default(&self.digest_path, "memory digest")
     }
 
     fn write_memory_digest_file(&self, items: &[MemoryDigestItem]) -> Result<()> {
@@ -307,6 +291,35 @@ mod tests {
     use super::*;
     use crate::models::twin::{PromotionState, UserRecordKind};
     use tempfile::tempdir;
+
+    #[test]
+    fn cjk_records_with_different_text_do_not_share_a_digest_item() {
+        let temp_dir = tempdir().expect("temp dir should be created");
+        let mut store = TwinStore::new(temp_dir.path().to_path_buf());
+        // One review is applied to every record of the item.
+        let keys = [
+            "我喜欢在早上开会讨论工作计划",
+            "我讨厌在早上开会讨论工作计划",
+        ]
+        .map(|content| {
+            let record = store
+                .create_user_record(UserRecordCreate {
+                    kind: UserRecordKind::Preference,
+                    content: content.to_string(),
+                    origin: RecordOrigin::User,
+                    evidence_refs: Vec::new(),
+                    confidence: 0.9,
+                    promotion_state: None,
+                    valid_from: None,
+                    valid_until: None,
+                    links: Vec::new(),
+                    metadata: HashMap::new(),
+                })
+                .expect("record should be created");
+            memory_digest_cluster_key(&record)
+        });
+        assert_ne!(keys[0], keys[1]);
+    }
 
     #[test]
     fn memory_digest_caps_review_items_and_updates_record_state() {
@@ -395,8 +408,8 @@ mod tests {
             .expect("linked record should still exist");
         assert_eq!(linked_record.promotion_state, PromotionState::NoTrain);
 
-        let (approved, candidates) = store
-            .select_context_records("evidence gates")
+        let (approved, candidates, ..) = store
+            .select_twin_context("evidence gates", "evidence gates", None, 0)
             .expect("context records should select");
         assert!(!approved
             .iter()
@@ -405,6 +418,57 @@ mod tests {
             .iter()
             .any(|record| record.id == reviewed.record_ids[0]));
         assert_eq!(record_ids.len(), 6);
+    }
+
+    #[test]
+    fn pending_digest_items_leave_once_their_record_is_reviewed() {
+        let temp_dir = tempdir().expect("temp dir should be created");
+        let mut store = TwinStore::new(temp_dir.path().to_path_buf());
+        let evidence = serde_json::from_value::<EvidenceRef>(serde_json::json!({
+            "trace_id": "session-1",
+            "event_id": "event-1",
+            "session_id": "session-1",
+        }))
+        .expect("evidence ref should parse");
+        store
+            .create_user_record(UserRecordCreate {
+                kind: UserRecordKind::ReasoningPattern,
+                content: "Compares options in debates".to_string(),
+                origin: RecordOrigin::Inferred,
+                evidence_refs: vec![evidence; 3],
+                confidence: 0.8,
+                promotion_state: None,
+                valid_from: None,
+                valid_until: None,
+                links: Vec::new(),
+                metadata: HashMap::new(),
+            })
+            .expect("record should be created");
+        let item = store.list_memory_digest().expect("digest should list")[0].clone();
+        for record_id in &item.record_ids {
+            store
+                .set_user_record_promotion(record_id, PromotionState::Private, None)
+                .expect("promotion should change");
+        }
+
+        let digest = store.list_memory_digest().expect("digest should list");
+        assert!(digest.iter().all(|listed| listed.id != item.id));
+        assert!(store
+            .review_memory_digest_item(
+                &item.id,
+                MemoryDigestReviewRequest {
+                    action: MemoryDigestAction::Keep,
+                    rationale: None,
+                },
+            )
+            .is_err());
+        assert_eq!(
+            store
+                .get_user_record(&item.record_ids[0])
+                .expect("record should load")
+                .promotion_state,
+            PromotionState::Private
+        );
     }
 
     #[test]

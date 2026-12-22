@@ -9,10 +9,10 @@ Data lives in two directories the user picks (defaults `~/Documents/Grafyn/vault
 The home screen is the vault, with the graph in the center.
 
 - Header: search (`Search notes...`), **Canvas**, **Twin**, Settings, and **+ New Note**.
-- The left sidebar is a tree: Canvas Exports, a folder per first tag, Uncategorized, and Atomic Notes, plus a tag filter. Choosing a row opens the editor overlay on the right. Save and Delete live in that overlay. Delete asks for confirmation.
+- The left sidebar is a tree: Canvas Exports, a folder per first tag, Uncategorized, and Atomic Notes, plus a tag filter. Choosing a row opens the editor overlay on the right. Save and Delete live in that overlay. Delete asks for confirmation. **Earlier versions** appears there only when a later canvas save has changed the note; it shows the older texts by date, read-only.
 - **+ New Note** opens a blank `draft` in that overlay. Tags are edited there. Status is `draft`, `evidence`, or `canonical`.
 - The graph draws `[[wikilinks]]`. A typed link is written `[[Target Title]] (supports)`. The nine relations are `related`, `supports`, `contradicts`, `expands`, `questions`, `answers`, `example`, `part_of`, and `untyped` (a bare wikilink).
-- With no note open, the right sidebar is the link-suggestion inbox. With a note open, it shows backlinks and unlinked mentions.
+- With no note open, the right sidebar is the link-suggestion inbox. With a note open, it shows backlinks.
 - Settings is where the vault path, OpenRouter key, Ollama, and the Claude Desktop MCP snippet are changed. **Import Content** opens `/import`. **Send Feedback** opens the feedback dialog.
 
 Invariants:
@@ -24,7 +24,7 @@ Invariants:
 - Wikilink targets resolve by note title. `[[Harbor Note]] (supports)` is an outgoing `supports` edge. The backlink stored on the target uses the reverse relation: `supports` reverses to `related`, `questions` reverses to `answers`, `contradicts` stays `contradicts`.
 - A wikilink inside a fenced or inline code span does not create an edge, even when a note with that title exists.
 - Full-text search (Tantivy) and graph-aware recall see a note after it is saved, and stop returning it after it is deleted. The markdown file is gone too.
-- One process owns the search writer. A second opener (the desktop app, or another `grafyn-mcp`) searches read-only and reports that results may be stale until reindex.
+- The desktop app holds the search writer while it runs. `grafyn-mcp` searches read-only and takes the writer only for the length of a save, so an open `grafyn-mcp` never blocks the app or another `grafyn-mcp`.
 
 ## Import (`/import`)
 
@@ -45,7 +45,7 @@ The live check uses a tiny ChatGPT `conversations.json`. It does not need a netw
 - Empty state: **Create your first canvas**. A session has a title, a prompt tile, and one response node per model.
 - The user can branch, add models, regenerate, and pin notes. The prompt dialog starts on context mode **None**. **Vault Notes** retrieves notes (keyword search boosted by the link graph) and keeps pinned notes in the prompt. **Twin** adds reviewed records and relevant candidate records, disclosed as tentative. `context_mode=none` sends the prompt with no vault retrieval.
 - A debate starts from two or more selected responses. The chair is the configured model (`llm_model`, or `ollama_model` on the Ollama route) and is not a participant. If that string is empty, the chair is the first participant (`resolve_chair_model`). Speakers go one at a time: each turn names an opponent, quotes one claim, and attacks or concedes it, ending with a `POSITION: held|moved|conceded` line. It stops when one side is left, when nobody moved for a full round (from round 2), or at the round cap (default 4, max 6). The chair writes a recap and does not pick a winner. The user records which side convinced them. A follow-up from that node parents on the debate and injects the recap.
-- Sessions are stored under the data directory, and a session can be exported back into the vault as a note.
+- Sessions are stored under the data directory. **Save as Note** writes the canvas to one note in the vault, with the date of each prompt, answer and debate. Saving again updates the canvas part of that note and keeps the user's title, status, tags and own text.
 - Web search is not a manual checkbox. When smart web search is on, a hint in the prompt dialog says whether this prompt will search. The choice is stored on the prompt and replayed on regenerate.
 
 Live model calls spend an OpenRouter or Ollama account. The verification run does not send one. Canvas behavior is covered by frontend unit tests and, on a machine that can compile Tauri, `cargo test`. Debate parsing and the stopping rule are pure functions in `services/debate.rs` (`cargo test services::debate::tests`).
@@ -59,10 +59,10 @@ The workspace title is **Twin Workspace**. Tabs:
 | (no heading) | Overview |
 | Work | Decisions |
 | Review | Memory Review, Constitution, Action Gaps |
-| Configure | Setup, Config |
+| Configure | Setup |
 | Help | Guide |
 
-Header actions: **Run Records**, **Run Constitution**. Notes and Canvas link back to the other surfaces. This Guide tab is the twin walkthrough. Home has no guide.
+Header action: **Run Constitution**. **Export Benchmark** is on the Overview tab. Notes and Canvas link back to the other surfaces. This Guide tab is the twin walkthrough. Home has no guide.
 
 Invariants (enforced in the Rust twin store, not by the MCP note tools):
 
@@ -90,7 +90,7 @@ Tools the server advertises:
 
 `search_chunks` and chunk-level `recall_relevant` need the chunk index the desktop app builds. A vault that has only been touched by `grafyn-mcp` answers `search_chunks` with an error that the chunk index is not available. Note-level search, recall, and the link graph still work.
 
-The protocol is newline-delimited JSON-RPC. The server's current protocol version is `2025-03-26`. Logs go to stderr. Stdout is the protocol. `get_info()` leaves `serverInfo` at the rmcp default (`rmcp 0.15.0`). The instructions text is what says this process is the Grafyn knowledge base.
+The protocol is newline-delimited JSON-RPC. The server's current protocol version is `2025-03-26`. Logs go to stderr. Stdout is the protocol. `serverInfo` names `grafyn` and the package version.
 
 ## What the live check covers
 

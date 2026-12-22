@@ -1,18 +1,15 @@
 import { defineStore } from 'pinia'
-import { ref, shallowRef, computed, triggerRef, toRaw } from 'vue'
+import { ref, shallowRef, computed, triggerRef } from 'vue'
 import { canvas as canvasApi, twin as twinApi } from '@/api/client'
 import { useAsyncOperation } from '@/composables/useAsyncOperation'
 
-export const DEFAULT_WEB_SEARCH_MAX_RESULTS = 5
+const DEFAULT_WEB_SEARCH_MAX_RESULTS = 5
 export const THINK_HARDER_WEB_SEARCH_MAX_RESULTS = 8
-// Streams are finalized after this long with NO chunk (idle), not after a total duration.
-export const STREAM_IDLE_TIMEOUT_MS = 120000
-export const DEBATE_IDLE_TIMEOUT_MS = 180000
 // Upper bound; the debate usually stops earlier, once no one changes position for a round.
-export const DEFAULT_DEBATE_MAX_ROUNDS = 4
-export const REASONING_EFFORTS =['none', 'minimal', 'low', 'medium', 'high', 'xhigh']
+const DEFAULT_DEBATE_MAX_ROUNDS = 4
+const REASONING_EFFORTS =['none', 'minimal', 'low', 'medium', 'high', 'xhigh']
 export const THINK_HARDER_PROMPT = 'Think harder and improve your previous answer.'
-export const THINK_HARDER_SYSTEM_PROMPT = [
+const THINK_HARDER_SYSTEM_PROMPT = [
   'You are revisiting your immediately previous answer.',
   'Think more carefully before responding.',
   'Verify factual claims when possible, correct any mistakes, consider edge cases, and improve clarity.',
@@ -24,7 +21,7 @@ export function branchMemoryKey(tileId, modelId) {
   return `${tileId}::${modelId}`
 }
 
-export function isNonEmptyDream(memory) {
+function isNonEmptyDream(memory) {
   if (!memory) return false
   const textFields = [memory.goal, memory.discussed, memory.nuances, memory.summary, memory.question]
   if (textFields.some(value => typeof value === 'string' && value.trim())) return true
@@ -32,7 +29,7 @@ export function isNonEmptyDream(memory) {
     .some(list => Array.isArray(list) && list.length > 0)
 }
 
-export function mostRecentBranchKey(branchMemories) {
+function mostRecentBranchKey(branchMemories) {
   let bestKey = null
   let bestTs = ''
   for (const [key, memory] of Object.entries(branchMemories || {})) {
@@ -59,8 +56,9 @@ export const useCanvasStore = defineStore('canvas', () => {
   const currentSession = ref(null)
   const availableModels = ref([])
   const loading = ref(false)
-  const error = ref(null)
-  const { run } = useAsyncOperation(loading, error)
+  const sessionLoadFailed = ref(false)
+  let latestSessionLoad = 0
+  const { run } = useAsyncOperation(loading)
   // shallowRef avoids deep reactivity tracking — these update on every streaming chunk,
   // so deep proxying wastes cycles. Use triggerRef() after mutations to notify watchers.
   const streamingModels = shallowRef(new Set())
@@ -68,9 +66,6 @@ export const useCanvasStore = defineStore('canvas', () => {
   // Debate streaming state: { [debateId]: { currentRound, models: { [modelId]: text }, completedRounds: [] } }
   // Kept as ref() (not shallowRef) because deeply nested mutations need automatic reactivity for streaming display
   const debateStreamingContent = ref({})
-  // Last chunk timestamp per streaming key (`${tileId}:${modelId}` or `debate:${id}`),
-  // read by waitUntilDoneOrIdle's idle timeout. Plain Map: never rendered.
-  const streamActivity = new Map()
 
   // shallowRef mutation helpers — wrap mutation + triggerRef
   function addStreaming(modelId) {
@@ -91,17 +86,11 @@ export const useCanvasStore = defineStore('canvas', () => {
     triggerRef(streamingModels)
   }
 
-  function clearStreaming() {
-    streamingModelCounts.clear()
-    streamingModels.value.clear()
-    triggerRef(streamingModels)
-  }
-
   // Tracks streaming keys owned by a single in-flight operation (sendPrompt /
   // addModelToTile / regenerateResponse). Single-ownership rule: the operation's own
   // complete/error handler clears a key the moment that model finishes, and the
-  // operation's outer `finally` only clears whatever keys are still pending (crash/
-  // timeout safety) — so a given addStreaming() call is decremented exactly once,
+  // operation's outer `finally` only clears whatever keys are still pending (crash
+  // safety) — so a given addStreaming() call is decremented exactly once,
   // never both by the handler AND by the outer finally.
   function createStreamingTracker() {
     const pending = new Set()
@@ -119,15 +108,6 @@ export const useCanvasStore = defineStore('canvas', () => {
         pending.forEach(key => removeStreaming(key))
         pending.clear()
       }
-    }
-  }
-
-  function normalizeResponse(response) {
-    if (!response) return response
-
-    return {
-      ...response,
-      error_message: response.error_message ?? response.error ?? null
     }
   }
 
@@ -157,34 +137,12 @@ export const useCanvasStore = defineStore('canvas', () => {
         reasoning_effort: normalizeReasoningEffort(tile.reasoning_effort),
         decision_metadata: tile.decision_metadata || null,
         decision_episode_id: tile.decision_episode_id || null,
-        responses: Object.fromEntries(
-          Object.entries(tile.responses || {}).map(([modelId, response]) => [
-            modelId,
-            normalizeResponse(response)
-          ])
-        )
+        responses: tile.responses || {}
       })),
       debates: (session.debates || []).map(debate => ({
         ...debate,
         reasoning_effort: normalizeReasoningEffort(debate.reasoning_effort)
       })),
-      working_memory: session.working_memory || {
-        version: 0,
-        summary: '',
-        question: '',
-        goal: '',
-        discussed: '',
-        nuances: '',
-        constraints: [],
-        open_questions: [],
-        decisions: [],
-        tried: [],
-        model_positions: [],
-        note_ids: [],
-        retrieval_cues: [],
-        needs_vault: null,
-        compacted_turn_count: 0
-      },
       branch_memories: session.branch_memories || {}
     }
   }
@@ -202,7 +160,7 @@ export const useCanvasStore = defineStore('canvas', () => {
   // position (the server can never have a newer position than the client that set it —
   // positions only ever originate from local drags) and keep LOCAL response
   // content/status for any model still marked streaming (the server's disk copy
-  // predates the in-flight chunks). Everything else — prompt text, tokens_used,
+  // predates the in-flight chunks) or already finished while the disk copy is not. Everything else — prompt text,
   // normalized status fields, tiles/debates the server knows about that we haven't seen
   // a broadcast event for yet — is taken from the fresh server fetch. Tiles/debates that
   // exist locally but are NOT yet in the server's fetch (e.g. a concurrent operation's
@@ -221,7 +179,11 @@ export const useCanvasStore = defineStore('canvas', () => {
 
   function mergeStreamingSafeResponse(localResponse, fetchedResponse, streamingKey) {
     if (!localResponse) return fetchedResponse
-    if (streamingModels.value.has(streamingKey)) return localResponse
+    const isFinished = response => ['completed', 'error'].includes(response.status)
+    const finishedBeforeSave = isFinished(localResponse) && !isFinished(fetchedResponse)
+    if (streamingModels.value.has(streamingKey) || finishedBeforeSave) {
+      return { ...localResponse, model_name: fetchedResponse.model_name }
+    }
     return { ...fetchedResponse, position: localResponse.position || fetchedResponse.position }
   }
 
@@ -242,6 +204,10 @@ export const useCanvasStore = defineStore('canvas', () => {
           `${localTile.id}:${modelId}`
         )
       }
+      // A model added while this copy was loading is not in it yet.
+      for (const [modelId, localResponse] of Object.entries(localTile.responses || {})) {
+        if (!responses[modelId] && streamingModels.value.has(`${localTile.id}:${modelId}`)) responses[modelId] = localResponse
+      }
       return {
         ...fetchedTile,
         position: localTile.position || fetchedTile.position,
@@ -258,42 +224,26 @@ export const useCanvasStore = defineStore('canvas', () => {
       ...fetched,
       viewport: currentSession.value.viewport ?? fetched.viewport,
       prompt_tiles: mergedTiles,
-      debates: mergedDebates,
-      // Backend no longer persists session.working_memory (it writes branch_memories), so a
-      // fetched empty default must not clobber the one applied from working_memory_updated.
-      working_memory: fetched.working_memory?.summary ? fetched.working_memory : currentSession.value.working_memory,
-      branch_memories: {
-        ...(currentSession.value.branch_memories || {}),
-        ...(fetched.branch_memories || {})
-      }
+      debates: mergedDebates
     }
   }
-
-  const toolbarBranchKey = ref(null)
-
-  function setToolbarBranchKey(key) {
-    toolbarBranchKey.value = key || null
-  }
-
-  const toolbarMemory = computed(() =>
-    resolveToolbarMemory(currentSession.value?.branch_memories, toolbarBranchKey.value)
-  )
 
   function applyWorkingMemoryUpdate(data) {
     if (!currentSession.value || currentSession.value.id !== data.session_id) return
     if (!data.branch_key) return
 
-    const branchMemories = {
-      ...(currentSession.value.branch_memories || {}),
-      [data.branch_key]: data.working_memory
-    }
-    const isToolbarSubject = !toolbarBranchKey.value || data.branch_key === toolbarBranchKey.value
-
     currentSession.value = {
       ...currentSession.value,
-      branch_memories: branchMemories,
-      ...(isToolbarSubject ? { working_memory: data.working_memory } : {})
+      branch_memories: {
+        ...(currentSession.value.branch_memories || {}),
+        [data.branch_key]: data.working_memory
+      }
     }
+  }
+
+  function applyContextNotes(data) {
+    const tile = currentSession.value?.prompt_tiles.find(t => t.id === data.tile_id)
+    if (tile) tile.context_notes = data.notes || []
   }
 
   // Replace a debate with the backend's latest state, keeping the local position
@@ -338,12 +288,28 @@ export const useCanvasStore = defineStore('canvas', () => {
     }
   }
 
+  // The session list is fetched only when the view opens, so its rows are kept current here.
+  function updateSessionRow(session) {
+    const row = sessions.value.find(s => s.id === session.id)
+    if (row) Object.assign(row, { tile_count: session.prompt_tiles.length, updated_at: session.updated_at })
+  }
+
   // Silent refetch used by `session_saved` handlers — does NOT set `loading`, does NOT
   // replace currentSession wholesale. See mergeSavedSession() for the merge rule.
-  async function reconcileSessionSaved(sessionId) {
+  const latestReconcile = new Map()
+  async function reconcileSessionSaved(sessionId, endedDebateId = null) {
+    const request = (latestReconcile.get(sessionId) || 0) + 1
+    latestReconcile.set(sessionId, request)
     try {
       const fetched = normalizeSession(await canvasApi.get(sessionId))
-      mergeSavedSession(fetched)
+      // A copy read before a newer save can hold the old text of an answer that has finished since.
+      const isLatest = latestReconcile.get(sessionId) === request
+      if (isLatest) mergeSavedSession(fetched)
+      // A debate is saved before it runs, so an ended one that is not in the save was deleted.
+      if (endedDebateId && currentSession.value?.id === sessionId && !fetched.debates.some(d => d.id === endedDebateId)) {
+        currentSession.value.debates = currentSession.value.debates.filter(d => d.id !== endedDebateId)
+      }
+      if (isLatest) updateSessionRow(fetched)
     } catch (err) {
       console.error('Failed to reconcile canvas session after save:', err)
     }
@@ -353,79 +319,38 @@ export const useCanvasStore = defineStore('canvas', () => {
   const promptTiles = computed(() => currentSession.value?.prompt_tiles || [])
   const debates = computed(() => currentSession.value?.debates || [])
   const hasSession = computed(() => currentSession.value !== null)
-  const isStreaming = computed(() => streamingModels.value.size > 0)
-
-  const modelsByProvider = computed(() => {
-    const groups = {}
-    for (const model of availableModels.value) {
-      const provider = model.provider || 'Other'
-      if (!groups[provider]) groups[provider] = []
-      groups[provider].push(model)
-    }
-    return groups
-  })
-
-  // Computed edges for mind-map visualization
-  const tileEdges = computed(() => {
-    if (!currentSession.value) return []
-    return currentSession.value.prompt_tiles
-      .filter(t => t.parent_tile_id)
-      .map(t => ({
-        source_tile_id: t.parent_tile_id,
-        target_tile_id: t.id,
-        source_model_id: t.parent_model_id,
-        type: 'prompt'
-      }))
-  })
-
-  // Computed edges for debates (from source tiles to debate)
-  const debateEdges = computed(() => {
-    if (!currentSession.value) return []
-    const edges = []
-    for (const debate of currentSession.value.debates || []) {
-      for (const sourceTileId of debate.source_tile_ids || []) {
-        edges.push({
-          source_tile_id: sourceTileId,
-          target_id: debate.id,
-          target_type: 'debate',
-          type: 'debate'
-        })
-      }
-    }
-    return edges
-  })
 
   // Actions
   async function loadSessions() {
     loading.value = true
-    error.value = null
     try {
       sessions.value = await canvasApi.list()
-    } catch (err) {
-      error.value = err.message || 'Failed to load sessions'
-      console.error('Failed to load canvas sessions:', err)
     } finally {
       loading.value = false
     }
   }
 
   async function loadSession(sessionId) {
+    const request = ++latestSessionLoad
     loading.value = true
-    error.value = null
+    sessionLoadFailed.value = false
     try {
-      currentSession.value = normalizeSession(await canvasApi.get(sessionId))
+      const session = normalizeSession(await canvasApi.get(sessionId))
+      if (request === latestSessionLoad) currentSession.value = session
     } catch (err) {
-      error.value = err.message || 'Failed to load session'
       console.error('Failed to load canvas session:', err)
+      if (request !== latestSessionLoad) return
+      sessionLoadFailed.value = true
+      if (currentSession.value?.id !== sessionId) currentSession.value = null
     } finally {
-      loading.value = false
+      if (request === latestSessionLoad) loading.value = false
     }
   }
 
   async function createSession(data = {}) {
     return run(async () => {
       const session = normalizeSession(await canvasApi.create(data))
-      sessions.value.unshift(session)
+      sessions.value.unshift({ ...session, tile_count: 0 })
       currentSession.value = session
       return session
     })
@@ -440,20 +365,13 @@ export const useCanvasStore = defineStore('canvas', () => {
         currentSession.value = null
       }
     } catch (err) {
-      error.value = err.message || 'Failed to delete session'
       console.error('Failed to delete canvas session:', err)
       throw err
     }
   }
 
   async function loadModels() {
-    error.value = null
-    try {
-      availableModels.value = await canvasApi.getModels()
-    } catch (err) {
-      error.value = err.message || 'Failed to load models'
-      console.error('Failed to load models:', err)
-    }
+    availableModels.value = await canvasApi.getModels()
   }
 
   // Helper to set up Tauri event listener for canvas-stream events
@@ -471,6 +389,9 @@ export const useCanvasStore = defineStore('canvas', () => {
       if (data.type === 'debate_recap_updated') {
         applyDebateRecapUpdate(data)
       }
+      if (data.type === 'context_notes') {
+        applyContextNotes(data)
+      }
 
       const handler = handlers[data.type]
       if (handler) handler(data)
@@ -478,14 +399,39 @@ export const useCanvasStore = defineStore('canvas', () => {
     return unlisten
   }
 
-  async function sendPrompt(
+  // Free space for a new prompt: under the answer it branches from, or under everything.
+  // The block matches streaming.rs: a 400x300 prompt, then 280 wide answers 80 to its
+  // right, one every 300 down.
+  function placeNewTile(parentPosition, answerCount) {
+    const { prompt_tiles: tiles, debates: sessionDebates } = currentSession.value
+    const taken = [...tiles, ...tiles.flatMap(tile => Object.values(tile.responses)), ...(sessionDebates || [])]
+      .map(node => node.position)
+      .filter(Boolean)
+    const bottom = position => position.y + (position.height || 200)
+
+    if (!parentPosition) {
+      if (taken.length === 0) return undefined
+      return { x: 0, y: Math.max(...taken.map(bottom)) + 200, width: 400, height: 300 }
+    }
+
+    const x = parentPosition.x
+    let y = bottom(parentPosition) + 80
+    const isInTheWay = position =>
+      position.x < x + 760 && position.x + (position.width || 280) > x &&
+      position.y < y + answerCount * 300 && bottom(position) > y
+    let blocker
+    while ((blocker = taken.find(isInTheWay))) y = bottom(blocker) + 80
+    return { x, y, width: 400, height: 300 }
+  }
+
+  async function sendPrompt({
     prompt,
     models,
     systemPrompt = null,
     temperature = 0.7,
-    _maxTokens = null,
     parentTileId = null,
     parentModelId = null,
+    parentDebateId = null,
     contextMode = 'none',
     twinAnswerMode = 'simulation',
     webSearch = false,
@@ -494,36 +440,23 @@ export const useCanvasStore = defineStore('canvas', () => {
     decisionMetadata = null,
     reasoningEffort = 'none',
     twinLlmProvider = null,
-    parentDebateId = null
-  ) {
+    onAccepted = null
+  }) {
     if (!currentSession.value) {
       throw new Error('No active session')
     }
 
     const sessionId = currentSession.value.id
-    error.value = null
 
-    // Calculate position for new tile when branching from a parent response
-    let position = undefined
-    if (parentTileId && parentModelId) {
-      const parentTile = currentSession.value.prompt_tiles.find(t => t.id === parentTileId)
-      if (parentTile && parentTile.responses[parentModelId]) {
-        const parentPos = parentTile.responses[parentModelId].position
-        position = {
-          x: parentPos.x,
-          y: parentPos.y + (parentPos.height || 200) + 80,
-          width: 400,
-          height: 300
-        }
-      }
-    }
+    const parentTile = currentSession.value.prompt_tiles.find(t => t.id === parentTileId)
+    const position = placeNewTile(parentTile?.responses[parentModelId]?.position, models.length)
 
     // This operation's own tile id — the ONLY reliable source is the invoke() return
     // value below (a direct 1:1 RPC response), because tile_created is a broadcast
     // event: every concurrent sendPrompt/addModelToTile/regenerateResponse call shares
     // the same listener stream, so a second operation's tile_created can arrive on
     // this operation's listener too. Until we know our own tile id, any tile-scoped
-    // event (chunk/complete/error/context_notes) is buffered rather than guessed at,
+    // event (chunk/complete/error) is buffered rather than guessed at,
     // then replayed and filtered once the real id is known — this covers events that
     // arrive (as they do in production, since invoke() and events are separate
     // channels) before the invoke() promise itself resolves.
@@ -533,6 +466,8 @@ export const useCanvasStore = defineStore('canvas', () => {
     // events emitted for another window's operations never reach this listener.
     let ownTileId = null
     const pendingEvents = []
+    // Tile id to its models: the backend may answer with others than we asked for.
+    const createdModels = {}
     const tracker = createStreamingTracker()
 
     try {
@@ -550,7 +485,6 @@ export const useCanvasStore = defineStore('canvas', () => {
         parent_debate_id: parentDebateId,
         context_mode: contextMode,
         twin_answer_mode: twinAnswerMode,
-        twin_context_policy: contextMode === 'twin' ? 'approved_plus_relevant_candidates' : null,
         twin_llm_provider: twinLlmProvider,
         decision_metadata: decisionMetadata,
         reasoning_effort: normalizeReasoningEffort(reasoningEffort),
@@ -559,12 +493,6 @@ export const useCanvasStore = defineStore('canvas', () => {
         web_search_max_results: webSearchMaxResults
       }
 
-      const applyContextNotes = (data) => {
-        if (currentSession.value) {
-          const tile = currentSession.value.prompt_tiles.find(t => t.id === data.tile_id)
-          if (tile) tile.context_notes = data.notes || []
-        }
-      }
       const applyChunk = (data) => {
         modelContent[data.model_id] = (modelContent[data.model_id] || '') + data.chunk
         updateTileResponseLocal(data.tile_id, data.model_id, modelContent[data.model_id], 'streaming')
@@ -574,14 +502,15 @@ export const useCanvasStore = defineStore('canvas', () => {
         tracker.clear(`${ownTileId}:${data.model_id}`)
       }
       const applyError = (data) => {
-        updateTileResponseLocal(data.tile_id, data.model_id, '', 'error', data.error)
+        updateTileResponseLocal(data.tile_id, data.model_id, modelContent[data.model_id], 'error', data.error)
         tracker.clear(`${ownTileId}:${data.model_id}`)
       }
-      const scopedAppliers = { context_notes: applyContextNotes, chunk: applyChunk, complete: applyComplete, error: applyError }
+      const scopedAppliers = { chunk: applyChunk, complete: applyComplete, error: applyError }
 
       // Set up event listener BEFORE calling invoke
       const unlisten = await setupTauriStreamListener(sessionId, {
         tile_created: (data) => {
+          if (data.tile) createdModels[data.tile.id] = Object.keys(data.tile.responses)
           // Safe for every concurrent listener: push-if-absent dedupes the tile so N
           // concurrent operations broadcasting to each other's listeners still result
           // in exactly one push per tile, regardless of which operation it belongs to.
@@ -590,12 +519,8 @@ export const useCanvasStore = defineStore('canvas', () => {
           if (data.tile) {
             const exists = currentSession.value.prompt_tiles.some(t => t.id === data.tile.id)
             if (!exists) currentSession.value.prompt_tiles.push(data.tile)
+            updateSessionRow(currentSession.value)
           }
-        },
-        context_notes: (data) => {
-          if (ownTileId === null) { pendingEvents.push(['context_notes', data]); return }
-          if (data.tile_id !== ownTileId) return
-          applyContextNotes(data)
         },
         chunk: (data) => {
           if (ownTileId === null) { pendingEvents.push(['chunk', data]); return }
@@ -621,7 +546,9 @@ export const useCanvasStore = defineStore('canvas', () => {
         // invoke returns tile_id immediately; streaming happens via events
         const tileId = await canvasApi.sendPrompt(sessionId, request)
         ownTileId = tileId
-        models.forEach(m => tracker.mark(`${tileId}:${m}`))
+        const answering = createdModels[tileId] || models
+        answering.forEach(m => tracker.mark(`${tileId}:${m}`))
+        onAccepted?.()
 
         // Replay anything buffered while we didn't yet know our own tile id, dropping
         // events that turned out to belong to a different concurrent operation.
@@ -629,13 +556,12 @@ export const useCanvasStore = defineStore('canvas', () => {
           if (data.tile_id === ownTileId) scopedAppliers[type](data)
         })
 
-        await waitForModelsComplete(models.map(m => `${tileId}:${m}`))
+        await waitUntil(() => !answering.some(m => streamingModels.value.has(`${tileId}:${m}`)))
         return tileId
       } finally {
         unlisten()
       }
     } catch (err) {
-      error.value = err.message || 'Failed to send prompt'
       console.error('Failed to send prompt:', err)
       throw err
     } finally {
@@ -643,33 +569,19 @@ export const useCanvasStore = defineStore('canvas', () => {
     }
   }
 
-  // Poll until isDone() or until no activity was seen on any of `keys` for idleMs.
-  // Idle (not total-duration) timeout: long reasoning/web-search runs keep streaming
-  // chunks well past any fixed total budget and must not be cut off mid-answer.
-  function waitUntilDoneOrIdle(isDone, keys, idleMs = STREAM_IDLE_TIMEOUT_MS) {
+  // No timer: the backend limits how long a model may stay silent, and its last event
+  // (complete, error or debate_complete) comes after the save.
+  function waitUntil(isDone) {
     return new Promise((resolve) => {
-      const start = Date.now()
       const check = () => {
-        const lastActivity = Math.max(start, ...keys.map(k => streamActivity.get(k) || 0))
-        if (isDone() || Date.now() - lastActivity > idleMs) {
-          keys.forEach(k => streamActivity.delete(k))
-          resolve()
-        } else {
-          setTimeout(check, 100)
-        }
+        if (isDone()) resolve()
+        else setTimeout(check, 100)
       }
       check()
     })
   }
 
-  // Wait for all streaming keys to complete (or go idle). `keys` are the composite
-  // `${tileId}:${modelId}` streaming-state keys owned by the calling operation.
-  function waitForModelsComplete(keys, idleMs = STREAM_IDLE_TIMEOUT_MS) {
-    return waitUntilDoneOrIdle(() => !keys.some(k => streamingModels.value.has(k)), keys, idleMs)
-  }
-
   function updateTileResponseLocal(tileId, modelId, content, status, errorMessage = null, costUsd) {
-    streamActivity.set(`${tileId}:${modelId}`, Date.now())
     if (!currentSession.value) return
 
     const tile = currentSession.value.prompt_tiles.find(t => t.id === tileId)
@@ -677,10 +589,7 @@ export const useCanvasStore = defineStore('canvas', () => {
       tile.responses[modelId].content = content
       tile.responses[modelId].status = status
       tile.responses[modelId].error = status === 'error'
-        ? (errorMessage || content || 'Error occurred')
-        : null
-      tile.responses[modelId].error_message = status === 'error'
-        ? (errorMessage || content || 'Error occurred')
+        ? (errorMessage || 'Error occurred')
         : null
       if (costUsd !== undefined) tile.responses[modelId].cost_usd = costUsd
     }
@@ -829,10 +738,28 @@ export const useCanvasStore = defineStore('canvas', () => {
     }
   }
 
+  // Same rule as the backend: a branch memory goes away with its tile or response,
+  // and with the answer it was built from.
+  function pruneBranchMemories(removedTileIds, removedKey = null) {
+    return Object.fromEntries(
+      Object.entries(currentSession.value.branch_memories || {}).filter(
+        ([key]) => key !== removedKey && !removedTileIds.has(key.split('::')[0])
+      )
+    )
+  }
+
   async function deleteTile(tileId) {
     if (!currentSession.value) return
 
-    const previousSession = structuredClone(toRaw(currentSession.value))
+    const sessionId = currentSession.value.id
+    try {
+      await canvasApi.deleteTile(sessionId, tileId)
+    } catch (err) {
+      console.error('Failed to delete tile:', err)
+      throw err
+    }
+    if (currentSession.value?.id !== sessionId) return
+
     const tileIdsToRemove = collectDescendantTileIds(tileId)
 
     if (currentSession.value.prompt_tiles.some(tile => tile.id === tileId)) {
@@ -845,25 +772,25 @@ export const useCanvasStore = defineStore('canvas', () => {
     currentSession.value.debates = pruneDependentDebates(tileIdsToRemove).filter(
       debate => debate.id !== tileId
     )
-
-    // Persist to backend
-    try {
-      await canvasApi.deleteTile(currentSession.value.id, tileId)
-    } catch (err) {
-      console.error('Failed to delete tile:', err)
-      currentSession.value = previousSession
-      throw err
-    }
+    currentSession.value.branch_memories = pruneBranchMemories(tileIdsToRemove)
+    updateSessionRow(currentSession.value)
   }
 
   async function deleteResponse(tileId, modelId) {
     if (!currentSession.value) return
 
-    // Find the tile
+    const sessionId = currentSession.value.id
+    try {
+      await canvasApi.deleteResponse(sessionId, tileId, modelId)
+    } catch (err) {
+      console.error('Failed to delete response:', err)
+      throw err
+    }
+    if (currentSession.value?.id !== sessionId) return
+
     const tile = currentSession.value.prompt_tiles.find(t => t.id === tileId)
     if (!tile) return
 
-    const previousSession = structuredClone(toRaw(currentSession.value))
     const tileIdsToRemove = collectDescendantTileIds(tileId, modelId)
 
     delete tile.responses[modelId]
@@ -872,24 +799,14 @@ export const useCanvasStore = defineStore('canvas', () => {
       promptTile => !tileIdsToRemove.has(promptTile.id)
     )
     currentSession.value.debates = pruneDependentDebates(tileIdsToRemove, { tileId, modelId })
-
-    try {
-      await canvasApi.deleteResponse(currentSession.value.id, tileId, modelId)
-    } catch (err) {
-      console.error('Failed to delete response:', err)
-      currentSession.value = previousSession
-      throw err
-    }
+    currentSession.value.branch_memories = pruneBranchMemories(tileIdsToRemove, branchMemoryKey(tileId, modelId))
   }
 
-  async function updateViewport(viewport) {
-    if (!currentSession.value) return
+  // Takes the session id because currentSession can already be the next session.
+  async function updateViewport(sessionId, viewport) {
+    if (currentSession.value?.id === sessionId) currentSession.value.viewport = viewport
 
-    currentSession.value.viewport = viewport
-
-    // Debounce viewport persistence (fires on every zoom/pan frame)
-    const sessionId = currentSession.value.id
-    _debouncedPersist('viewport', async () => {
+    _debouncedPersist(`viewport:${sessionId}`, async () => {
       try {
         await canvasApi.updateViewport(sessionId, viewport)
       } catch (err) {
@@ -909,7 +826,6 @@ export const useCanvasStore = defineStore('canvas', () => {
       },
       // Turn-taking debates: one speaker holds the floor at a time.
       debate_turn_start: (data) => {
-        streamActivity.set(`debate:${data.debate_id}`, Date.now())
         tracker.mark(data.model_id)
         const state = debateStreamingContent.value[data.debate_id]
         if (state && state.currentRound === data.round_number) {
@@ -919,7 +835,6 @@ export const useCanvasStore = defineStore('canvas', () => {
         }
       },
       debate_moderating: (data) => {
-        streamActivity.set(`debate:${data.debate_id}`, Date.now())
         const state = debateStreamingContent.value[data.debate_id]
         if (state) {
           state.moderating = true
@@ -935,7 +850,6 @@ export const useCanvasStore = defineStore('canvas', () => {
         }
       },
       debate_updated: (data) => {
-        streamActivity.set(`debate:${data.debate_id}`, Date.now())
         applyDebateUpdate(data.debate)
         const state = debateStreamingContent.value[data.debate_id]
         if (state) {
@@ -948,7 +862,6 @@ export const useCanvasStore = defineStore('canvas', () => {
         }
       },
       debate_chunk: (data) => {
-        streamActivity.set(`debate:${data.debate_id}`, Date.now())
         const state = debateStreamingContent.value[data.debate_id]
         if (state && state.currentRound === data.round_number) {
           state.models[data.model_id] = (state.models[data.model_id] || '') + data.chunk
@@ -971,20 +884,18 @@ export const useCanvasStore = defineStore('canvas', () => {
           })
         }
         delete debateStreamingContent.value[data.debate_id]
-        // Don't yank the user back to a session they navigated away from.
-        if (currentSession.value?.id === sessionId) await loadSession(sessionId)
+        await reconcileSessionSaved(sessionId, data.debate_id)
         onDone()
       }
     }
   }
 
-  async function startDebate(tileIds, participatingModels, mode = 'auto', maxRounds = DEFAULT_DEBATE_MAX_ROUNDS) {
+  async function startDebate(tileIds, participatingModels, maxRounds = DEFAULT_DEBATE_MAX_ROUNDS) {
     if (!currentSession.value) {
       throw new Error('No active session')
     }
 
     const sessionId = currentSession.value.id
-    error.value = null
 
     // Same ownership rule as sendPrompt: our debate id is only known from the invoke()
     // return; debate-scoped events arriving before it are buffered, then replayed and
@@ -1002,7 +913,6 @@ export const useCanvasStore = defineStore('canvas', () => {
       const request = {
         source_tile_ids: tileIds,
         participating_models: participatingModels,
-        debate_mode: mode,
         max_rounds: maxRounds,
         reasoning_effort: reasoningEffort
       }
@@ -1051,13 +961,12 @@ export const useCanvasStore = defineStore('canvas', () => {
           if (data.debate_id === ownDebateId) own[type](data)
         })
         // Wait for debate_complete (the real end signal), not model_complete
-        await waitUntilDoneOrIdle(() => done, [`debate:${debateId}`], DEBATE_IDLE_TIMEOUT_MS)
+        await waitUntil(() => done)
         return debateId
       } finally {
         unlisten()
       }
     } catch (err) {
-      error.value = err.message || 'Failed to start debate'
       console.error('Failed to start debate:', err)
       throw err
     } finally {
@@ -1071,8 +980,7 @@ export const useCanvasStore = defineStore('canvas', () => {
     }
 
     if (!prompt || !prompt.trim()) {
-      error.value = 'Enter a prompt to continue the debate.'
-      throw new Error(error.value)
+      throw new Error('Enter a prompt to continue the debate.')
     }
 
     const sessionId = currentSession.value.id
@@ -1110,13 +1018,10 @@ export const useCanvasStore = defineStore('canvas', () => {
 
       try {
         await canvasApi.continueDebate(sessionId, debateId, request)
-        await waitUntilDoneOrIdle(() => done, [`debate:${debateId}`], DEBATE_IDLE_TIMEOUT_MS)
+        await waitUntil(() => done)
       } finally {
         unlisten()
       }
-    } catch (err) {
-      error.value = err.message || 'Failed to continue debate'
-      throw err
     } finally {
       tracker.finalize()
     }
@@ -1127,20 +1032,9 @@ export const useCanvasStore = defineStore('canvas', () => {
       throw new Error('No active session')
     }
 
-    const sessionId = currentSession.value.id
-    error.value = null
-
     try {
-      const result = await canvasApi.exportToNote(sessionId)
-
-      // Update current session with linked note
-      if (currentSession.value) {
-        currentSession.value.linked_note_id = result.note_id
-      }
-
-      return result
+      return await canvasApi.exportToNote(currentSession.value.id)
     } catch (err) {
-      error.value = err.message || 'Failed to export to note'
       console.error('Failed to export canvas to note:', err)
       throw err
     }
@@ -1158,7 +1052,6 @@ export const useCanvasStore = defineStore('canvas', () => {
     }
 
     const sessionId = currentSession.value.id
-    error.value = null
 
     // tileId is known synchronously (an existing tile), so streaming keys can be
     // marked immediately — no need to learn ownership asynchronously like sendPrompt.
@@ -1174,7 +1067,7 @@ export const useCanvasStore = defineStore('canvas', () => {
       const unlisten = await setupTauriStreamListener(sessionId, {
         models_added: (data) => {
           if (data.tile_id !== tileId) return
-          const targetTile = currentSession.value.prompt_tiles.find(t => t.id === data.tile_id)
+          const targetTile = currentSession.value?.prompt_tiles.find(t => t.id === data.tile_id)
           if (targetTile) {
             for (const [modelId, response] of Object.entries(data.responses)) {
               targetTile.responses[modelId] = response
@@ -1193,7 +1086,7 @@ export const useCanvasStore = defineStore('canvas', () => {
         },
         error: (data) => {
           if (data.tile_id !== tileId || !newModelIds.includes(data.model_id)) return
-          updateTileResponseLocal(tileId, data.model_id, '', 'error', data.error)
+          updateTileResponseLocal(tileId, data.model_id, modelContent[data.model_id], 'error', data.error)
           tracker.clear(`${tileId}:${data.model_id}`)
         },
         session_saved: async () => {
@@ -1203,12 +1096,11 @@ export const useCanvasStore = defineStore('canvas', () => {
 
       try {
         await canvasApi.addModelsToTile(sessionId, tileId, request)
-        await waitForModelsComplete(newModelIds.map(m => `${tileId}:${m}`))
+        await waitUntil(() => !newModelIds.some(m => streamingModels.value.has(`${tileId}:${m}`)))
       } finally {
         unlisten()
       }
     } catch (err) {
-      error.value = err.message || 'Failed to add models'
       console.error('Failed to add models to tile:', err)
       throw err
     } finally {
@@ -1228,7 +1120,6 @@ export const useCanvasStore = defineStore('canvas', () => {
     }
 
     const sessionId = currentSession.value.id
-    error.value = null
 
     // tileId is known synchronously (an existing tile), so the streaming key can be
     // marked immediately.
@@ -1236,11 +1127,12 @@ export const useCanvasStore = defineStore('canvas', () => {
     const tracker = createStreamingTracker()
     tracker.mark(streamingKey)
 
-    // Clear existing content
+    const { content: oldContent, status: oldStatus, error: oldError, cost_usd: oldCost } = tile.responses[modelId]
     updateTileResponseLocal(tileId, modelId, '', 'streaming')
 
     try {
       let content = ''
+      let failure = null
 
       const unlisten = await setupTauriStreamListener(sessionId, {
         chunk: (data) => {
@@ -1251,11 +1143,16 @@ export const useCanvasStore = defineStore('canvas', () => {
         complete: (data) => {
           if (data.tile_id !== tileId || data.model_id !== modelId) return
           updateTileResponseLocal(tileId, modelId, content, 'completed', null, data.cost_usd)
+          if (currentSession.value?.id === sessionId) {
+            currentSession.value.branch_memories = pruneBranchMemories(
+              collectDescendantTileIds(tileId, modelId), branchMemoryKey(tileId, modelId)
+            )
+          }
           tracker.clear(streamingKey)
         },
         error: (data) => {
           if (data.tile_id !== tileId || data.model_id !== modelId) return
-          updateTileResponseLocal(tileId, modelId, '', 'error', data.error)
+          failure = new Error(data.error)
           tracker.clear(streamingKey)
         },
         session_saved: async () => {
@@ -1265,12 +1162,13 @@ export const useCanvasStore = defineStore('canvas', () => {
 
       try {
         await canvasApi.regenerateResponse(sessionId, tileId, modelId)
-        await waitForModelsComplete([streamingKey])
+        await waitUntil(() => !streamingModels.value.has(streamingKey))
+        if (failure) throw failure
       } finally {
         unlisten()
       }
     } catch (err) {
-      error.value = err.message || 'Failed to regenerate response'
+      updateTileResponseLocal(tileId, modelId, oldContent, oldStatus, oldError, oldCost)
       console.error('Failed to regenerate response:', err)
       throw err
     } finally {
@@ -1278,85 +1176,12 @@ export const useCanvasStore = defineStore('canvas', () => {
     }
   }
 
-  function clearError() {
-    error.value = null
-  }
-
-  function clearSession() {
-    currentSession.value = null
-  }
-
-  function reset() {
-    sessions.value = []
-    currentSession.value = null
-    availableModels.value = []
-    loading.value = false
-    error.value = null
-    clearStreaming()
-    debateStreamingContent.value = {}
-  }
-
   // Update pinned note IDs for the current session
   async function updatePinnedNotes(noteIds) {
     if (!currentSession.value) return
     const sessionId = currentSession.value.id
-    currentSession.value.pinned_note_ids = noteIds
-    try {
-      await canvasApi.update(sessionId, { pinned_note_ids: noteIds })
-    } catch (err) {
-      console.error('Failed to update pinned notes:', err)
-    }
-  }
-
-  // Branching helper - get parent response content for context
-  function getParentResponseContent(parentTileId, parentModelId) {
-    if (!currentSession.value || !parentTileId) return null
-    const tile = currentSession.value.prompt_tiles.find(t => t.id === parentTileId)
-    if (!tile) return null
-
-    const response = tile.responses[parentModelId]
-    return {
-      prompt: tile.prompt,
-      model: parentModelId,
-      content: response?.content || ''
-    }
-  }
-
-  // Branch from a specific model response
-  async function branchFromResponse(
-    parentTileId,
-    parentModelId,
-    newPrompt,
-    models,
-    systemPrompt = null,
-    temperature = 0.7,
-    maxTokens = null,
-    contextMode = 'none',
-    twinAnswerMode = 'simulation',
-    webSearch = false,
-    webSearchMaxResults = DEFAULT_WEB_SEARCH_MAX_RESULTS,
-    promptType = 'standard',
-    decisionMetadata = null,
-    reasoningEffort = 'none',
-    twinLlmProvider = null
-  ) {
-    return sendPrompt(
-      newPrompt,
-      models,
-      systemPrompt,
-      temperature,
-      maxTokens,
-      parentTileId,
-      parentModelId,
-      contextMode,
-      twinAnswerMode,
-      webSearch,
-      webSearchMaxResults,
-      promptType,
-      decisionMetadata,
-      reasoningEffort,
-      twinLlmProvider
-    )
+    await canvasApi.update(sessionId, { pinned_note_ids: noteIds })
+    if (currentSession.value?.id === sessionId) currentSession.value.pinned_note_ids = noteIds
   }
 
   async function thinkHarderFromResponse(parentTileId, parentModelId, options = {}) {
@@ -1368,22 +1193,19 @@ export const useCanvasStore = defineStore('canvas', () => {
     const parentTile = currentSession.value?.prompt_tiles.find(tile => tile.id === parentTileId)
     const reasoningEffort = maxReasoningEffort([parentTile?.reasoning_effort, 'high'])
 
-    return branchFromResponse(
+    return sendPrompt({
+      prompt: THINK_HARDER_PROMPT,
+      models: [parentModelId],
+      systemPrompt: THINK_HARDER_SYSTEM_PROMPT,
+      temperature: 0.3,
       parentTileId,
       parentModelId,
-      THINK_HARDER_PROMPT,
-      [parentModelId],
-      THINK_HARDER_SYSTEM_PROMPT,
-      0.3,
-      null,
-      'full_history',
-      'advisor',
+      contextMode: 'full_history',
+      twinAnswerMode: 'advisor',
       webSearch,
       webSearchMaxResults,
-      'standard',
-      null,
       reasoningEffort
-    )
+    })
   }
 
   async function recordCanvasFeedback(request) {
@@ -1444,63 +1266,19 @@ export const useCanvasStore = defineStore('canvas', () => {
     return twinApi.exportData(request)
   }
 
-  async function listMemoryDigest() {
-    return twinApi.listMemoryDigest()
-  }
-
-  async function reviewMemoryDigestItem(id, action, rationale = null) {
-    return twinApi.reviewMemoryDigestItem(id, { action, rationale })
-  }
-
-  async function listDecisionEpisodes() {
-    return twinApi.listDecisionEpisodes()
-  }
-
-  async function updateDecisionOutcome(id, update) {
-    return twinApi.updateDecisionOutcome(id, update)
-  }
-
-  async function getDecisionMirrorConfig() {
-    return twinApi.getDecisionMirrorConfig()
-  }
-
-  async function updateDecisionMirrorConfig(update) {
-    return twinApi.updateDecisionMirrorConfig(update)
-  }
-
-  async function resetDecisionMirrorConfig() {
-    return twinApi.resetDecisionMirrorConfig()
-  }
-
-  function isTwinWorkspaceTutorialDismissed() {
-    return localStorage.getItem('grafyn.twinWorkspaceTutorial.dismissed') === 'true'
-  }
-
-  function setTwinWorkspaceTutorialDismissed(dismissed) {
-    localStorage.setItem(
-      'grafyn.twinWorkspaceTutorial.dismissed',
-      dismissed ? 'true' : 'false'
-    )
-  }
-
   return {
     // State
     sessions,
     currentSession,
     availableModels,
     loading,
-    error,
+    sessionLoadFailed,
     streamingModels,
     debateStreamingContent,
-    toolbarMemory,
     // Getters
     promptTiles,
     debates,
     hasSession,
-    isStreaming,
-    modelsByProvider,
-    tileEdges,
-    debateEdges,
     // Actions
     loadSessions,
     loadSession,
@@ -1508,7 +1286,6 @@ export const useCanvasStore = defineStore('canvas', () => {
     deleteSession,
     loadModels,
     applyWorkingMemoryUpdate,
-    setToolbarBranchKey,
     sendPrompt,
     updateTilePosition,
     updateLLMNodePosition,
@@ -1520,29 +1297,14 @@ export const useCanvasStore = defineStore('canvas', () => {
     continueDebate,
     recordDebateVerdict,
     saveAsNote,
-    clearError,
-    clearSession,
-    reset,
-    getParentResponseContent,
-    branchFromResponse,
     thinkHarderFromResponse,
     addModelToTile,
     regenerateResponse,
     updatePinnedNotes,
-    recordCanvasFeedback,
     recordPreferenceFeedback,
     recordSelectionRanking,
     recordCorrectionFeedback,
     captureInsight,
-    exportTwinData,
-    listMemoryDigest,
-    reviewMemoryDigestItem,
-    listDecisionEpisodes,
-    updateDecisionOutcome,
-    getDecisionMirrorConfig,
-    updateDecisionMirrorConfig,
-    resetDecisionMirrorConfig,
-    isTwinWorkspaceTutorialDismissed,
-    setTwinWorkspaceTutorialDismissed
+    exportTwinData
   }
 })

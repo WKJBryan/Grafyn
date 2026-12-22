@@ -22,18 +22,12 @@
       <div class="backlinks-list">
         <div
           v-for="backlink in backlinks"
-          :key="backlink.note_id"
+          :key="backlink.id"
           class="backlink-item card card-hover"
-          @click="$emit('navigate', backlink.note_id)"
+          @click="$emit('navigate', backlink.id)"
         >
           <div class="backlink-title">
             {{ backlink.title }}
-          </div>
-          <div
-            v-if="backlink.context"
-            class="backlink-context"
-          >
-            {{ backlink.context }}
           </div>
         </div>
       </div>
@@ -57,15 +51,17 @@ const backlinks = ref([])
 const loading = ref(false)
 
 async function loadBacklinks() {
-  if (!props.noteId) return
+  const noteId = props.noteId
+  if (!noteId) return
   loading.value = true
   try {
-    backlinks.value = await graphApi.backlinks(props.noteId)
+    const links = await graphApi.backlinks(noteId)
+    if (noteId === props.noteId) backlinks.value = links
   } catch (error) {
     console.error('Failed to load backlinks:', error)
-    backlinks.value = []
+    if (noteId === props.noteId) backlinks.value = []
   } finally {
-    loading.value = false
+    if (noteId === props.noteId) loading.value = false
   }
 }
 
@@ -109,16 +105,5 @@ watch(() => props.noteId, () => loadBacklinks())
   font-weight: 500;
   color: var(--text-primary);
   margin-bottom: var(--spacing-xs);
-}
-
-.backlink-context {
-  font-size: 0.75rem;
-  color: var(--text-secondary);
-  line-height: 1.4;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
 }
 </style>

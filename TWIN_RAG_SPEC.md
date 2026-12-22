@@ -13,8 +13,8 @@ Stage 1 already captures explicit and passive evidence:
 - Canvas feedback: accept, reject, correction, ranking, and captured insight.
 - Canvas behavior: branching, model comparison, debate, regeneration, note export, and think-harder flows.
 - Notes behavior: note creation/update and canonical promotion.
-- Inferred user records: `fact`, `preference`, and `reasoning_pattern`.
-- Review states: `auto_promoted`, `candidate`, `endorsed`, `rejected`, `private`, and `no_train`.
+- User records from feedback and interview notes: `fact`, `preference`, and `reasoning_pattern`. Canvas and notes behavior is stored as trace events; no record is made from it.
+- Review states: `candidate`, `endorsed`, `rejected`, `private`, and `no_train`.
 
 Approved and candidate records are stored separately from rejected records during export. Rejected records are negative evidence for future pipelines, not live personalization context.
 
@@ -27,9 +27,9 @@ Context assembly:
 - Require Twin Identity name and role/context before Simulation mode can run.
 - Inject Twin Identity before Constitution so the model has a first-person operating identity before it receives priors and evidence.
 - Retrieve relevant vault notes/chunks through Grafyn's existing retrieval service.
-- Include approved twin records: `endorsed` and `auto_promoted`.
+- Include approved twin records: `endorsed` only. Records that older versions approved by themselves (`auto_promoted`) load as `candidate`. The fixed sentences older versions wrote (`local-signal-v1`) are left out of prompts, review and the exported records unless the user endorsed them; their files stay on disk, and old reflection cards and predictions still quote them. A Constitution item copied only from such left-out sentences is left out too, also an Active one, unless the user reviewed the item itself.
 - Include candidate records only when locally relevant to the prompt.
-- Exclude `rejected`, `private`, and `no_train` records from live answer context.
+- Exclude `rejected`, `private`, and `no_train` records from live answer context, together with every Constitution item and action gap copied from them. Marking such a copy `private` or `no_train` hides its source record too, until the copy is taken out of that state.
 - Store used note ids and twin record ids on the prompt tile and trace event.
 
 The model receives a system prompt with separated sections:

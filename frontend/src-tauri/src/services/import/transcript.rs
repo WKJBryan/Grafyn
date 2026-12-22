@@ -1,46 +1,36 @@
 use crate::models::import::{ConversationMetadata, ParsedConversation, ParsedMessage};
-use anyhow::Result;
 use chrono::Utc;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-#[derive(Debug, Clone)]
 struct TranscriptTurn {
-    role: String,
-    speaker: String,
+    role: &'static str,
+    speaker: Option<String>,
     content: String,
 }
 
-pub fn can_parse(content: &str) -> bool {
-    parse_turns(content).is_some_and(|turns| {
-        let has_interviewer = turns.iter().any(|turn| turn.role == "user");
-        let has_interviewee = turns.iter().any(|turn| turn.role == "interviewee");
-        has_interviewer && has_interviewee
-    })
-}
-
-pub fn parse(content: &str) -> Result<Vec<ParsedConversation>> {
-    let turns = parse_turns(content).ok_or_else(|| {
-        anyhow::anyhow!(
-            "Transcript import requires clear speaker labels such as 'Interviewer:' and 'Participant:'"
-        )
-    })?;
+/// Returns `None` when the text is not a labeled transcript.
+pub fn parse(content: &str) -> Option<ParsedConversation> {
+    let turns = parse_turns(content);
+    if !is_transcript(&turns) {
+        return None;
+    }
     let messages = turns
-        .iter()
+        .into_iter()
         .enumerate()
         .map(|(index, turn)| ParsedMessage {
             index,
-            role: turn.role.clone(),
-            content: turn.content.clone(),
+            role: turn.role.to_string(),
+            content: turn.content,
             timestamp: None,
-            model: Some(turn.speaker.clone()),
+            model: turn.speaker,
         })
         .collect::<Vec<_>>();
     let title = infer_title(content).unwrap_or_else(|| "Interview Transcript".to_string());
     let id = stable_transcript_id(content);
     let message_count = messages.len();
 
-    Ok(vec![ParsedConversation {
+    Some(ParsedConversation {
         id,
         title,
         platform: "interview".to_string(),
@@ -53,82 +43,68 @@ pub fn parse(content: &str) -> Result<Vec<ParsedConversation>> {
             model_info: vec!["labeled transcript".to_string()],
         },
         suggested_tags: vec!["interview".to_string(), "evidence".to_string()],
-    }])
+    })
 }
 
-fn parse_turns(content: &str) -> Option<Vec<TranscriptTurn>> {
-    let mut turns: Vec<TranscriptTurn> = Vec::new();
-    let mut current_speaker: Option<String> = None;
-    let mut current_role: Option<String> = None;
-    let mut current_content = String::new();
+/// "User:" and "Customer:" also open lines in ordinary documents, so those
+/// labels need a named interviewer or two full exchanges beside them.
+fn is_transcript(turns: &[TranscriptTurn]) -> bool {
+    let has_interviewee = turns.iter().any(|turn| turn.role == "interviewee");
+    let has_named_interviewer = turns.iter().any(|turn| {
+        turn.role == "user"
+            && turn.speaker.as_deref().is_some_and(|speaker| {
+                !speaker.eq_ignore_ascii_case("user") && !speaker.eq_ignore_ascii_case("me")
+            })
+    });
+    let exchanges = turns
+        .windows(2)
+        .filter(|pair| pair[0].role == "user" && pair[1].role == "interviewee")
+        .count();
+    has_interviewee && (has_named_interviewer || exchanges >= 2)
+}
+
+/// Text before the first speaker label becomes a leading "system" turn.
+fn parse_turns(content: &str) -> Vec<TranscriptTurn> {
+    let mut turns = Vec::new();
+    let mut current = TranscriptTurn {
+        role: "system",
+        speaker: None,
+        content: String::new(),
+    };
 
     for raw_line in content.lines() {
         let line = raw_line.trim();
+        if let Some((speaker, body)) = split_speaker_line(line) {
+            turns.push(std::mem::replace(
+                &mut current,
+                TranscriptTurn {
+                    role: role_for_speaker(speaker),
+                    speaker: Some(speaker.to_string()),
+                    content: body.trim().to_string(),
+                },
+            ));
+            continue;
+        }
+
+        let text = &mut current.content;
         if line.is_empty() {
-            if !current_content.is_empty() {
-                current_content.push('\n');
+            if !text.is_empty() {
+                text.push('\n');
             }
             continue;
         }
-
-        if let Some((speaker, body)) = split_speaker_line(line) {
-            flush_turn(
-                &mut turns,
-                &mut current_speaker,
-                &mut current_role,
-                &mut current_content,
-            );
-            current_speaker = Some(speaker.to_string());
-            current_role = Some(role_for_speaker(speaker));
-            current_content.push_str(body.trim());
-            continue;
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push(if current.role == "system" { '\n' } else { ' ' });
         }
-
-        if current_speaker.is_none() {
-            continue;
-        }
-        if !current_content.is_empty() && !current_content.ends_with('\n') {
-            current_content.push(' ');
-        }
-        current_content.push_str(line);
+        text.push_str(line);
     }
+    turns.push(current);
 
-    flush_turn(
-        &mut turns,
-        &mut current_speaker,
-        &mut current_role,
-        &mut current_content,
-    );
-
-    if turns.len() >= 2 {
-        Some(turns)
-    } else {
-        None
-    }
-}
-
-fn flush_turn(
-    turns: &mut Vec<TranscriptTurn>,
-    current_speaker: &mut Option<String>,
-    current_role: &mut Option<String>,
-    current_content: &mut String,
-) {
-    let Some(speaker) = current_speaker.take() else {
-        return;
-    };
-    let role = current_role
-        .take()
-        .unwrap_or_else(|| "interviewee".to_string());
-    let content = current_content.trim().to_string();
-    current_content.clear();
-    if content.is_empty() {
-        return;
-    }
-    turns.push(TranscriptTurn {
-        role,
-        speaker,
-        content,
+    turns.retain_mut(|turn| {
+        turn.content.truncate(turn.content.trim_end().len());
+        !turn.content.is_empty()
     });
+    turns
 }
 
 fn split_speaker_line(line: &str) -> Option<(&str, &str)> {
@@ -162,11 +138,11 @@ fn split_speaker_line(line: &str) -> Option<(&str, &str)> {
     }
 }
 
-fn role_for_speaker(speaker: &str) -> String {
+fn role_for_speaker(speaker: &str) -> &'static str {
     match speaker.to_lowercase().as_str() {
         "interviewer" | "interview" | "researcher" | "moderator" | "facilitator" | "me"
-        | "user" => "user".to_string(),
-        _ => "interviewee".to_string(),
+        | "user" => "user",
+        _ => "interviewee",
     }
 }
 

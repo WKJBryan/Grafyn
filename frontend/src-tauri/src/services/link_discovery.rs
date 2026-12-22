@@ -1,13 +1,13 @@
 use crate::models::link_discovery::{
     DismissLinkSuggestionResponse, LinkDiscoveryStatus, LinkSuggestionQueueEntry,
 };
-use crate::models::note::{
-    ChunkResult, DiscoverLinksResponse, Note, TopicHubCandidate, ZettelLinkCandidate,
-};
+use crate::models::note::{ChunkResult, Note, ZettelLinkCandidate};
 use crate::models::settings::UserSettings;
 use crate::services::atomic_io::write_atomic;
+use crate::services::canvas_block;
 use crate::services::retrieval::RetrievalResult;
 use crate::services::similarity::{sparse_cosine, SimilarityProvider, TfIdfProvider};
+use crate::services::words::{distinct_words, is_cjk, is_filler, pieces};
 use crate::services::yake::{self, YakeConfig, STOPWORDS};
 use chrono::{DateTime, Utc};
 use lazy_static::lazy_static;
@@ -27,6 +27,8 @@ use crate::AppState;
 const MAX_LOCAL_CANDIDATES: usize = 40;
 const DEFAULT_CHUNK_LIMIT: usize = 60;
 const PROFILE_VECTOR_TEXT_LIMIT: usize = 1600;
+/// Raise when ranking changes so suggestions cached by the old rules are rebuilt.
+const RANKING_VERSION: u32 = 1;
 
 lazy_static! {
     static ref PROPER_NOUN_RE: Regex = Regex::new(r"\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b").unwrap();
@@ -34,33 +36,6 @@ lazy_static! {
     static ref WIKILINK_RE: Regex = Regex::new(r"\[\[.+?\]\]").unwrap();
     static ref FENCED_CODE_RE: Regex = Regex::new(r"(?s)```.*?```").unwrap();
     static ref INLINE_CODE_RE: Regex = Regex::new(r"`[^`]+`").unwrap();
-}
-
-#[cfg(test)]
-lazy_static! {
-    static ref JSON_ARRAY_RE: Regex = Regex::new(r"(?s)\[.*\]").unwrap();
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DiscoverMode {
-    Manual,
-    Algorithm,
-    Llm,
-}
-
-impl DiscoverMode {
-    pub fn parse(mode: Option<&str>) -> Self {
-        match mode.unwrap_or("suggested").to_ascii_lowercase().as_str() {
-            "manual" => Self::Manual,
-            "algorithm" => Self::Algorithm,
-            "llm" | "suggested" => Self::Llm,
-            _ => Self::Llm,
-        }
-    }
-
-    pub fn include_llm(self) -> bool {
-        matches!(self, Self::Llm)
-    }
 }
 
 #[cfg(test)]
@@ -75,10 +50,6 @@ pub struct LinkDiscoveryProfile {
     pub title: String,
     pub tags: Vec<String>,
     #[serde(default)]
-    pub topic_key: Option<String>,
-    #[serde(default)]
-    pub topic_hub_ids: Vec<String>,
-    #[serde(default)]
     pub is_topic_hub: bool,
     pub summary: String,
     pub key_terms: Vec<String>,
@@ -86,8 +57,6 @@ pub struct LinkDiscoveryProfile {
     pub existing_link_ids: Vec<String>,
     pub content_hash: String,
     pub updated_at: DateTime<Utc>,
-    pub last_discovered_at: Option<DateTime<Utc>>,
-    pub is_stale: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -103,14 +72,14 @@ struct StoredDiscoveryNote {
     is_stale: bool,
     #[serde(default)]
     dismissed_target_ids: HashSet<String>,
+    #[serde(default)]
+    ranking_version: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct PersistedQueueState {
     #[serde(default)]
     queue: Vec<QueuedNote>,
-    #[serde(default)]
-    sweep_cursor: usize,
     #[serde(default)]
     last_run_at: Option<DateTime<Utc>>,
 }
@@ -127,7 +96,6 @@ enum QueuePriority {
     Dirty,
     Unlinked,
     Stale,
-    Sweep,
 }
 
 impl QueuePriority {
@@ -136,12 +104,7 @@ impl QueuePriority {
             Self::Dirty => "dirty",
             Self::Unlinked => "unlinked",
             Self::Stale => "stale",
-            Self::Sweep => "sweep",
         }
-    }
-
-    fn is_high_priority(self) -> bool {
-        matches!(self, Self::Dirty | Self::Unlinked)
     }
 }
 
@@ -154,7 +117,6 @@ pub struct DiscoverySnapshot {
 #[derive(Debug, Clone)]
 pub struct BackgroundDiscoveryJob {
     pub note_id: String,
-    pub mode: DiscoverMode,
     pub priority: String,
 }
 
@@ -162,8 +124,6 @@ pub struct BackgroundDiscoveryJob {
 pub struct LocalCandidateSignals {
     pub target_id: String,
     pub target_title: String,
-    pub summary: String,
-    pub snippet: String,
     pub note_score: f64,
     pub chunk_score: f64,
     pub tag_overlap: usize,
@@ -176,29 +136,14 @@ pub struct LocalCandidateSignals {
 pub struct RankedLinkCandidate {
     pub candidate: ZettelLinkCandidate,
     pub local_score: f64,
-    #[allow(dead_code)]
-    pub summary: String,
-    #[allow(dead_code)]
-    pub snippet: String,
-}
-
-#[cfg(test)]
-#[derive(Debug, Clone, PartialEq)]
-pub struct LlmCandidateUpdate {
-    pub target_id: String,
-    pub link_type: String,
-    pub confidence: f64,
-    pub reason: String,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct LinkDiscoveryService {
     notes_dir: PathBuf,
     queue_path: PathBuf,
-    profiles: HashMap<String, LinkDiscoveryProfile>,
     stored_notes: HashMap<String, StoredDiscoveryNote>,
     queue: Vec<QueuedNote>,
-    sweep_cursor: usize,
     last_run_at: Option<DateTime<Utc>>,
     current_note_id: Option<String>,
 }
@@ -213,10 +158,8 @@ impl LinkDiscoveryService {
         let mut service = Self {
             notes_dir,
             queue_path,
-            profiles: HashMap::new(),
             stored_notes: HashMap::new(),
             queue: Vec::new(),
-            sweep_cursor: 0,
             last_run_at: None,
             current_note_id: None,
         };
@@ -229,15 +172,14 @@ impl LinkDiscoveryService {
         let title_to_id = build_reference_index(notes);
 
         for note in notes {
-            let previous = self.stored_notes.get(&note.id).cloned();
-            let last_discovered_at = previous.as_ref().and_then(|record| record.cached_at);
+            let previous = self.record(&note.id);
             // Unchanged text: reuse the YAKE/TF-IDF fields and only refresh the cheap ones.
-            let mut profile = match previous
+            let profile = match previous
                 .as_ref()
                 .filter(|record| record.profile.content_hash == profile_content_hash(note))
             {
                 Some(record) => reuse_profile(note, &title_to_id, &record.profile),
-                None => build_profile(note, &title_to_id, last_discovered_at),
+                None => build_profile(note, &title_to_id),
             };
             let content_changed = previous
                 .as_ref()
@@ -249,7 +191,6 @@ impl LinkDiscoveryService {
 
             let mut record = previous.unwrap_or_default();
             if content_changed {
-                record.dismissed_target_ids.clear();
                 record.links.clear();
                 record.exploratory_links.clear();
                 record.cached_at = None;
@@ -258,15 +199,18 @@ impl LinkDiscoveryService {
             if record.cached_at.is_none() {
                 record.is_stale = true;
             }
-
-            profile.is_stale = record.is_stale;
-            profile.last_discovered_at = record.cached_at;
+            // The target of a suggestion can be deleted while Grafyn is closed.
+            let suggestions = record.links.len() + record.exploratory_links.len();
+            let in_vault = |link: &ZettelLinkCandidate| actual_ids.contains(&link.target_id);
+            record.links.retain(in_vault);
+            record.exploratory_links.retain(in_vault);
+            let pruned = record.links.len() + record.exploratory_links.len() != suggestions;
             record.profile = profile.clone();
 
-            let record_changed = previous_state.is_none_or(|(old_profile, old_stale)| {
-                old_profile != profile || old_stale != record.is_stale
-            });
-            self.profiles.insert(note.id.clone(), profile.clone());
+            let record_changed = pruned
+                || previous_state.is_none_or(|(old_profile, old_stale)| {
+                    old_profile != profile || old_stale != record.is_stale
+                });
             self.stored_notes.insert(note.id.clone(), record.clone());
             if record_changed {
                 self.persist_note_record(&note.id);
@@ -277,29 +221,28 @@ impl LinkDiscoveryService {
             } else if record.is_stale {
                 self.enqueue(note.id.clone(), QueuePriority::Stale);
             }
-            if profile.existing_link_ids.is_empty() {
+            if record.is_stale && profile.existing_link_ids.is_empty() {
                 self.enqueue(note.id.clone(), QueuePriority::Unlinked);
             }
         }
 
-        let deleted_ids = self
-            .stored_notes
-            .keys()
-            .filter(|note_id| !actual_ids.contains(*note_id))
-            .cloned()
-            .collect::<Vec<_>>();
-        for note_id in deleted_ids {
-            self.remove_note(&note_id);
-        }
+        // Other vaults share the data folder, so the files of their notes stay.
+        self.stored_notes.retain(|id, _| actual_ids.contains(id));
+        self.queue
+            .retain(|queued| actual_ids.contains(&queued.note_id));
+        self.current_note_id = self
+            .current_note_id
+            .take()
+            .filter(|current| actual_ids.contains(current));
 
         self.persist_queue_state();
     }
 
     pub fn sync_note(&mut self, note: &Note) {
         let mut title_to_id = self
-            .profiles
+            .stored_notes
             .iter()
-            .map(|(id, profile)| (profile.title.to_lowercase(), id.clone()))
+            .map(|(id, record)| (record.profile.title.to_lowercase(), id.clone()))
             .collect::<HashMap<_, _>>();
         title_to_id.insert(note.title.to_lowercase(), note.id.clone());
         title_to_id.insert(note.relative_path.to_lowercase(), note.id.clone());
@@ -309,9 +252,8 @@ impl LinkDiscoveryService {
                 .or_insert_with(|| note.id.clone());
         }
 
-        let previous = self.stored_notes.get(&note.id).cloned();
-        let last_discovered_at = previous.as_ref().and_then(|record| record.cached_at);
-        let mut profile = build_profile(note, &title_to_id, last_discovered_at);
+        let previous = self.record(&note.id);
+        let profile = build_profile(note, &title_to_id);
         let content_changed = previous
             .as_ref()
             .map(|record| record.profile.content_hash != profile.content_hash)
@@ -319,7 +261,6 @@ impl LinkDiscoveryService {
 
         let mut record = previous.unwrap_or_default();
         if content_changed {
-            record.dismissed_target_ids.clear();
             record.links.clear();
             record.exploratory_links.clear();
             record.cached_at = None;
@@ -328,11 +269,8 @@ impl LinkDiscoveryService {
             record.is_stale = true;
         }
 
-        profile.is_stale = record.is_stale;
-        profile.last_discovered_at = record.cached_at;
         record.profile = profile.clone();
 
-        self.profiles.insert(note.id.clone(), profile.clone());
         self.stored_notes.insert(note.id.clone(), record);
         self.persist_note_record(&note.id);
 
@@ -343,14 +281,7 @@ impl LinkDiscoveryService {
         self.persist_queue_state();
     }
 
-    pub fn sync_notes(&mut self, notes: &[Note]) {
-        for note in notes {
-            self.sync_note(note);
-        }
-    }
-
     pub fn remove_note(&mut self, note_id: &str) {
-        self.profiles.remove(note_id);
         self.stored_notes.remove(note_id);
         self.queue.retain(|queued| queued.note_id != note_id);
         self.current_note_id = self
@@ -362,98 +293,61 @@ impl LinkDiscoveryService {
         if file_path.exists() {
             let _ = std::fs::remove_file(&file_path);
         }
-    }
 
-    pub fn record_links_applied(&mut self, note_id: &str, target_ids: &[String]) {
-        if let Some(record) = self.stored_notes.get_mut(note_id) {
-            for target_id in target_ids {
-                record.dismissed_target_ids.insert(target_id.clone());
-            }
-            record
-                .links
-                .retain(|candidate| !target_ids.contains(&candidate.target_id));
+        let mut pruned_ids = Vec::new();
+        for (owner_id, record) in &mut self.stored_notes {
+            let before = record.links.len() + record.exploratory_links.len();
+            record.links.retain(|link| link.target_id != note_id);
             record
                 .exploratory_links
-                .retain(|candidate| !target_ids.contains(&candidate.target_id));
-            record.is_stale = true;
-            if let Some(profile) = self.profiles.get_mut(note_id) {
-                profile.is_stale = true;
-            }
-            self.enqueue(note_id.to_string(), QueuePriority::Dirty);
-            self.persist_note_record(note_id);
-        }
-
-        for target_id in target_ids {
-            if let Some(record) = self.stored_notes.get_mut(target_id) {
-                record.is_stale = true;
-                if let Some(profile) = self.profiles.get_mut(target_id) {
-                    profile.is_stale = true;
-                }
-                self.enqueue(target_id.clone(), QueuePriority::Dirty);
-                self.persist_note_record(target_id);
+                .retain(|link| link.target_id != note_id);
+            if record.links.len() + record.exploratory_links.len() != before {
+                pruned_ids.push(owner_id.clone());
             }
         }
-
-        self.persist_queue_state();
+        for owner_id in pruned_ids {
+            self.persist_note_record(&owner_id);
+        }
     }
 
     pub fn snapshot_for_note(&self, note_id: &str) -> Option<DiscoverySnapshot> {
-        let source_profile = self.profiles.get(note_id)?.clone();
-        let dismissed_target_ids = self
-            .stored_notes
-            .get(note_id)
-            .map(|record| record.dismissed_target_ids.clone())
-            .unwrap_or_default();
-
-        Some(DiscoverySnapshot {
-            source_profile,
-            dismissed_target_ids,
-        })
-    }
-
-    pub fn get_cached_response(
-        &self,
-        note_id: &str,
-        max_links: usize,
-    ) -> Option<DiscoverLinksResponse> {
         let record = self.stored_notes.get(note_id)?;
-        if record.cached_at.is_none() || record.is_stale {
-            return None;
-        }
-        Some(self.build_response_from_record(note_id, record, max_links, "cache"))
+        Some(DiscoverySnapshot {
+            source_profile: record.profile.clone(),
+            dismissed_target_ids: record.dismissed_target_ids.clone(),
+        })
     }
 
     pub fn store_discovery_result(
         &mut self,
-        note_id: &str,
+        snapshot: &DiscoverySnapshot,
         links: Vec<ZettelLinkCandidate>,
         exploratory_links: Vec<ZettelLinkCandidate>,
-    ) -> Option<DiscoverLinksResponse> {
-        let response_record = {
-            let record = self.stored_notes.get_mut(note_id)?;
-            let cached_at = Utc::now();
-
-            record.links = links;
-            record.exploratory_links = exploratory_links;
-            record.cached_at = Some(cached_at);
-            record.is_stale = false;
-            record.profile.last_discovered_at = Some(cached_at);
-            record.profile.is_stale = false;
-            record.clone()
+    ) {
+        let note_id = snapshot.source_profile.note_id.as_str();
+        let exists = |link: &ZettelLinkCandidate| self.stored_notes.contains_key(&link.target_id);
+        let links = links.into_iter().filter(exists).collect::<Vec<_>>();
+        let exploratory_links = exploratory_links
+            .into_iter()
+            .filter(exists)
+            .collect::<Vec<_>>();
+        let Some(record) = self.stored_notes.get_mut(note_id) else {
+            return;
         };
-
-        if let Some(profile) = self.profiles.get_mut(note_id) {
-            profile.last_discovered_at = response_record.cached_at;
-            profile.is_stale = false;
+        // The note was edited while its job ran: leave it stale for a new job.
+        if record.profile.content_hash != snapshot.source_profile.content_hash {
+            return;
         }
+        let still_wanted =
+            |link: &ZettelLinkCandidate| !record.dismissed_target_ids.contains(&link.target_id);
+
+        record.links = links.into_iter().filter(still_wanted).collect();
+        record.exploratory_links = exploratory_links.into_iter().filter(still_wanted).collect();
+        record.ranking_version = RANKING_VERSION;
+        record.cached_at = Some(Utc::now());
+        record.is_stale = false;
 
         self.persist_note_record(note_id);
-        Some(self.build_response_from_record(
-            note_id,
-            &response_record,
-            MAX_LOCAL_CANDIDATES,
-            "fresh",
-        ))
     }
 
     pub fn list_queue_entries(
@@ -474,10 +368,9 @@ impl LinkDiscoveryService {
                     return None;
                 }
 
-                let profile = self.profiles.get(note_id).unwrap_or(&record.profile);
                 Some(LinkSuggestionQueueEntry {
                     note_id: note_id.clone(),
-                    note_title: profile.title.clone(),
+                    note_title: record.profile.title.clone(),
                     links: record.links.clone(),
                     exploratory_links: record.exploratory_links.clone(),
                     cached_at: record.cached_at,
@@ -495,7 +388,7 @@ impl LinkDiscoveryService {
                         .map(|queued| queued.priority.as_str().to_string())
                         .unwrap_or_default(),
                     pending_count,
-                    updated_at: Some(profile.updated_at),
+                    updated_at: Some(record.profile.updated_at),
                 })
             })
             .collect::<Vec<_>>();
@@ -558,7 +451,6 @@ impl LinkDiscoveryService {
 
         LinkDiscoveryStatus {
             enabled: settings.background_link_discovery_enabled,
-            llm_enabled: settings.background_link_discovery_llm_enabled,
             is_running: self.current_note_id.is_some(),
             queue_size: self.queue.len(),
             pending_notes,
@@ -569,8 +461,8 @@ impl LinkDiscoveryService {
             current_note_title: self
                 .current_note_id
                 .as_ref()
-                .and_then(|note_id| self.profiles.get(note_id))
-                .map(|profile| profile.title.clone()),
+                .and_then(|note_id| self.stored_notes.get(note_id))
+                .map(|record| record.profile.title.clone()),
         }
     }
 
@@ -580,10 +472,6 @@ impl LinkDiscoveryService {
     ) -> Option<BackgroundDiscoveryJob> {
         if !settings.background_link_discovery_enabled || self.current_note_id.is_some() {
             return None;
-        }
-
-        if self.queue.is_empty() {
-            self.enqueue_next_sweep();
         }
 
         self.queue.sort_by(|a, b| {
@@ -599,106 +487,26 @@ impl LinkDiscoveryService {
 
         Some(BackgroundDiscoveryJob {
             note_id: next.note_id,
-            mode: if settings.background_link_discovery_llm_enabled
-                && next.priority.is_high_priority()
-            {
-                DiscoverMode::Llm
-            } else {
-                DiscoverMode::Algorithm
-            },
             priority: next.priority.as_str().to_string(),
         })
     }
 
-    pub fn complete_background_job(&mut self, note_id: &str, requeue_priority: Option<&str>) {
+    pub fn complete_background_job(&mut self, note_id: &str) {
         if self.current_note_id.as_deref() == Some(note_id) {
             self.current_note_id = None;
         }
         self.last_run_at = Some(Utc::now());
 
-        if let Some(priority) = requeue_priority.and_then(parse_queue_priority) {
-            self.enqueue(note_id.to_string(), priority);
+        // Edited while the job ran, when `enqueue` skips the current note.
+        if self
+            .stored_notes
+            .get(note_id)
+            .is_some_and(|record| record.is_stale)
+        {
+            self.enqueue(note_id.to_string(), QueuePriority::Dirty);
         }
 
         self.persist_queue_state();
-    }
-
-    pub fn mark_note_stale(&mut self, note_id: &str, priority: &str) {
-        if let Some(record) = self.stored_notes.get_mut(note_id) {
-            record.is_stale = true;
-            if let Some(profile) = self.profiles.get_mut(note_id) {
-                profile.is_stale = true;
-            }
-            self.enqueue(
-                note_id.to_string(),
-                parse_queue_priority(priority).unwrap_or(QueuePriority::Stale),
-            );
-            self.persist_note_record(note_id);
-            self.persist_queue_state();
-        }
-    }
-
-    fn build_response_from_record(
-        &self,
-        note_id: &str,
-        record: &StoredDiscoveryNote,
-        max_links: usize,
-        source: &str,
-    ) -> DiscoverLinksResponse {
-        DiscoverLinksResponse {
-            note_id: note_id.to_string(),
-            links: record.links.iter().take(max_links).cloned().collect(),
-            exploratory_links: record
-                .exploratory_links
-                .iter()
-                .take(exploratory_limit(max_links))
-                .cloned()
-                .collect(),
-            topic_hubs: self.build_topic_hub_candidates(&record.profile),
-            cached_at: record.cached_at,
-            is_stale: record.is_stale,
-            source: source.to_string(),
-        }
-    }
-
-    fn build_topic_hub_candidates(&self, profile: &LinkDiscoveryProfile) -> Vec<TopicHubCandidate> {
-        let mut topic_hubs = if profile.is_topic_hub {
-            vec![TopicHubCandidate {
-                hub_id: profile.note_id.clone(),
-                hub_title: profile.title.clone(),
-                topic_key: profile
-                    .topic_key
-                    .clone()
-                    .unwrap_or_else(|| profile.title.to_lowercase()),
-                membership_source: "hub".to_string(),
-            }]
-        } else {
-            profile
-                .topic_hub_ids
-                .iter()
-                .filter_map(|hub_id| {
-                    let hub_profile = self.profiles.get(hub_id)?;
-                    Some(TopicHubCandidate {
-                        hub_id: hub_id.clone(),
-                        hub_title: hub_profile.title.clone(),
-                        topic_key: hub_profile
-                            .topic_key
-                            .clone()
-                            .or_else(|| profile.topic_key.clone())
-                            .unwrap_or_else(|| hub_profile.title.to_lowercase()),
-                        membership_source: "auto".to_string(),
-                    })
-                })
-                .collect::<Vec<_>>()
-        };
-
-        topic_hubs.sort_by(|left, right| {
-            left.hub_title
-                .cmp(&right.hub_title)
-                .then_with(|| left.hub_id.cmp(&right.hub_id))
-        });
-        topic_hubs.dedup_by(|left, right| left.hub_id == right.hub_id);
-        topic_hubs
     }
 
     fn enqueue(&mut self, note_id: String, priority: QueuePriority) {
@@ -724,54 +532,27 @@ impl LinkDiscoveryService {
         });
     }
 
-    fn enqueue_next_sweep(&mut self) {
-        let mut note_ids = self.profiles.keys().cloned().collect::<Vec<_>>();
-        note_ids.sort();
-        if note_ids.is_empty() {
-            return;
+    /// The note's record, from disk when its vault was not open until now.
+    fn record(&self, note_id: &str) -> Option<StoredDiscoveryNote> {
+        if let Some(record) = self.stored_notes.get(note_id) {
+            return Some(record.clone());
         }
-
-        let mut attempts = 0;
-        while attempts < note_ids.len() {
-            let note_id = note_ids[self.sweep_cursor % note_ids.len()].clone();
-            self.sweep_cursor = (self.sweep_cursor + 1) % note_ids.len();
-            attempts += 1;
-
-            let already_queued = self.queue.iter().any(|queued| queued.note_id == note_id);
-            let is_current = self.current_note_id.as_deref() == Some(note_id.as_str());
-            if !already_queued && !is_current {
-                self.enqueue(note_id, QueuePriority::Sweep);
-                break;
-            }
+        let contents = std::fs::read_to_string(self.note_file_path(note_id)).ok()?;
+        let mut record: StoredDiscoveryNote = serde_json::from_str(&contents).ok()?;
+        if record.ranking_version != RANKING_VERSION {
+            record.links.clear();
+            record.exploratory_links.clear();
+            record.cached_at = None;
+            record.is_stale = true;
         }
+        Some(record)
     }
 
     fn load_from_disk(&mut self) {
-        if self.notes_dir.exists() {
-            if let Ok(entries) = std::fs::read_dir(&self.notes_dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
-                        continue;
-                    }
-
-                    if let Ok(contents) = std::fs::read_to_string(&path) {
-                        if let Ok(record) = serde_json::from_str::<StoredDiscoveryNote>(&contents) {
-                            let note_id = record.profile.note_id.clone();
-                            self.profiles
-                                .insert(note_id.clone(), record.profile.clone());
-                            self.stored_notes.insert(note_id, record);
-                        }
-                    }
-                }
-            }
-        }
-
         if self.queue_path.exists() {
             if let Ok(contents) = std::fs::read_to_string(&self.queue_path) {
                 if let Ok(state) = serde_json::from_str::<PersistedQueueState>(&contents) {
                     self.queue = state.queue;
-                    self.sweep_cursor = state.sweep_cursor;
                     self.last_run_at = state.last_run_at;
                 }
             }
@@ -792,7 +573,6 @@ impl LinkDiscoveryService {
     fn persist_queue_state(&self) {
         let state = PersistedQueueState {
             queue: self.queue.clone(),
-            sweep_cursor: self.sweep_cursor,
             last_run_at: self.last_run_at,
         };
 
@@ -807,16 +587,6 @@ impl LinkDiscoveryService {
 
     fn note_file_path(&self, note_id: &str) -> PathBuf {
         self.notes_dir.join(format!("{}.json", note_id))
-    }
-}
-
-fn parse_queue_priority(value: &str) -> Option<QueuePriority> {
-    match value {
-        "dirty" => Some(QueuePriority::Dirty),
-        "unlinked" => Some(QueuePriority::Unlinked),
-        "stale" => Some(QueuePriority::Stale),
-        "sweep" => Some(QueuePriority::Sweep),
-        _ => None,
     }
 }
 
@@ -866,8 +636,6 @@ pub fn rank_local_candidates(
                     reason,
                 },
                 local_score,
-                summary: signal.summary,
-                snippet: signal.snippet,
             }
         })
         .collect::<Vec<_>>();
@@ -887,9 +655,9 @@ pub fn rank_local_candidates(
     ranked
 }
 
-pub fn sample_exploratory_candidates(
+fn sample_exploratory_candidates(
     source_profile: &LinkDiscoveryProfile,
-    all_profiles: &HashMap<String, LinkDiscoveryProfile>,
+    stored_notes: &HashMap<String, StoredDiscoveryNote>,
     excluded_ids: &HashSet<String>,
     limit: usize,
 ) -> Vec<RankedLinkCandidate> {
@@ -904,8 +672,9 @@ pub fn sample_exploratory_candidates(
         .cloned()
         .collect::<HashSet<_>>();
 
-    let mut plausible_pool = all_profiles
+    let mut plausible_pool = stored_notes
         .values()
+        .map(|record| &record.profile)
         .filter(|profile| {
             !profile.is_topic_hub
                 && profile.note_id != source_profile.note_id
@@ -924,123 +693,43 @@ pub fn sample_exploratory_candidates(
                 .intersection(&profile.key_terms.iter().cloned().collect::<HashSet<_>>())
                 .count();
             let weak_signal = term_cosine.max((tag_overlap as f64 * 0.18) + (title_overlap * 0.12));
-            let is_unlinked = profile.existing_link_ids.is_empty();
 
-            if weak_signal < 0.04 && !is_unlinked && shared_key_terms == 0 {
+            if weak_signal < 0.04 && shared_key_terms == 0 {
                 return None;
             }
 
-            let novelty_score = ((1.0 - term_cosine).clamp(0.0, 1.0) * 0.25)
-                + (if is_unlinked { 0.45 } else { 0.10 })
-                + (if tag_overlap == 0 { 0.20 } else { 0.05 })
-                + (if shared_key_terms == 0 { 0.10 } else { 0.0 });
-            let exploration_score = (weak_signal * 0.45) + novelty_score;
-            let seed = stable_hash_u64(&format!(
-                "{}:{}:{}",
-                source_profile.note_id, profile.note_id, source_profile.content_hash
-            ));
-
-            Some((seed, exploration_score, weak_signal, is_unlinked, profile))
+            Some((weak_signal, profile))
         })
         .collect::<Vec<_>>();
 
     plausible_pool.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
+        b.0.partial_cmp(&a.0)
             .unwrap_or(Ordering::Equal)
-            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.note_id.cmp(&b.1.note_id))
     });
-    plausible_pool.truncate(limit.saturating_mul(4).max(limit));
-    plausible_pool.sort_by_key(|candidate| candidate.0);
 
     plausible_pool
         .into_iter()
         .take(limit)
-        .map(
-            |(_, exploration_score, weak_signal, is_unlinked, profile)| {
-                let confidence =
-                    (0.20 + (exploration_score * 0.28) + if is_unlinked { 0.06 } else { 0.0 })
-                        .min(0.72);
-
-                RankedLinkCandidate {
-                    candidate: ZettelLinkCandidate {
-                        target_id: profile.note_id.clone(),
-                        target_title: profile.title.clone(),
-                        link_type: "related".to_string(),
-                        confidence: round_confidence(confidence),
-                        reason: format!(
-                            "Exploratory match: weak signal {:.2}, novelty {:.2}{}",
-                            weak_signal,
-                            exploration_score,
-                            if is_unlinked { ", unlinked note" } else { "" }
-                        ),
-                    },
-                    local_score: exploration_score,
-                    summary: profile.summary.clone(),
-                    snippet: profile.summary.clone(),
-                }
+        .map(|(weak_signal, profile)| RankedLinkCandidate {
+            candidate: ZettelLinkCandidate {
+                target_id: profile.note_id.clone(),
+                target_title: profile.title.clone(),
+                link_type: "related".to_string(),
+                confidence: round_confidence((0.20 + weak_signal * 0.28).min(0.72)),
+                reason: format!("Exploratory match: weak signal {:.2}", weak_signal),
             },
-        )
-        .collect()
-}
-
-#[cfg(test)]
-pub fn parse_llm_rerank_response(response: &str) -> Vec<LlmCandidateUpdate> {
-    let json_slice = match JSON_ARRAY_RE.find(response) {
-        Some(matched) => matched.as_str(),
-        None => return Vec::new(),
-    };
-
-    let parsed: Vec<serde_json::Value> = match serde_json::from_str(json_slice) {
-        Ok(values) => values,
-        Err(_) => return Vec::new(),
-    };
-
-    parsed
-        .into_iter()
-        .filter_map(|item| {
-            let target_id = item
-                .get("id")
-                .and_then(|value| value.as_str())
-                .map(str::trim)
-                .filter(|value| !value.is_empty())?
-                .to_string();
-            let link_type = item
-                .get("type")
-                .and_then(|value| value.as_str())
-                .unwrap_or("related")
-                .to_string();
-            let confidence = item
-                .get("confidence")
-                .and_then(|value| value.as_f64())
-                .unwrap_or(0.75)
-                .clamp(0.0, 1.0);
-            let reason = item
-                .get("reason")
-                .and_then(|value| value.as_str())
-                .unwrap_or("")
-                .chars()
-                .take(100)
-                .collect::<String>();
-
-            Some(LlmCandidateUpdate {
-                target_id,
-                link_type,
-                confidence: round_confidence(confidence),
-                reason,
-            })
+            local_score: weak_signal,
         })
         .collect()
 }
 
-pub fn build_profile(
-    note: &Note,
-    title_to_id: &HashMap<String, String>,
-    last_discovered_at: Option<DateTime<Utc>>,
-) -> LinkDiscoveryProfile {
+pub fn build_profile(note: &Note, title_to_id: &HashMap<String, String>) -> LinkDiscoveryProfile {
     #[cfg(test)]
     BUILD_PROFILE_CALLS.with(|calls| calls.set(calls.get() + 1));
-    let summary = extract_summary(&note.content);
-    let clean_content = clean_markdown(&note.content);
+    let content = canvas_block::without_markers(&note.content);
+    let summary = extract_summary(&content);
+    let clean_content = clean_markdown(&content);
     let compact_content = truncate_text(clean_content.trim(), PROFILE_VECTOR_TEXT_LIMIT);
     let vector_source = format!("{} {} {}", note.title, summary, compact_content);
     let provider = TfIdfProvider::new();
@@ -1052,8 +741,6 @@ pub fn build_profile(
         summary,
         key_terms,
         term_vector,
-        last_discovered_at,
-        is_stale: last_discovered_at.is_none(),
         ..profile_shell(note, title_to_id)
     }
 }
@@ -1068,15 +755,22 @@ fn reuse_profile(
         summary: previous.summary.clone(),
         key_terms: previous.key_terms.clone(),
         term_vector: previous.term_vector.clone(),
-        last_discovered_at: previous.last_discovered_at,
-        is_stale: previous.is_stale,
         ..profile_shell(note, title_to_id)
     }
 }
 
 fn profile_content_hash(note: &Note) -> String {
+    // Older versions stored whole CJK sentences as terms, so those profiles need a new hash.
+    let splitter = if [&note.title, &note.content]
+        .iter()
+        .any(|text| text.contains(is_cjk))
+    {
+        "\ncjk-pairs"
+    } else {
+        ""
+    };
     stable_hash_string(&format!(
-        "{}\n{}\n{}",
+        "{}\n{}\n{}{splitter}",
         note.title,
         note.content,
         note.tags.join(",")
@@ -1090,10 +784,9 @@ fn profile_shell(note: &Note, title_to_id: &HashMap<String, String>) -> LinkDisc
         .iter()
         .filter_map(|parsed_link| {
             parsed_link
-                .target_path
-                .as_ref()
-                .and_then(|target_path| title_to_id.get(&target_path.to_lowercase()))
-                .or_else(|| title_to_id.get(&parsed_link.target_title.to_lowercase()))
+                .lookup_keys()
+                .iter()
+                .find_map(|key| title_to_id.get(key))
         })
         .cloned()
         .collect::<HashSet<_>>()
@@ -1106,8 +799,6 @@ fn profile_shell(note: &Note, title_to_id: &HashMap<String, String>) -> LinkDisc
         note_id: note.id.clone(),
         title: note.title.clone(),
         tags: note.tags.clone(),
-        topic_key: note.topic_key(),
-        topic_hub_ids: note.topic_hub_ids(),
         is_topic_hub: note.is_topic_hub(),
         existing_link_ids,
         content_hash: profile_content_hash(note),
@@ -1132,9 +823,12 @@ fn build_reference_index(notes: &[Note]) -> HashMap<String, String> {
 }
 
 pub fn title_token_overlap(left: &str, right: &str) -> usize {
-    let left_tokens = tokenize_simple(left).into_iter().collect::<HashSet<_>>();
-    let right_tokens = tokenize_simple(right).into_iter().collect::<HashSet<_>>();
-    left_tokens.intersection(&right_tokens).count()
+    let token = |word: &str| (word.len() >= 3 && !is_filler(word)).then(|| word.to_lowercase());
+    let right_tokens = pieces(right).filter_map(token).collect::<HashSet<_>>();
+    distinct_words(left, |word| {
+        token(word).filter(|token| right_tokens.contains(token))
+    })
+    .len()
 }
 
 pub fn clean_markdown(content: &str) -> String {
@@ -1204,15 +898,6 @@ fn round_confidence(confidence: f64) -> f64 {
     (confidence * 100.0).round() / 100.0
 }
 
-fn tokenize_simple(content: &str) -> Vec<String> {
-    content
-        .split(|character: char| !character.is_alphanumeric())
-        .map(str::trim)
-        .filter(|token| token.len() >= 3)
-        .map(|token| token.to_lowercase())
-        .collect()
-}
-
 fn stable_hash_string(value: &str) -> String {
     stable_hash_u64(value).to_string()
 }
@@ -1231,35 +916,9 @@ fn exploratory_limit(max_links: usize) -> usize {
 pub async fn discover_for_note(
     state: &AppState,
     note_id: &str,
-    mode: DiscoverMode,
     max_links: usize,
-    allow_cache: bool,
-) -> Result<DiscoverLinksResponse, String> {
+) -> Result<(), String> {
     let total_started_at = Instant::now();
-
-    if mode == DiscoverMode::Manual {
-        return Ok(DiscoverLinksResponse {
-            note_id: note_id.to_string(),
-            links: Vec::new(),
-            exploratory_links: Vec::new(),
-            topic_hubs: Vec::new(),
-            cached_at: None,
-            is_stale: false,
-            source: "fresh".to_string(),
-        });
-    }
-
-    if allow_cache {
-        let discovery = state.link_discovery.read().await;
-        if let Some(cached) = discovery.get_cached_response(note_id, max_links) {
-            log::debug!(
-                "Discover links {:?} for '{}' served from cache",
-                mode,
-                note_id
-            );
-            return Ok(cached);
-        }
-    }
 
     let snapshot = {
         let discovery = state.link_discovery.read().await;
@@ -1326,12 +985,12 @@ pub async fn discover_for_note(
     };
 
     let ranking_started_at = Instant::now();
-    let (mut ranked_links, mut exploratory_ranked) = {
+    let (ranked_links, exploratory_ranked) = {
         let discovery = state.link_discovery.read().await;
         let ranked_links = build_local_ranked_candidates(
             &snapshot.source_profile,
             &snapshot.dismissed_target_ids,
-            &discovery.profiles,
+            &discovery.stored_notes,
             &note_results,
             &chunk_results,
             &second_hop_counts,
@@ -1350,7 +1009,7 @@ pub async fn discover_for_note(
 
         let exploratory_ranked = sample_exploratory_candidates(
             &snapshot.source_profile,
-            &discovery.profiles,
+            &discovery.stored_notes,
             &excluded_ids,
             exploratory_limit(max_links),
         );
@@ -1358,24 +1017,8 @@ pub async fn discover_for_note(
         (ranked_links, exploratory_ranked)
     };
 
-    if mode.include_llm() {
-        ranked_links =
-            rerank_with_llm(state, &snapshot.source_profile, ranked_links, "strong", 8).await;
-    }
-    if mode.include_llm() {
-        exploratory_ranked = rerank_with_llm(
-            state,
-            &snapshot.source_profile,
-            exploratory_ranked,
-            "exploratory",
-            3,
-        )
-        .await;
-    }
-
     log::debug!(
-        "Discover links {:?} for '{}' completed in {} ms (ranking {} ms, notes {}, chunks {})",
-        mode,
+        "Discover links for '{}' completed in {} ms (ranking {} ms, notes {}, chunks {})",
         note_id,
         total_started_at.elapsed().as_millis(),
         ranking_started_at.elapsed().as_millis(),
@@ -1394,38 +1037,18 @@ pub async fn discover_for_note(
         .map(|candidate| candidate.candidate.clone())
         .collect::<Vec<_>>();
 
-    let mut discovery = state.link_discovery.write().await;
-    let stored = discovery
-        .store_discovery_result(note_id, links.clone(), exploratory_links.clone())
-        .unwrap_or(DiscoverLinksResponse {
-            note_id: note_id.to_string(),
-            links: links.clone(),
-            exploratory_links: exploratory_links.clone(),
-            topic_hubs: Vec::new(),
-            cached_at: Some(Utc::now()),
-            is_stale: false,
-            source: "fresh".to_string(),
-        });
-
-    Ok(DiscoverLinksResponse {
-        note_id: stored.note_id,
-        links: stored.links.into_iter().take(max_links).collect(),
-        exploratory_links: stored
-            .exploratory_links
-            .into_iter()
-            .take(exploratory_limit(max_links))
-            .collect(),
-        topic_hubs: stored.topic_hubs,
-        cached_at: stored.cached_at,
-        is_stale: stored.is_stale,
-        source: "fresh".to_string(),
-    })
+    state
+        .link_discovery
+        .write()
+        .await
+        .store_discovery_result(&snapshot, links, exploratory_links);
+    Ok(())
 }
 
 fn build_local_ranked_candidates(
     source_profile: &LinkDiscoveryProfile,
     dismissed_target_ids: &HashSet<String>,
-    all_profiles: &HashMap<String, LinkDiscoveryProfile>,
+    stored_notes: &HashMap<String, StoredDiscoveryNote>,
     note_results: &[RetrievalResult],
     chunk_results: &[ChunkResult],
     second_hop_counts: &HashMap<String, usize>,
@@ -1461,7 +1084,7 @@ fn build_local_ranked_candidates(
         if excluded_ids.contains(&result.note.id) {
             continue;
         }
-        if let Some(profile) = all_profiles.get(&result.note.id) {
+        if let Some(StoredDiscoveryNote { profile, .. }) = stored_notes.get(&result.note.id) {
             if profile.is_topic_hub {
                 continue;
             }
@@ -1469,9 +1092,6 @@ fn build_local_ranked_candidates(
                 .entry(result.note.id.clone())
                 .or_insert_with(|| base_signals(profile));
             entry.note_score = (result.score / max_note_score) as f64;
-            if entry.snippet.is_empty() {
-                entry.snippet = result.snippet.clone();
-            }
         }
     }
 
@@ -1479,7 +1099,7 @@ fn build_local_ranked_candidates(
         if excluded_ids.contains(&chunk.parent_note_id) {
             continue;
         }
-        if let Some(profile) = all_profiles.get(&chunk.parent_note_id) {
+        if let Some(StoredDiscoveryNote { profile, .. }) = stored_notes.get(&chunk.parent_note_id) {
             if profile.is_topic_hub {
                 continue;
             }
@@ -1489,7 +1109,6 @@ fn build_local_ranked_candidates(
             let normalized = (chunk.search_score / max_chunk_score) as f64;
             if normalized > entry.chunk_score {
                 entry.chunk_score = normalized;
-                entry.snippet = truncate_text(chunk.text.trim(), 180);
             }
         }
     }
@@ -1504,7 +1123,7 @@ fn build_local_ranked_candidates(
         if excluded_ids.contains(candidate_id) {
             continue;
         }
-        if let Some(profile) = all_profiles.get(candidate_id) {
+        if let Some(StoredDiscoveryNote { profile, .. }) = stored_notes.get(candidate_id) {
             if profile.is_topic_hub {
                 continue;
             }
@@ -1522,7 +1141,7 @@ fn build_local_ranked_candidates(
         .cloned()
         .collect::<HashSet<_>>();
     for (candidate_id, entry) in &mut signals_map {
-        if let Some(profile) = all_profiles.get(candidate_id) {
+        if let Some(StoredDiscoveryNote { profile, .. }) = stored_notes.get(candidate_id) {
             if profile.is_topic_hub {
                 continue;
             }
@@ -1557,11 +1176,8 @@ fn build_local_ranked_candidates(
     let signals = signals_map
         .into_values()
         .filter(|signal| {
-            signal.note_score > 0.0
-                || signal.chunk_score > 0.0
-                || signal.graph_proximity > 0.0
-                || signal.key_term_cosine > 0.08
-                || signal.tag_overlap > 0
+            // Search scores are relative to the best hit, so they cannot qualify a note alone.
+            signal.graph_proximity > 0.0 || signal.key_term_cosine > 0.08 || signal.tag_overlap > 0
         })
         .collect::<Vec<_>>();
 
@@ -1572,8 +1188,6 @@ fn base_signals(profile: &LinkDiscoveryProfile) -> LocalCandidateSignals {
     LocalCandidateSignals {
         target_id: profile.note_id.clone(),
         target_title: profile.title.clone(),
-        summary: profile.summary.clone(),
-        snippet: profile.summary.clone(),
         ..Default::default()
     }
 }
@@ -1611,24 +1225,6 @@ fn build_second_hop_counts(
     counts
 }
 
-#[cfg(feature = "tauri-app")]
-async fn rerank_with_llm(
-    _state: &AppState,
-    _source_profile: &LinkDiscoveryProfile,
-    candidates: Vec<RankedLinkCandidate>,
-    _bucket: &str,
-    _limit: usize,
-) -> Vec<RankedLinkCandidate> {
-    if candidates.is_empty() {
-        return candidates;
-    }
-
-    log::info!(
-        "Skipping LLM link discovery rerank because vault summaries/snippets must not be sent to OpenRouter"
-    );
-    candidates
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1648,8 +1244,6 @@ mod tests {
             updated_at: Utc::now(),
             schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
             migration_source: None,
-            optimizer_managed: false,
-            wikilinks: links.iter().map(|link| link.to_string()).collect(),
             parsed_links: links
                 .iter()
                 .map(|link| ParsedLink {
@@ -1661,6 +1255,17 @@ mod tests {
             properties: HashMap::new(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_profile_has_no_words_from_the_canvas_markers() {
+        let content = crate::services::canvas_block::wrap("How long should bread proof?");
+        let profile = build_profile(
+            &make_note("c", "Canvas", &content, &[], &[]),
+            &HashMap::new(),
+        );
+        assert_eq!(profile.summary, "How long should bread proof?");
+        assert!(!profile.term_vector.contains_key("grafyn"));
     }
 
     #[test]
@@ -1704,7 +1309,7 @@ mod tests {
             ("deep learning".to_string(), "n2".to_string()),
         ]);
 
-        let profile = build_profile(&note, &title_to_id, None);
+        let profile = build_profile(&note, &title_to_id);
 
         assert_eq!(profile.note_id, "n1");
         assert!(profile.summary.contains("Machine learning"));
@@ -1725,7 +1330,6 @@ mod tests {
                     tag_overlap_ratio: 0.8,
                     key_term_cosine: 0.7,
                     graph_proximity: 0.2,
-                    ..Default::default()
                 },
                 LocalCandidateSignals {
                     target_id: "b".to_string(),
@@ -1749,8 +1353,6 @@ mod tests {
             note_id: "source".to_string(),
             title: "Source".to_string(),
             tags: vec!["ai".to_string()],
-            topic_key: None,
-            topic_hub_ids: Vec::new(),
             is_topic_hub: false,
             summary: "About machine learning".to_string(),
             key_terms: vec!["machine learning".to_string()],
@@ -1761,48 +1363,32 @@ mod tests {
             existing_link_ids: Vec::new(),
             content_hash: "123".to_string(),
             updated_at: Utc::now(),
-            last_discovered_at: None,
-            is_stale: true,
         };
-        let candidates = HashMap::from([
-            (
-                "a".to_string(),
-                LinkDiscoveryProfile {
-                    note_id: "a".to_string(),
-                    title: "A".to_string(),
-                    tags: vec!["ai".to_string()],
-                    topic_key: None,
-                    topic_hub_ids: Vec::new(),
-                    is_topic_hub: false,
-                    summary: "Machine learning systems".to_string(),
-                    key_terms: vec!["machine learning".to_string()],
-                    term_vector: HashMap::from([("machine".to_string(), 1.0)]),
-                    existing_link_ids: Vec::new(),
-                    content_hash: "a".to_string(),
-                    updated_at: Utc::now(),
-                    last_discovered_at: None,
-                    is_stale: true,
-                },
-            ),
-            (
-                "b".to_string(),
-                LinkDiscoveryProfile {
-                    note_id: "b".to_string(),
-                    title: "B".to_string(),
-                    tags: vec!["research".to_string()],
-                    topic_key: None,
-                    topic_hub_ids: Vec::new(),
-                    is_topic_hub: false,
-                    summary: "Model evaluation".to_string(),
-                    key_terms: vec!["model evaluation".to_string()],
-                    term_vector: HashMap::from([("model".to_string(), 1.0)]),
-                    existing_link_ids: vec!["n9".to_string()],
-                    content_hash: "b".to_string(),
-                    updated_at: Utc::now(),
-                    last_discovered_at: None,
-                    is_stale: true,
-                },
-            ),
+        let candidates = stored([
+            LinkDiscoveryProfile {
+                note_id: "a".to_string(),
+                title: "A".to_string(),
+                tags: vec!["ai".to_string()],
+                is_topic_hub: false,
+                summary: "Machine learning systems".to_string(),
+                key_terms: vec!["machine learning".to_string()],
+                term_vector: HashMap::from([("machine".to_string(), 1.0)]),
+                existing_link_ids: Vec::new(),
+                content_hash: "a".to_string(),
+                updated_at: Utc::now(),
+            },
+            LinkDiscoveryProfile {
+                note_id: "b".to_string(),
+                title: "B".to_string(),
+                tags: vec!["research".to_string()],
+                is_topic_hub: false,
+                summary: "Model evaluation".to_string(),
+                key_terms: vec!["model evaluation".to_string()],
+                term_vector: HashMap::from([("model".to_string(), 1.0)]),
+                existing_link_ids: vec!["n9".to_string()],
+                content_hash: "b".to_string(),
+                updated_at: Utc::now(),
+            },
         ]);
 
         let first = sample_exploratory_candidates(&source, &candidates, &HashSet::new(), 2);
@@ -1820,11 +1406,300 @@ mod tests {
         );
     }
 
+    fn profile(id: &str, tags: &[&str], vector: &[(&str, f64)]) -> LinkDiscoveryProfile {
+        LinkDiscoveryProfile {
+            note_id: id.to_string(),
+            title: id.to_string(),
+            tags: tags.iter().map(|tag| tag.to_string()).collect(),
+            term_vector: vector
+                .iter()
+                .map(|(term, weight)| (term.to_string(), *weight))
+                .collect(),
+            content_hash: id.to_string(),
+            ..Default::default()
+        }
+    }
+
+    fn stored(
+        profiles: impl IntoIterator<Item = LinkDiscoveryProfile>,
+    ) -> HashMap<String, StoredDiscoveryNote> {
+        profiles
+            .into_iter()
+            .map(|profile| {
+                let id = profile.note_id.clone();
+                let record = StoredDiscoveryNote {
+                    profile,
+                    ..Default::default()
+                };
+                (id, record)
+            })
+            .collect()
+    }
+
+    fn candidate(target_id: &str) -> ZettelLinkCandidate {
+        ZettelLinkCandidate {
+            target_id: target_id.to_string(),
+            target_title: target_id.to_string(),
+            link_type: "related".to_string(),
+            confidence: 0.5,
+            reason: String::new(),
+        }
+    }
+
+    /// Three unlinked notes, bootstrapped into a fresh service.
+    fn three_notes(dir: &std::path::Path) -> (LinkDiscoveryService, Vec<Note>) {
+        let notes = ["a", "b", "c"].map(|id| make_note(id, id, "Body text", &[], &[]));
+        let mut service = LinkDiscoveryService::new(dir.to_path_buf());
+        service.bootstrap(&notes);
+        (service, notes.to_vec())
+    }
+
+    fn run_job(service: &mut LinkDiscoveryService, links: &[&str]) -> Option<String> {
+        let job = service.next_background_job(&UserSettings::default())?;
+        let snapshot = service.snapshot_for_note(&job.note_id)?;
+        let links = links.iter().map(|id| candidate(id)).collect::<Vec<_>>();
+        service.store_discovery_result(&snapshot, links.clone(), links);
+        service.complete_background_job(&job.note_id);
+        Some(job.note_id)
+    }
+
+    fn suggested(service: &LinkDiscoveryService, note_id: &str) -> Vec<String> {
+        let record = &service.stored_notes[note_id];
+        record
+            .links
+            .iter()
+            .chain(&record.exploratory_links)
+            .map(|link| link.target_id.clone())
+            .collect()
+    }
+
     #[test]
-    fn queue_prioritizes_dirty_before_sweep() {
+    fn exploratory_requires_a_signal_and_ranks_by_it() {
+        let source = profile("source", &["ai"], &[("rust", 1.0)]);
+        let candidates = stored([
+            profile("unrelated", &["cooking"], &[("soup", 1.0)]),
+            profile("tagged", &["ai"], &[("soup", 1.0)]),
+            profile("similar", &[], &[("rust", 1.0)]),
+        ]);
+
+        let ranked = sample_exploratory_candidates(&source, &candidates, &HashSet::new(), 8);
+
+        let ids = ranked
+            .iter()
+            .map(|ranked| ranked.candidate.target_id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["similar", "tagged"]);
+    }
+
+    #[test]
+    fn a_search_hit_alone_is_not_a_local_candidate() {
+        let source = profile("source", &[], &[("rust", 1.0)]);
+        let profiles = stored([
+            profile("unrelated", &[], &[("soup", 1.0)]),
+            profile("similar", &[], &[("rust", 1.0)]),
+        ]);
+        let hits = ["unrelated", "similar"].map(|id| RetrievalResult {
+            note: (&make_note(id, id, "", &[], &[])).into(),
+            score: 1.0,
+            snippet: String::new(),
+            relevance_reasons: Vec::new(),
+        });
+
+        let ranked = build_local_ranked_candidates(
+            &source,
+            &HashSet::new(),
+            &profiles,
+            &hits,
+            &[],
+            &HashMap::new(),
+            &HashMap::new(),
+        );
+
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].candidate.target_id, "similar");
+    }
+
+    #[test]
+    fn worker_goes_idle_once_every_unchanged_note_is_cached() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut service, notes) = three_notes(dir.path());
+        for _ in 0..3 {
+            assert!(run_job(&mut service, &[]).is_some());
+        }
+
+        service.bootstrap(&notes);
+
+        assert_eq!(run_job(&mut service, &[]), None);
+    }
+
+    #[test]
+    fn removing_a_note_removes_it_from_other_suggestions() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut service, notes) = three_notes(dir.path());
+        let owner = run_job(&mut service, &["a", "b", "c"]).expect("job");
+        let removed = ["a", "b", "c"].into_iter().find(|id| *id != owner).unwrap();
+
+        service.remove_note(removed);
+
+        assert!(!suggested(&service, &owner).contains(&removed.to_string()));
+        let mut reloaded = LinkDiscoveryService::new(dir.path().to_path_buf());
+        reloaded.bootstrap(&notes);
+        assert_eq!(suggested(&reloaded, &owner).len(), 4);
+    }
+
+    #[test]
+    fn dismissals_survive_a_switch_to_another_vault_but_not_a_deletion() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut service, notes) = three_notes(dir.path());
+        while run_job(&mut service, &["a", "b", "c"]).is_some() {}
+        service.dismiss_suggestion("a", "b");
+
+        let other_vault = [make_note("z", "z", "Body text", &[], &[])];
+        service.bootstrap(&other_vault);
+        let listed = service.list_queue_entries(Some("all"), 10);
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert!(service.queue.iter().all(|queued| queued.note_id == "z"));
+
+        service.bootstrap(&notes[..2]);
+        assert!(service.stored_notes["a"].dismissed_target_ids.contains("b"));
+        assert_eq!(
+            suggested(&service, "a"),
+            ["a", "a"],
+            "c is not in the vault"
+        );
+
+        service.remove_note("a");
+        service.bootstrap(&notes);
+        assert!(service.stored_notes["a"].dismissed_target_ids.is_empty());
+    }
+
+    #[test]
+    fn a_note_deleted_during_its_job_is_not_requeued() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut service, _notes) = three_notes(dir.path());
+        let job = service
+            .next_background_job(&UserSettings::default())
+            .expect("job");
+
+        service.remove_note(&job.note_id);
+        service.complete_background_job(&job.note_id);
+
+        assert!(service.queue.iter().all(|q| q.note_id != job.note_id));
+    }
+
+    #[test]
+    fn a_note_edited_during_its_job_stays_stale_and_queued() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut service, _notes) = three_notes(dir.path());
+        let job = service
+            .next_background_job(&UserSettings::default())
+            .expect("job");
+        let snapshot = service.snapshot_for_note(&job.note_id).expect("snapshot");
+
+        service.sync_note(&make_note(&job.note_id, &job.note_id, "Edited", &[], &[]));
+        service.store_discovery_result(&snapshot, vec![candidate("b")], Vec::new());
+        service.complete_background_job(&job.note_id);
+
+        assert!(service.stored_notes[&job.note_id].is_stale);
+        assert!(suggested(&service, &job.note_id).is_empty());
+        assert!(service.queue.iter().any(|q| q.note_id == job.note_id));
+    }
+
+    #[test]
+    fn a_target_dismissed_during_the_job_is_not_stored() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut service, _notes) = three_notes(dir.path());
+        let snapshot = service.snapshot_for_note("a").expect("snapshot");
+        service.dismiss_suggestion("a", "b");
+
+        let links = vec![candidate("b"), candidate("c")];
+        service.store_discovery_result(&snapshot, links.clone(), links);
+
+        assert_eq!(suggested(&service, "a"), ["c", "c"]);
+    }
+
+    #[test]
+    fn suggestions_cached_by_the_old_ranking_are_dropped_once() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (mut service, notes) = three_notes(dir.path());
+        for _ in 0..3 {
+            run_job(&mut service, &["a", "b", "c"]);
+        }
+        service.dismiss_suggestion("a", "b");
+        // A record as the previous version wrote it.
+        let path = service.note_file_path("a");
+        let mut old: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        old.as_object_mut().unwrap().remove("ranking_version");
+        std::fs::write(&path, old.to_string()).unwrap();
+
+        let mut service = LinkDiscoveryService::new(dir.path().to_path_buf());
+        service.bootstrap(&notes);
+        assert!(suggested(&service, "a").is_empty());
+        assert!(!suggested(&service, "b").is_empty());
+        assert!(service.stored_notes["a"].dismissed_target_ids.contains("b"));
+
+        assert_eq!(run_job(&mut service, &["c"]).as_deref(), Some("a"));
+        let mut service = LinkDiscoveryService::new(dir.path().to_path_buf());
+        service.bootstrap(&notes);
+        assert_eq!(suggested(&service, "a"), ["c", "c"]);
+        assert_eq!(run_job(&mut service, &[]), None);
+    }
+
+    #[test]
+    fn cjk_profiles_of_the_old_splitter_are_rebuilt_once_and_english_ones_kept() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let notes = [
+            make_note(
+                "zh",
+                "京都旅行预算",
+                "京都旅行预算是三千元，酒店预订五天。",
+                &["trip"],
+                &[],
+            ),
+            make_note(
+                "en",
+                "Travel budget",
+                "The hotel is booked for five days.",
+                &["trip"],
+                &[],
+            ),
+        ];
+        LinkDiscoveryService::new(dir.path().to_path_buf()).bootstrap(&notes);
+        // Records as the previous version wrote them.
+        for note in &notes {
+            let service = LinkDiscoveryService::new(dir.path().to_path_buf());
+            let mut record = service.record(&note.id).unwrap();
+            let hashed = format!("{}\n{}\n{}", note.title, note.content, note.tags.join(","));
+            record.profile.content_hash = stable_hash_string(&hashed);
+            record.profile.term_vector = HashMap::from([("old".to_string(), 1.0)]);
+            write_atomic(
+                &service.note_file_path(&note.id),
+                &serde_json::to_vec(&record).unwrap(),
+            )
+            .unwrap();
+        }
+
+        let mut service = LinkDiscoveryService::new(dir.path().to_path_buf());
+        BUILD_PROFILE_CALLS.with(|calls| calls.set(0));
+        service.bootstrap(&notes);
+        assert!(service.stored_notes["zh"]
+            .profile
+            .term_vector
+            .contains_key("预算"));
+        assert!(service.stored_notes["en"]
+            .profile
+            .term_vector
+            .contains_key("old"));
+        LinkDiscoveryService::new(dir.path().to_path_buf()).bootstrap(&notes);
+        assert_eq!(BUILD_PROFILE_CALLS.with(|calls| calls.get()), 1);
+    }
+
+    #[test]
+    fn queue_prioritizes_dirty_before_stale() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let mut service = LinkDiscoveryService::new(temp_dir.path().to_path_buf());
-        service.enqueue("note-b".to_string(), QueuePriority::Sweep);
+        service.enqueue("note-b".to_string(), QueuePriority::Stale);
         service.enqueue("note-a".to_string(), QueuePriority::Dirty);
 
         let job = service
@@ -1836,7 +1711,7 @@ mod tests {
     }
 
     #[test]
-    fn content_change_clears_dismissals_and_marks_stale() {
+    fn content_change_keeps_dismissals_and_marks_stale() {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let mut service = LinkDiscoveryService::new(temp_dir.path().to_path_buf());
         let note = make_note("n1", "Source", "Initial content", &["ai"], &[]);
@@ -1847,23 +1722,11 @@ mod tests {
         service.sync_note(&updated);
 
         let snapshot = service.snapshot_for_note("n1").expect("snapshot");
-        assert!(snapshot.dismissed_target_ids.is_empty());
+        assert!(snapshot.dismissed_target_ids.contains("target-1"));
+        service.bootstrap(&[make_note("n1", "Source", "Third content", &["ai"], &[])]);
+        let snapshot = service.snapshot_for_note("n1").expect("snapshot");
+        assert!(snapshot.dismissed_target_ids.contains("target-1"));
         assert!(service.stored_notes.get("n1").expect("record").is_stale);
-    }
-
-    #[test]
-    fn parse_llm_response_reads_json_updates() {
-        let response = r#"
-        [
-          {"id":"note-2","type":"supports","confidence":0.88,"reason":"Evidence overlaps"}
-        ]
-        "#;
-
-        let parsed = parse_llm_rerank_response(response);
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].target_id, "note-2");
-        assert_eq!(parsed[0].link_type, "supports");
-        assert_eq!(parsed[0].confidence, 0.88);
     }
 
     #[test]
@@ -1887,7 +1750,7 @@ mod tests {
 
         service.bootstrap(&notes);
 
-        assert_eq!(service.profiles.len(), 1000);
+        assert_eq!(service.stored_notes.len(), 1000);
         assert!(!service.queue.is_empty());
     }
 
@@ -1916,8 +1779,11 @@ mod tests {
 
         assert_eq!(BUILD_PROFILE_CALLS.with(|calls| calls.get()), 1);
         assert_eq!(RECORD_WRITES.with(|writes| writes.get()), 1);
-        assert_eq!(service.profiles["note-7"].summary, "Edited body");
+        assert_eq!(
+            service.stored_notes["note-7"].profile.summary,
+            "Edited body"
+        );
         // Reused profiles keep their text-derived fields.
-        assert!(!service.profiles["note-8"].key_terms.is_empty());
+        assert!(!service.stored_notes["note-8"].profile.key_terms.is_empty());
     }
 }

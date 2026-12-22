@@ -36,8 +36,7 @@
 </template>
 
 <script setup>
-// Extracted verbatim from TwinReviewView.vue (Task 4.3). Pure static content —
-// no store dependency.
+// Pure static content — no store dependency.
 const tutorialButtonGroups = [
   {
     title: 'Canvas Buttons',
@@ -51,7 +50,7 @@ const tutorialButtonGroups = [
       { name: 'Create Reflection Card', description: 'Generates the Decision Mirror answer.' },
       { name: 'Useful', description: 'Marks the reflection as useful evidence.' },
       { name: 'Not Me', description: 'Records that the mirror misrepresented the user.' },
-      { name: 'Save Insight', description: 'Saves the reflection as a reasoning-pattern insight.' },
+      { name: 'Save Insight', description: 'Asks for a sentence in your own words and saves that as a reasoning-pattern insight.' },
       { name: 'Reject Pattern', description: 'Rejects the inferred pattern behind the reflection.' },
       { name: 'Open in Twin', description: 'Jumps to the decision record in Twin Workspace.' }
     ]
@@ -59,7 +58,6 @@ const tutorialButtonGroups = [
   {
     title: 'Twin Workspace Buttons',
     items: [
-      { name: 'Run Records', description: 'Infer candidate user records from Canvas traces and feedback.' },
       { name: 'Run Constitution', description: 'Infer Constitution items and Action Gaps from records and decisions.' },
       { name: 'Overview', description: 'Shows health summary, recent decisions, action gaps, and pending review.' },
       { name: 'Constitution', description: 'Review values, tastes, constraints, somatic cues, and reasoning principles.' },
@@ -73,16 +71,8 @@ const tutorialButtonGroups = [
       { name: 'Private', description: 'Exclude it from live twin context.' },
       { name: 'No Train', description: 'Preserve locally but exclude from model, training, and export use.' },
       { name: 'Reject', description: 'Remove it from future twin context.' },
-      { name: 'Save Setup', description: 'Turns setup entries into evidence-backed Constitution seed items.' }
-    ]
-  },
-  {
-    title: 'Config Buttons',
-    items: [
-      { name: 'Preset', description: 'Choose Balanced, Stricter Evidence, Find Blind Spots, or Push Next Action.' },
-      { name: 'Advanced', description: 'Reveals scoring and retrieval sliders.' },
-      { name: 'Reset', description: 'Restores default Decision Mirror settings.' },
-      { name: 'Export Benchmark', description: 'Exports decision episodes, Reflection Cards, scores, evidence packets, and outcomes.' }
+      { name: 'Save Setup', description: 'Turns setup entries into evidence-backed Constitution seed items.' },
+      { name: 'Export Benchmark', description: 'On the Overview tab. Exports decisions, Reflection Cards, evidence packets, and outcomes.' }
     ]
   }
 ]

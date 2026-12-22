@@ -42,7 +42,6 @@
     "vue-router": "^4.2.0"
   },
   "devDependencies": {
-    "@pinia/testing": "^0.1.0",
     "@tauri-apps/cli": "^2.13.1",
     "@vitejs/plugin-vue": "^6.0.3",
     "@vitest/coverage-v8": "^4.0.16",
@@ -51,7 +50,6 @@
     "eslint": "^8.55.0",
     "eslint-plugin-vue": "^9.19.0",
     "jsdom": "^23.0.0",
-    "msw": "^2.0.0",
     "prettier": "^3.1.0",
     "sharp": "^0.35.4",
     "vite": "^8.0.16",

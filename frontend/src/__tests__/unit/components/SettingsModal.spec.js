@@ -2,13 +2,12 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import SettingsModal from '@/components/SettingsModal.vue'
 
-const { settingsGet, settingsStatus, settingsUpdate, pickVaultFolder, validateOpenRouterKey, getOllamaStatus, listOllamaModels, getModels, getMcpStatus, themeStore, toast, routerPush } = vi.hoisted(() => ({
+const { settingsGet, settingsStatus, settingsUpdate, pickVaultFolder, validateOpenRouterKey, listOllamaModels, getModels, getMcpStatus, themeStore, toast, routerPush } = vi.hoisted(() => ({
   settingsGet: vi.fn(),
   settingsStatus: vi.fn(),
   settingsUpdate: vi.fn(),
   pickVaultFolder: vi.fn(),
   validateOpenRouterKey: vi.fn(),
-  getOllamaStatus: vi.fn(),
   listOllamaModels: vi.fn(),
   getModels: vi.fn(),
   getMcpStatus: vi.fn(),
@@ -29,7 +28,6 @@ vi.mock('@/api/client', () => ({
     update: settingsUpdate,
     pickVaultFolder,
     validateOpenRouterKey,
-    getOllamaStatus,
     listOllamaModels
   },
   mcp: {
@@ -66,16 +64,9 @@ describe('SettingsModal', () => {
       ollama_base_url: 'http://localhost:11434',
       ollama_model: '',
       smart_web_search: true,
-      background_link_discovery_enabled: true,
-      background_link_discovery_llm_enabled: false
+      background_link_discovery_enabled: true
     })
     settingsStatus.mockResolvedValue({ has_key: true })
-    getOllamaStatus.mockResolvedValue({
-      available: true,
-      base_url: 'http://localhost:11434',
-      model_count: 1,
-      selected_model_available: true
-    })
     listOllamaModels.mockResolvedValue([
       { id: 'llama3.1:8b', name: 'llama3.1:8b', provider: 'Ollama' }
     ])
@@ -176,13 +167,16 @@ describe('SettingsModal', () => {
 
     await flushPromises()
 
+    expect(wrapper.text()).not.toContain('reranking')
     const checkboxes = wrapper.findAll('input[type="checkbox"]')
-    await checkboxes.at(3).setValue(true)
+    await checkboxes.at(2).setValue(false)
     await wrapper.find('.save-btn').trigger('click')
 
     expect(settingsUpdate).toHaveBeenCalledWith(expect.objectContaining({
-      background_link_discovery_enabled: true,
-      background_link_discovery_llm_enabled: true
+      background_link_discovery_enabled: false
+    }))
+    expect(settingsUpdate).toHaveBeenCalledWith(expect.not.objectContaining({
+      background_link_discovery_llm_enabled: expect.anything()
     }))
   })
 
@@ -206,6 +200,47 @@ describe('SettingsModal', () => {
     })
   })
 
+  it('asks before a vault switch and saves nothing when the user declines', async () => {
+    const beforeVaultSwitch = vi.fn().mockResolvedValue(false)
+    const wrapper = mount(SettingsModal, {
+      props: { modelValue: true, isSetup: false, beforeVaultSwitch }
+    })
+    await flushPromises()
+
+    await wrapper.find('.vault-input').setValue('D:\\Other')
+    await wrapper.find('.save-btn').trigger('click')
+    await flushPromises()
+    expect(settingsUpdate).not.toHaveBeenCalled()
+    expect(wrapper.emitted('saved')).toBeUndefined()
+
+    beforeVaultSwitch.mockResolvedValue(true)
+    await wrapper.find('.save-btn').trigger('click')
+    await flushPromises()
+    expect(settingsUpdate).toHaveBeenCalledWith(expect.objectContaining({ vault_path: 'D:\\Other' }))
+  })
+
+  it('cannot be dismissed while a save is running', async () => {
+    let resolveUpdate
+    settingsUpdate.mockReturnValueOnce(new Promise((resolve) => { resolveUpdate = resolve }))
+    const wrapper = mount(SettingsModal, { props: { modelValue: true, isSetup: false } })
+    await flushPromises()
+    await wrapper.find('.save-btn').trigger('click')
+
+    for (const selector of ['.cancel-btn', '.close-btn', '.base-modal-overlay']) {
+      await wrapper.find(selector).trigger('click')
+    }
+    for (const label of ['Import Content', 'Send Feedback']) {
+      await wrapper.findAll('button').find((button) => button.text() === label).trigger('click')
+    }
+    expect(wrapper.emitted('update:modelValue')).toBeUndefined()
+    expect(wrapper.emitted('open-feedback')).toBeUndefined()
+    expect(routerPush).not.toHaveBeenCalled()
+
+    resolveUpdate()
+    await flushPromises()
+    expect(wrapper.emitted('update:modelValue')).toEqual([[false]])
+  })
+
   it('shows and saves the local Ollama digital twin model settings', async () => {
     settingsGet.mockResolvedValue({
       vault_path: 'C:\\Vault',
@@ -215,8 +250,7 @@ describe('SettingsModal', () => {
       ollama_base_url: 'http://localhost:11434',
       ollama_model: 'llama3.1:8b',
       smart_web_search: true,
-      background_link_discovery_enabled: true,
-      background_link_discovery_llm_enabled: false
+      background_link_discovery_enabled: true
     })
 
     const wrapper = mount(SettingsModal, {

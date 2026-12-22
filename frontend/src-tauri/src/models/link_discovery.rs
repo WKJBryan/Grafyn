@@ -37,7 +37,6 @@ fn default_queue_status() -> String {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LinkDiscoveryStatus {
     pub enabled: bool,
-    pub llm_enabled: bool,
     pub is_running: bool,
     pub queue_size: usize,
     pub pending_notes: usize,

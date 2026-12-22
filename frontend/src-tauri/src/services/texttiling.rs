@@ -4,7 +4,7 @@
 //! No embeddings needed — uses term frequency vectors via the SimilarityProvider trait.
 //!
 //! Algorithm:
-//! 1. Strip YAML frontmatter + code blocks
+//! 1. Strip YAML frontmatter
 //! 2. Group words into pseudo-sentences (default 20 words each)
 //! 3. Group pseudo-sentences into blocks (default 5 = ~100 words per block)
 //! 4. Compute TF cosine similarity between adjacent blocks
@@ -15,14 +15,26 @@
 //! 9. Remap boundaries to original text offsets, snapping to nearest \n\n
 
 use crate::services::similarity::{SimilarityProvider, TfIdfProvider};
+use crate::services::words::is_cjk;
 use lazy_static::lazy_static;
 use regex::Regex;
 
 lazy_static! {
     /// YAML frontmatter pattern
     static ref FRONTMATTER_RE: Regex = Regex::new(r"(?s)\A---\n.*?\n---\n?").unwrap();
-    /// Fenced code block removal
-    static ref CODE_BLOCK_RE: Regex = Regex::new(r"(?s)```.*?```").unwrap();
+}
+
+/// Most CJK characters in one chunk. At one token each, eight fit the default prompt budget.
+const MAX_CJK_CHARS: usize = 500;
+
+/// Rough token count: ~1.33 tokens per English word, one per CJK character.
+pub fn estimate_tokens(text: &str) -> usize {
+    let cjk = text.chars().filter(|c| is_cjk(*c)).count();
+    // chars/4 floor keeps minified JSON (few whitespace splits) from counting as ~1 word.
+    std::cmp::max(
+        text.split_whitespace().count() * 4 / 3,
+        cjk + (text.chars().count() - cjk) / 4,
+    ) + 1
 }
 
 /// A text segment identified by TextTiling.
@@ -75,20 +87,11 @@ fn strip_frontmatter(text: &str) -> (&str, usize) {
     }
 }
 
-/// Remove fenced code blocks from text (for cleaner TF computation).
-fn strip_code_blocks(text: &str) -> String {
-    CODE_BLOCK_RE.replace_all(text, " ").to_string()
-}
-
 // ── Pseudo-sentence and block creation ───────────────────────────────────
 
 /// Group words into pseudo-sentences of fixed size.
 fn create_pseudo_sentences(text: &str, size: usize) -> Vec<Vec<String>> {
-    let words: Vec<String> = text
-        .split_whitespace()
-        .map(|w| w.to_lowercase())
-        .filter(|w| w.len() >= 2)
-        .collect();
+    let words: Vec<String> = text.split_whitespace().map(str::to_lowercase).collect();
 
     let chunk_size = size.max(1);
     words
@@ -368,11 +371,8 @@ pub fn segment(text: &str, config: &TextTilingConfig) -> Vec<TextSegment> {
         }];
     }
 
-    // Strip code blocks for TF computation only
-    let clean = strip_code_blocks(content);
-
-    // Create pseudo-sentences and blocks
-    let pseudo_sentences = create_pseudo_sentences(&clean, config.pseudo_sentence_size);
+    // Boundaries map back by word position, so count every word of the original text
+    let pseudo_sentences = create_pseudo_sentences(content, config.pseudo_sentence_size);
     let blocks = create_blocks(&pseudo_sentences, config.block_size);
 
     if blocks.len() < 3 {
@@ -467,11 +467,135 @@ pub fn segment(text: &str, config: &TextTilingConfig) -> Vec<TextSegment> {
     segments
 }
 
+/// Cut the segments of `text` that hold too many CJK characters into even parts at sentence
+/// ends. `segment` counts words between spaces, so it leaves a long Chinese note in one piece
+/// that no prompt budget has room for.
+pub fn split_long_cjk(text: &str, segments: Vec<TextSegment>) -> Vec<TextSegment> {
+    let text = text.trim(); // `segment` counts its offsets from here
+    let mut parts = Vec::new();
+    for segment in segments {
+        let source = &text[segment.start_char..segment.end_char];
+        let total = source.chars().filter(|c| is_cjk(*c)).count();
+        if total <= MAX_CJK_CHARS {
+            parts.push(segment);
+            continue;
+        }
+        let size = total.div_ceil(total.div_ceil(MAX_CJK_CHARS));
+        let mut start = 0;
+        let mut count = 0;
+        for (index, c) in source.char_indices() {
+            count += usize::from(is_cjk(c));
+            let end = index + c.len_utf8();
+            let next = source[end..].chars().next();
+            let sentence_ends = "。！？!?\n".contains(c)
+                && !next.is_some_and(|n| "」』”’）".contains(n))
+                || c == '.' && next.is_some_and(char::is_whitespace);
+            // Text without sentence ends is cut anyway at twice the size.
+            if next.is_some() && !(count >= size && sentence_ends || count >= 2 * size) {
+                continue;
+            }
+            let content = source[start..end].trim();
+            if !content.is_empty() {
+                parts.push(TextSegment {
+                    start_char: segment.start_char + start,
+                    end_char: segment.start_char + end,
+                    content: content.to_string(),
+                    depth_score: if start == 0 { segment.depth_score } else { 0.0 },
+                });
+            }
+            start = end;
+            count = 0;
+        }
+    }
+    parts
+}
+
 // ── Tests ────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::note::Note;
+    use crate::services::chunk_index::ChunkIndex;
+    use crate::services::graph_index::GraphIndex;
+    use crate::services::retrieval::RetrievalService;
+
+    #[test]
+    fn estimate_tokens_counts_unspaced_text_by_characters() {
+        assert_eq!(estimate_tokens(&"x".repeat(400)), 101);
+        assert_eq!(estimate_tokens("Prompt 1"), 3);
+        assert_eq!(estimate_tokens("one two three four five six"), 9);
+    }
+
+    #[test]
+    fn long_cjk_text_is_cut_at_sentence_ends_and_stays_complete() {
+        let sentence = "知识管理的第一步是把读书笔记整理成卡片，然后再连起来。";
+        let korean = "프로젝트 회의에서 예산과 일정을 다시 정리했습니다. ";
+        let squash = |text: &str| text.split_whitespace().collect::<String>();
+        for (text, ending) in [
+            (format!("  {}", sentence.repeat(400)), "。"),
+            (korean.repeat(400), "."),
+            ("字".repeat(10_000), ""),
+        ] {
+            let one_piece = TextTilingConfig {
+                min_segment_words: 10_000,
+                ..Default::default()
+            };
+            let parts = split_long_cjk(&text, segment(&text, &one_piece));
+            assert!(parts.len() >= 10);
+            let trimmed = text.trim();
+            let mut end = 0;
+            for part in &parts {
+                assert!(estimate_tokens(&part.content) <= 1_001);
+                assert!(part.content.ends_with(ending));
+                assert_eq!(part.start_char, end);
+                assert_eq!(trimmed[part.start_char..part.end_char].trim(), part.content);
+                end = part.end_char;
+            }
+            assert_eq!(end, trimmed.len());
+            let joined: String = parts.iter().map(|part| part.content.as_str()).collect();
+            assert_eq!(squash(&joined), squash(&text));
+        }
+    }
+
+    #[test]
+    fn estimate_tokens_counts_each_cjk_character() {
+        assert_eq!(estimate_tokens(&"你好".repeat(50)), 101);
+        assert_eq!(estimate_tokens("ひらカナ한글"), 7);
+        assert_eq!(estimate_tokens(&format!("你好{}", "x".repeat(400))), 103);
+    }
+
+    #[test]
+    fn unspaced_chunks_stay_inside_the_retrieval_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut index = ChunkIndex::new(dir.path().to_path_buf()).unwrap();
+        let retrieval = RetrievalService::new(dir.path().to_path_buf());
+        for (id, content) in [
+            (
+                "json",
+                format!("{{\"walrus\":[{}1]}}", "1234,".repeat(4000)),
+            ),
+            ("prose", "The walrus sleeps on the ice.".to_string()),
+        ] {
+            let note = Note {
+                id: id.to_string(),
+                title: id.to_string(),
+                content,
+                ..Default::default()
+            };
+            index.index_note_chunks(&note).unwrap();
+        }
+        index.commit().unwrap();
+        assert_eq!(index.search_chunks("walrus", 10).unwrap().len(), 2);
+
+        let chunks = retrieval
+            .retrieve_chunks(&index, &GraphIndex::new(), "walrus", 4000, &[])
+            .unwrap();
+
+        let characters: usize = chunks.iter().map(|c| c.text.chars().count()).sum();
+        assert!(characters / 4 <= 4000, "sent {characters} characters");
+        assert_eq!(chunks[0].parent_note_id, "prose");
+    }
 
     #[test]
     fn test_create_pseudo_sentences() {
@@ -575,6 +699,29 @@ mod tests {
     }
 
     #[test]
+    fn boundaries_match_the_text_after_code_blocks_and_bullets() {
+        let code = format!("```\n{}```", "let total = add(left, right);\n".repeat(60));
+        let bullets = "- pasta sauce\n".repeat(200);
+        let rust = "Rust borrow checker validates references while ownership prevents data races. "
+            .repeat(40);
+        let ocean =
+            "Coral reefs shelter tropical fish near warm shallow ocean currents. ".repeat(40);
+
+        for intro in [code, bullets] {
+            let text = format!("{intro}\n\n{rust}\n\n{ocean}");
+            let segments = segment(&text, &TextTilingConfig::default());
+            let starts: Vec<_> = segments
+                .iter()
+                .map(|s| s.content.chars().take(20).collect::<String>())
+                .collect();
+            assert!(
+                starts.iter().any(|start| start.starts_with("Coral reefs")),
+                "no segment starts at the topic change: {starts:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_segment_uniform_text() {
         // Same topic throughout — should produce few segments
         let uniform = (0..10)
@@ -624,15 +771,6 @@ mod tests {
         assert!(content.contains("Actual content"));
         assert!(!content.contains("title: Test"));
         assert!(offset > 0);
-    }
-
-    #[test]
-    fn test_strip_code_blocks() {
-        let text = "Before\n```rust\nfn main() {}\n```\nAfter";
-        let cleaned = strip_code_blocks(text);
-        assert!(cleaned.contains("Before"));
-        assert!(cleaned.contains("After"));
-        assert!(!cleaned.contains("fn main"));
     }
 
     #[test]

@@ -28,7 +28,7 @@ describe('Canvas Store', () => {
 
     const store = useCanvasStore()
     store.currentSession = { id: 'session-1', prompt_tiles: [], debates: [] }
-    await store.sendPrompt('Hello', ['openai/gpt-4'])
+    await store.sendPrompt({ prompt: 'Hello', models: ['openai/gpt-4'] })
 
     expect(store.currentSession.prompt_tiles[0].responses['openai/gpt-4'].cost_usd).toBe(0.002341)
   })
@@ -38,6 +38,29 @@ describe('Canvas Store', () => {
     vi.clearAllMocks()
     listenMock.mockResolvedValue(unlistenMock)
   })
+
+  it('sendPrompt waits for the models the backend chose, not the ones it asked for', async () => {
+    let streamHandler
+    listenMock.mockImplementation(async (_eventName, handler) => {
+      streamHandler = handler
+      return unlistenMock
+    })
+    vi.spyOn(apiClient.canvas, 'sendPrompt').mockImplementation(async () => {
+      streamHandler({ payload: { session_id: 'session-1', type: 'tile_created', tile: {
+        id: 'tile-1', responses: { 'llama3.1:8b': { content: '', status: 'pending' } }
+      } } })
+      streamHandler({ payload: { session_id: 'session-1', type: 'chunk', tile_id: 'tile-1', model_id: 'llama3.1:8b', chunk: 'Hi' } })
+      streamHandler({ payload: { session_id: 'session-1', type: 'complete', tile_id: 'tile-1', model_id: 'llama3.1:8b' } })
+      return 'tile-1'
+    })
+
+    const store = useCanvasStore()
+    store.currentSession = { id: 'session-1', prompt_tiles: [], debates: [] }
+    await store.sendPrompt({ prompt: 'Hello', models: ['openai/gpt-4o'] })
+
+    expect(store.streamingModels.size).toBe(0)
+    expect(store.currentSession.prompt_tiles[0].responses['llama3.1:8b'].content).toBe('Hi')
+  }, 1000)
 
   it('thinkHarderFromResponse creates a same-model full-history request with deeper defaults and no max token cap', async () => {
     let streamHandler
@@ -95,25 +118,16 @@ describe('Canvas Store', () => {
     expect(sendPromptSpy.mock.calls[0][1]).not.toHaveProperty('max_tokens')
   })
 
-  it('loadModels surfaces a failure via store.error instead of failing silently', async () => {
+  it('a failed model list and a failed session list each reject with their own error', async () => {
     vi.spyOn(apiClient.canvas, 'getModels').mockRejectedValue(new Error('OpenRouter unreachable'))
+    vi.spyOn(apiClient.canvas, 'list').mockRejectedValue(new Error('file is locked'))
 
     const store = useCanvasStore()
-    await store.loadModels()
+    const results = await Promise.allSettled([store.loadModels(), store.loadSessions()])
 
-    expect(store.error).toBe('OpenRouter unreachable')
+    expect(results.map(result => result.reason?.message)).toEqual(['OpenRouter unreachable', 'file is locked'])
     expect(store.availableModels).toEqual([])
-  })
-
-  it('loadModels clears a previous error on success', async () => {
-    const store = useCanvasStore()
-    store.error = 'stale error'
-    vi.spyOn(apiClient.canvas, 'getModels').mockResolvedValue([{ id: 'openai/gpt-4o', name: 'GPT-4o' }])
-
-    await store.loadModels()
-
-    expect(store.error).toBe(null)
-    expect(store.availableModels).toEqual([{ id: 'openai/gpt-4o', name: 'GPT-4o' }])
+    expect(store.loading).toBe(false)
   })
 
   it('sendPrompt includes reasoning effort and omits max_tokens for normal prompts', async () => {
@@ -142,22 +156,13 @@ describe('Canvas Store', () => {
       debates: []
     }
 
-    await store.sendPrompt(
-      'Hello',
-      ['openai/gpt-4'],
-      null,
-      0.7,
-      null,
-      null,
-      null,
-      'knowledge_search',
-      'advisor',
-      false,
-      5,
-      'standard',
-      null,
-      'medium'
-    )
+    await store.sendPrompt({
+      prompt: 'Hello',
+      models: ['openai/gpt-4'],
+      contextMode: 'knowledge_search',
+      twinAnswerMode: 'advisor',
+      reasoningEffort: 'medium'
+    })
 
     expect(sendPromptSpy).toHaveBeenCalledWith('session-1', expect.objectContaining({
       prompt: 'Hello',
@@ -204,7 +209,7 @@ describe('Canvas Store', () => {
       debates: []
     }
 
-    await store.startDebate(['tile-low', 'tile-high'], ['openai/gpt-4'], 'auto', 3)
+    await store.startDebate(['tile-low', 'tile-high'], ['openai/gpt-4'], 3)
 
     expect(startDebateSpy).toHaveBeenCalledWith('session-1', expect.objectContaining({
       source_tile_ids: ['tile-low', 'tile-high'],
@@ -349,13 +354,12 @@ describe('Canvas Store', () => {
 
     await expect(store.continueDebate('debate-1', '   ')).rejects.toThrow(/prompt/i)
     expect(continueDebateSpy).not.toHaveBeenCalled()
-    expect(store.error).toMatch(/prompt/i)
 
     await expect(store.continueDebate('debate-1', undefined)).rejects.toThrow(/prompt/i)
     expect(continueDebateSpy).not.toHaveBeenCalled()
   })
 
-  it('sendPrompt includes twin answer mode and context policy for Twin Mode', async () => {
+  it('sendPrompt includes twin answer mode for Twin Mode', async () => {
     let streamHandler
     listenMock.mockImplementation(async (_eventName, handler) => {
       streamHandler = handler
@@ -381,24 +385,19 @@ describe('Canvas Store', () => {
       debates: []
     }
 
-    await store.sendPrompt(
-      'What would my twin consider?',
-      ['openai/gpt-4'],
-      null,
-      0.7,
-      null,
-      null,
-      null,
-      'twin',
-      'simulation'
-    )
+    await store.sendPrompt({
+      prompt: 'What would my twin consider?',
+      models: ['openai/gpt-4'],
+      contextMode: 'twin',
+      twinAnswerMode: 'simulation'
+    })
 
     expect(sendPromptSpy).toHaveBeenCalledWith('session-1', expect.objectContaining({
       context_mode: 'twin',
       twin_answer_mode: 'simulation',
-      twin_context_policy: 'approved_plus_relevant_candidates',
       twin_llm_provider: null
     }))
+    expect(sendPromptSpy.mock.calls[0][1]).not.toHaveProperty('twin_context_policy')
   })
 
   it('sendPrompt includes prompt-level twin provider override', async () => {
@@ -427,23 +426,13 @@ describe('Canvas Store', () => {
       debates: []
     }
 
-    await store.sendPrompt(
-      'What would my twin consider?',
-      ['openai/gpt-4'],
-      null,
-      0.7,
-      null,
-      null,
-      null,
-      'twin',
-      'advisor',
-      false,
-      5,
-      'standard',
-      null,
-      'none',
-      'ollama'
-    )
+    await store.sendPrompt({
+      prompt: 'What would my twin consider?',
+      models: ['openai/gpt-4'],
+      contextMode: 'twin',
+      twinAnswerMode: 'advisor',
+      twinLlmProvider: 'ollama'
+    })
 
     expect(sendPromptSpy).toHaveBeenCalledWith('session-1', expect.objectContaining({
       context_mode: 'twin',
@@ -483,21 +472,15 @@ describe('Canvas Store', () => {
       stakes: 'Product direction'
     }
 
-    await store.sendPrompt(
-      'Should we build Decision Mirror?',
-      ['openai/gpt-4'],
-      null,
-      0.4,
-      null,
-      null,
-      null,
-      'twin',
-      'advisor',
-      false,
-      5,
-      'decision',
+    await store.sendPrompt({
+      prompt: 'Should we build Decision Mirror?',
+      models: ['openai/gpt-4'],
+      temperature: 0.4,
+      contextMode: 'twin',
+      twinAnswerMode: 'advisor',
+      promptType: 'decision',
       decisionMetadata
-    )
+    })
 
     expect(sendPromptSpy).toHaveBeenCalledWith('session-1', expect.objectContaining({
       prompt_type: 'decision',
@@ -507,56 +490,17 @@ describe('Canvas Store', () => {
     }))
   })
 
-  it('wraps Decision Mirror digest and outcome twin APIs', async () => {
-    vi.spyOn(apiClient.twin, 'listMemoryDigest').mockResolvedValue([{ id: 'digest-1' }])
-    vi.spyOn(apiClient.twin, 'reviewMemoryDigestItem').mockResolvedValue({ id: 'digest-1', state: 'kept' })
-    vi.spyOn(apiClient.twin, 'listDecisionEpisodes').mockResolvedValue([{ id: 'decision-1' }])
-    vi.spyOn(apiClient.twin, 'updateDecisionOutcome').mockResolvedValue({ id: 'decision-1', outcome: 'shipped' })
-    vi.spyOn(apiClient.twin, 'getDecisionMirrorConfig').mockResolvedValue({ preset: 'balanced' })
-    vi.spyOn(apiClient.twin, 'updateDecisionMirrorConfig').mockResolvedValue({ preset: 'evidence_strict' })
-    vi.spyOn(apiClient.twin, 'resetDecisionMirrorConfig').mockResolvedValue({ preset: 'balanced' })
-
-    const store = useCanvasStore()
-
-    await expect(store.listMemoryDigest()).resolves.toEqual([{ id: 'digest-1' }])
-    await store.reviewMemoryDigestItem('digest-1', 'keep')
-    expect(apiClient.twin.reviewMemoryDigestItem).toHaveBeenCalledWith('digest-1', {
-      action: 'keep',
-      rationale: null
-    })
-
-    await expect(store.listDecisionEpisodes()).resolves.toEqual([{ id: 'decision-1' }])
-    await store.updateDecisionOutcome('decision-1', { outcome: 'shipped' })
-    expect(apiClient.twin.updateDecisionOutcome).toHaveBeenCalledWith('decision-1', {
-      outcome: 'shipped'
-    })
-
-    await expect(store.getDecisionMirrorConfig()).resolves.toEqual({ preset: 'balanced' })
-    await store.updateDecisionMirrorConfig({ preset: 'evidence_strict' })
-    expect(apiClient.twin.updateDecisionMirrorConfig).toHaveBeenCalledWith({
-      preset: 'evidence_strict'
-    })
-    await expect(store.resetDecisionMirrorConfig()).resolves.toEqual({ preset: 'balanced' })
-  })
-
-  it('regenerateResponse stores the backend error text on response.error_message', async () => {
-    let streamHandler
-    listenMock.mockImplementation(async (_eventName, handler) => {
-      streamHandler = handler
-      return unlistenMock
-    })
-
-    const regenerateSpy = vi.spyOn(apiClient.canvas, 'regenerateResponse').mockImplementation(async () => {
-      streamHandler({
-        payload: {
-          session_id: 'session-1',
-          type: 'error',
-          tile_id: 'tile-1',
-          model_id: 'openai/gpt-4',
-          error: 'OpenRouter request failed: rate limit exceeded'
-        }
-      })
-    })
+  it.each([
+    ['the call is rejected', async () => { throw 'rate limit exceeded' }],
+    ['the stream ends in an error', async (emit) => {
+      emit({ type: 'chunk', chunk: 'Half an ans' })
+      emit({ type: 'error', error: 'rate limit exceeded' })
+    }]
+  ])('regenerateResponse keeps the old answer when %s', async (_case, fail) => {
+    const broadcast = captureBroadcast()
+    const regenerateSpy = vi.spyOn(apiClient.canvas, 'regenerateResponse').mockImplementation(
+      () => fail(event => broadcast({ session_id: 'session-1', tile_id: 'tile-1', model_id: 'openai/gpt-4', ...event }))
+    )
 
     const store = useCanvasStore()
     store.currentSession = {
@@ -569,6 +513,7 @@ describe('Canvas Store', () => {
             'openai/gpt-4': {
               status: 'completed',
               content: 'Previous response',
+              cost_usd: 0.002,
               position: { x: 0, y: 0, width: 280, height: 200 }
             }
           }
@@ -577,14 +522,14 @@ describe('Canvas Store', () => {
       debates: []
     }
 
-    await store.regenerateResponse('tile-1', 'openai/gpt-4')
+    const failure = await store.regenerateResponse('tile-1', 'openai/gpt-4').catch(err => err)
 
+    expect(failure.message || failure).toBe('rate limit exceeded')
     expect(regenerateSpy).toHaveBeenCalledWith('session-1', 'tile-1', 'openai/gpt-4')
-    expect(store.currentSession.prompt_tiles[0].responses['openai/gpt-4']).toMatchObject({
-      status: 'error',
-      content: '',
-      error_message: 'OpenRouter request failed: rate limit exceeded'
-    })
+    const response = store.currentSession.prompt_tiles[0].responses['openai/gpt-4']
+    expect(response).toMatchObject({ status: 'completed', content: 'Previous response', cost_usd: 0.002 })
+    expect(response.error).toBeFalsy()
+    expect(store.streamingModels.size).toBe(0)
   })
 
   it('sendPrompt stores empty model completions as an error response', async () => {
@@ -631,12 +576,12 @@ describe('Canvas Store', () => {
       debates: []
     }
 
-    await store.sendPrompt('Hello', ['openai/gpt-4'])
+    await store.sendPrompt({ prompt: 'Hello', models: ['openai/gpt-4'] })
 
     expect(store.currentSession.prompt_tiles[0].responses['openai/gpt-4']).toMatchObject({
       status: 'error',
       content: '',
-      error_message: 'No response returned from model'
+      error: 'No response returned from model'
     })
   })
 
@@ -671,9 +616,9 @@ describe('Canvas Store', () => {
       debates: []
     }
 
-    const promiseA = store.sendPrompt('Prompt A', ['shared-model'])
+    const promiseA = store.sendPrompt({ prompt: 'Prompt A', models: ['shared-model'] })
     await flushPromises()
-    const promiseB = store.sendPrompt('Prompt B', ['shared-model'])
+    const promiseB = store.sendPrompt({ prompt: 'Prompt B', models: ['shared-model'] })
     await flushPromises()
 
     expect(handlers.length).toBe(2)
@@ -771,7 +716,7 @@ describe('Canvas Store', () => {
       debates: []
     }
 
-    const promise = store.sendPrompt('Prompt buffered', ['shared-model'])
+    const promise = store.sendPrompt({ prompt: 'Prompt buffered', models: ['shared-model'] })
     await flushPromises()
 
     // Invoke has NOT resolved yet — every tile-scoped event below lands in the buffer.
@@ -813,36 +758,6 @@ describe('Canvas Store', () => {
 
     // Buffered complete cleared its streaming key — no leak, no timeout wait.
     expect(store.streamingModels.size).toBe(0)
-  })
-
-  it('loadSession maps persisted backend errors onto response.error_message', async () => {
-    vi.spyOn(apiClient.canvas, 'get').mockResolvedValue({
-      id: 'session-1',
-      prompt_tiles: [
-        {
-          id: 'tile-1',
-          prompt: 'Hello',
-          responses: {
-            'openai/gpt-4': {
-              status: 'error',
-              content: '',
-              error: 'No response returned from model',
-              position: { x: 0, y: 0, width: 280, height: 200 }
-            }
-          }
-        }
-      ],
-      debates: []
-    })
-
-    const store = useCanvasStore()
-    await store.loadSession('session-1')
-
-    expect(store.currentSession.prompt_tiles[0].responses['openai/gpt-4']).toMatchObject({
-      status: 'error',
-      error: 'No response returned from model',
-      error_message: 'No response returned from model'
-    })
   })
 
   it('deleteTile removes the full descendant tree from the current session', async () => {
@@ -1051,7 +966,7 @@ describe('Canvas Store', () => {
     const store = useCanvasStore()
     store.currentSession = { id: 'session-1', prompt_tiles: [], debates: [] }
 
-    const promise = store.sendPrompt('Hello', ['openai/gpt-4'])
+    const promise = store.sendPrompt({ prompt: 'Hello', models: ['openai/gpt-4'] })
     await flushPromises()
 
     // Partial content streams in
@@ -1142,7 +1057,7 @@ describe('Canvas Store', () => {
     const store = useCanvasStore()
     store.currentSession = { id: 'session-A', prompt_tiles: [], debates: [] }
 
-    const promise = store.sendPrompt('Background prompt', ['openai/gpt-4'])
+    const promise = store.sendPrompt({ prompt: 'Background prompt', models: ['openai/gpt-4'] })
     await flushPromises()
 
     // User switches to session B while A's stream is still in flight
@@ -1210,7 +1125,7 @@ describe('Canvas Store', () => {
     })
   })
 
-  it('applyWorkingMemoryUpdate writes sibling keys and does not overwrite the toolbar subject', () => {
+  it('applyWorkingMemoryUpdate writes only the branch it belongs to', () => {
     const store = useCanvasStore()
     const memoryA = {
       version: 1,
@@ -1229,12 +1144,10 @@ describe('Canvas Store', () => {
       id: 'session-1',
       prompt_tiles: [],
       debates: [],
-      working_memory: memoryA,
       branch_memories: {
         'tile-1::model-a': memoryA
       }
     }
-    store.setToolbarBranchKey('tile-1::model-a')
 
     store.applyWorkingMemoryUpdate({
       session_id: 'session-1',
@@ -1244,7 +1157,6 @@ describe('Canvas Store', () => {
 
     expect(store.currentSession.branch_memories['tile-1::model-a']).toMatchObject({ goal: 'A dream' })
     expect(store.currentSession.branch_memories['tile-1::model-b']).toMatchObject({ goal: 'B dream' })
-    expect(store.currentSession.working_memory.goal).toBe('A dream')
 
     store.applyWorkingMemoryUpdate({
       session_id: 'session-1',
@@ -1252,17 +1164,8 @@ describe('Canvas Store', () => {
       working_memory: { ...memoryA, goal: 'A updated', version: 2 }
     })
 
-    expect(store.currentSession.working_memory.goal).toBe('A updated')
     expect(store.currentSession.branch_memories['tile-1::model-a'].goal).toBe('A updated')
     expect(store.currentSession.branch_memories['tile-1::model-b'].goal).toBe('B dream')
-
-    store.setToolbarBranchKey(null)
-    store.applyWorkingMemoryUpdate({
-      session_id: 'session-1',
-      branch_key: 'tile-1::model-b',
-      working_memory: { ...memoryB, goal: 'B is now the toolbar subject' }
-    })
-    expect(store.currentSession.working_memory.goal).toBe('B is now the toolbar subject')
   })
 
   it('applyWorkingMemoryUpdate ignores events for a different session and empty branch_key', () => {
@@ -1271,7 +1174,6 @@ describe('Canvas Store', () => {
       id: 'session-1',
       prompt_tiles: [],
       debates: [],
-      working_memory: { goal: 'keep' },
       branch_memories: {}
     }
 
@@ -1287,10 +1189,9 @@ describe('Canvas Store', () => {
     })
 
     expect(store.currentSession.branch_memories).toEqual({})
-    expect(store.currentSession.working_memory.goal).toBe('keep')
   })
 
-  it('mergeSavedSession keeps local branch_memories and overlays fetched keys', async () => {
+  it('mergeSavedSession drops branch memories the backend no longer has', async () => {
     const handlers = []
     listenMock.mockImplementation(async (_eventName, handler) => {
       handlers.push(handler)
@@ -1330,7 +1231,7 @@ describe('Canvas Store', () => {
       }
     }
 
-    const promise = store.sendPrompt('Hello', ['openai/gpt-4'])
+    const promise = store.sendPrompt({ prompt: 'Hello', models: ['openai/gpt-4'] })
     await flushPromises()
     broadcast({ session_id: 'session-1', type: 'session_saved' })
     await flushPromises()
@@ -1354,8 +1255,9 @@ describe('Canvas Store', () => {
     })
     await flushPromises()
 
-    expect(store.currentSession.branch_memories['tile-local::model-a'].goal).toBe('local only')
-    expect(store.currentSession.branch_memories['tile-fetched::model-b'].goal).toBe('from disk')
+    expect(store.currentSession.branch_memories).toEqual({
+      'tile-fetched::model-b': { goal: 'from disk', updated_at: '2026-09-19T01:00:00Z' }
+    })
 
     broadcast({ session_id: 'session-1', type: 'complete', tile_id: 'tile-1', model_id: 'openai/gpt-4' })
     await promise
@@ -1406,7 +1308,7 @@ describe('Canvas Store', () => {
 
     const store = useCanvasStore()
     store.currentSession = { id: 'session-A', prompt_tiles: [], debates: [] }
-    const promise = store.sendPrompt('A prompt', ['openai/gpt-4'])
+    const promise = store.sendPrompt({ prompt: 'A prompt', models: ['openai/gpt-4'] })
     await flushPromises()
 
     store.currentSession = { id: 'session-B', prompt_tiles: [], debates: [] }
@@ -1424,9 +1326,32 @@ describe('Canvas Store', () => {
     expect(store.currentSession.id).toBe('session-B')
   })
 
-  it('debate_complete does not reload an abandoned session', async () => {
+  it('a debate that ends while its canvas is being opened is not left running', async () => {
     const broadcast = captureBroadcast()
-    const getSpy = vi.spyOn(apiClient.canvas, 'get').mockResolvedValue({ id: 'session-A', prompt_tiles: [], debates: [] })
+    const saved = status => ({ id: 'session-A', prompt_tiles: [], debates: [{ id: 'debate-1', participating_models: ['m'], status }] })
+    vi.spyOn(apiClient.canvas, 'continueDebate').mockResolvedValue(undefined)
+    const replies = []
+    vi.spyOn(apiClient.canvas, 'get').mockImplementation(() => new Promise(resolve => replies.push(resolve)))
+
+    const store = useCanvasStore()
+    store.currentSession = saved('active')
+    const promise = store.continueDebate('debate-1', 'Go on')
+    await flushPromises()
+    store.currentSession = { id: 'session-B', prompt_tiles: [], debates: [] }
+
+    const opening = store.loadSession('session-A')
+    broadcast({ session_id: 'session-A', type: 'debate_complete', debate_id: 'debate-1' })
+    replies[0](saved('active'))
+    await opening
+    replies[1]?.(saved('completed'))
+    await promise
+
+    expect(store.currentSession.debates[0].status).toBe('completed')
+  })
+
+  it('debate_complete does not bring back an abandoned session', async () => {
+    const broadcast = captureBroadcast()
+    vi.spyOn(apiClient.canvas, 'get').mockResolvedValue({ id: 'session-A', prompt_tiles: [], debates: [] })
     vi.spyOn(apiClient.canvas, 'continueDebate').mockResolvedValue(undefined)
 
     const store = useCanvasStore()
@@ -1442,11 +1367,10 @@ describe('Canvas Store', () => {
     broadcast({ session_id: 'session-A', type: 'debate_complete', debate_id: 'debate-1' })
     await promise
 
-    expect(getSpy).not.toHaveBeenCalled()
     expect(store.currentSession.id).toBe('session-B')
   })
 
-  it('stream timeout is idle-based: chunks every 100s keep it alive past 240s, silence finalizes', async () => {
+  it('a slow stream still completes after minutes of silence', async () => {
     vi.useFakeTimers()
     try {
       const broadcast = captureBroadcast()
@@ -1462,21 +1386,19 @@ describe('Canvas Store', () => {
       const store = useCanvasStore()
       store.currentSession = { id: 'session-1', prompt_tiles: [], debates: [] }
       let settled = false
-      const promise = store.sendPrompt('Long run', ['m']).then(() => { settled = true })
-      await vi.advanceTimersByTimeAsync(0)
+      const promise = store.sendPrompt({ prompt: 'Long run', models: ['m'] }).then(() => { settled = true })
 
-      for (let i = 0; i < 3; i++) {
-        await vi.advanceTimersByTimeAsync(100000)
-        broadcast({ session_id: 'session-1', type: 'chunk', tile_id: 'tile-1', model_id: 'm', chunk: `${i}` })
-      }
-      await vi.advanceTimersByTimeAsync(100000) // 400s total, 100s idle
+      await vi.advanceTimersByTimeAsync(200000)
       expect(settled).toBe(false)
-      expect(store.currentSession.prompt_tiles[0].responses.m.content).toBe('012')
+      expect(unlistenMock).not.toHaveBeenCalled()
 
-      await vi.advanceTimersByTimeAsync(21000) // >120s idle
+      broadcast({ session_id: 'session-1', type: 'chunk', tile_id: 'tile-1', model_id: 'm', chunk: 'late answer' })
+      broadcast({ session_id: 'session-1', type: 'complete', tile_id: 'tile-1', model_id: 'm' })
+      await vi.advanceTimersByTimeAsync(200)
       await promise
-      expect(settled).toBe(true)
+      expect(store.currentSession.prompt_tiles[0].responses.m).toMatchObject({ status: 'completed', content: 'late answer' })
       expect(store.streamingModels.size).toBe(0)
+      expect(unlistenMock).toHaveBeenCalled()
     } finally {
       vi.useRealTimers()
     }
@@ -1522,35 +1444,557 @@ describe('Canvas Store', () => {
     expect(store.streamingModels.size).toBe(0)
   })
 
-  it('keeps branch and legacy working memory when session_saved fetches an empty default', async () => {
+  it('shows a new branch memory from the event and keeps it after session_saved', async () => {
     const broadcast = captureBroadcast()
-    vi.spyOn(apiClient.canvas, 'get').mockResolvedValue({ id: 'session-1', prompt_tiles: [], debates: [] })
+    // The backend saves the branch memory before it emits working_memory_updated.
+    const memory = { version: 3, summary: 'Dreamed goal', question: '' }
+    vi.spyOn(apiClient.canvas, 'get').mockResolvedValue({
+      id: 'session-1', prompt_tiles: [], debates: [], branch_memories: { 'tile-1::m': memory }
+    })
     vi.spyOn(apiClient.canvas, 'sendPrompt').mockResolvedValue('tile-1')
 
     const store = useCanvasStore()
-    // Legacy sessions may still carry a session-level working_memory from disk.
-    const legacy = { version: 1, summary: 'Legacy memory', question: '' }
-    store.currentSession = { id: 'session-1', prompt_tiles: [], debates: [], working_memory: legacy }
-    const promise = store.sendPrompt('Hi', ['m'])
+    store.currentSession = { id: 'session-1', prompt_tiles: [], debates: [] }
+    const promise = store.sendPrompt({ prompt: 'Hi', models: ['m'] })
     await flushPromises()
 
-    const memory = { version: 3, summary: 'Dreamed goal', question: '' }
     broadcast({
       session_id: 'session-1',
       type: 'working_memory_updated',
       branch_key: 'tile-1::m',
       working_memory: memory
     })
+    expect(store.currentSession.branch_memories['tile-1::m']).toEqual(memory)
     broadcast({ session_id: 'session-1', type: 'session_saved' })
     await flushPromises()
 
     expect(store.currentSession.branch_memories['tile-1::m']).toEqual(memory)
-    // The event mirrors the toolbar-subject dream into working_memory; the session_saved
-    // guard must keep that mirror when the fetched session carries only the empty default.
-    expect(store.currentSession.working_memory).toEqual(memory)
 
     broadcast({ session_id: 'session-1', type: 'complete', tile_id: 'tile-1', model_id: 'm' })
     await promise
+  })
+
+  it('keeps the partial text of an answer that ends in an error', async () => {
+    const broadcast = captureBroadcast()
+    vi.spyOn(apiClient.canvas, 'sendPrompt').mockResolvedValue('tile-1')
+    vi.spyOn(apiClient.canvas, 'addModelsToTile').mockResolvedValue()
+
+    const store = useCanvasStore()
+    store.currentSession = {
+      id: 'session-1',
+      prompt_tiles: [{ id: 'tile-1', responses: { sent: { status: 'pending', content: '' }, added: { status: 'pending', content: '' } } }],
+      debates: []
+    }
+    const sending = store.sendPrompt({ prompt: 'Hi', models: ['sent'] })
+    await flushPromises()
+    const adding = store.addModelToTile('tile-1', ['added'])
+    await flushPromises()
+    for (const model_id of ['sent', 'added']) {
+      broadcast({ session_id: 'session-1', type: 'chunk', tile_id: 'tile-1', model_id, chunk: 'Half an ans' })
+      broadcast({ session_id: 'session-1', type: 'error', tile_id: 'tile-1', model_id, error: 'connection lost' })
+    }
+    await Promise.all([sending, adding])
+
+    const { responses } = store.currentSession.prompt_tiles[0]
+    const cutOff = { status: 'error', content: 'Half an ans', error: 'connection lost' }
+    expect(responses).toMatchObject({ sent: cutOff, added: cutOff })
+  })
+
+  it('a finished regenerate drops the memories that summarised the old answer', async () => {
+    const broadcast = captureBroadcast()
+    vi.spyOn(apiClient.canvas, 'regenerateResponse').mockResolvedValue()
+
+    const store = useCanvasStore()
+    store.currentSession = {
+      id: 'session-1',
+      prompt_tiles: [
+        { id: 'root', responses: { m: { status: 'completed', content: 'old' }, other: { status: 'completed', content: 'x' } } },
+        { id: 'child', parent_tile_id: 'root', parent_model_id: 'm', responses: {} }
+      ],
+      debates: [],
+      branch_memories: { 'root::m': { goal: 'a' }, 'child::m': { goal: 'b' }, 'root::other': { goal: 'c' } }
+    }
+    const promise = store.regenerateResponse('root', 'm')
+    await flushPromises()
+    // The listener can be gone before session_saved arrives, so none is sent here.
+    broadcast({ session_id: 'session-1', type: 'chunk', tile_id: 'root', model_id: 'm', chunk: 'new' })
+    broadcast({ session_id: 'session-1', type: 'complete', tile_id: 'root', model_id: 'm' })
+    await promise
+
+    expect(Object.keys(store.currentSession.branch_memories)).toEqual(['root::other'])
+  })
+
+  it('debate_complete removes a debate that the saved session no longer has', async () => {
+    const broadcast = captureBroadcast()
+    vi.spyOn(apiClient.canvas, 'get').mockResolvedValue({
+      id: 'session-1', prompt_tiles: [], debates: [{ id: 'kept', status: 'completed' }]
+    })
+    vi.spyOn(apiClient.canvas, 'continueDebate').mockResolvedValue()
+
+    const store = useCanvasStore()
+    store.currentSession = {
+      id: 'session-1',
+      prompt_tiles: [],
+      debates: [
+        { id: 'deleted', status: 'active', participating_models: ['m'] },
+        { id: 'kept', status: 'completed', participating_models: ['m'] },
+        { id: 'just-created', status: 'active', participating_models: ['m'] }
+      ]
+    }
+    const promise = store.continueDebate('deleted', 'Go on')
+    await flushPromises()
+    broadcast({ session_id: 'session-1', type: 'debate_complete', debate_id: 'deleted' })
+    await promise
+
+    expect(store.currentSession.debates.map(debate => debate.id)).toEqual(['kept', 'just-created'])
+  })
+
+  it('deletes two tiles in a row after the session was merged from a save', async () => {
+    const tiles = ['a', 'b', 'c'].map(id => ({ id, parent_tile_id: null, models: ['m'], responses: { m: { status: 'completed', content: id } } }))
+    vi.spyOn(apiClient.canvas, 'get').mockResolvedValue({ id: 'session-1', prompt_tiles: tiles, debates: [] })
+    vi.spyOn(apiClient.canvas, 'deleteTile').mockResolvedValue()
+    vi.spyOn(apiClient.canvas, 'deleteResponse').mockResolvedValue()
+
+    const store = useCanvasStore()
+    await store.loadSession('session-1')
+    await store.deleteTile('a')
+    await store.deleteTile('b')
+    await store.deleteResponse('c', 'm')
+
+    expect(store.currentSession.prompt_tiles.map(tile => tile.id)).toEqual(['c'])
+    expect(store.currentSession.prompt_tiles[0].responses).toEqual({})
+  })
+
+  it('a delete that finishes after a session switch leaves the new session alone', async () => {
+    let resolveDelete
+    vi.spyOn(apiClient.canvas, 'deleteTile').mockImplementation(() => new Promise(resolve => { resolveDelete = resolve }))
+
+    const store = useCanvasStore()
+    store.currentSession = { id: 'session-A', prompt_tiles: [{ id: 'a', responses: {} }], debates: [] }
+    const deletion = store.deleteTile('a')
+    store.currentSession = { id: 'session-B', prompt_tiles: [{ id: 'a', responses: {} }], debates: [] }
+    resolveDelete()
+    await deletion
+
+    expect(store.currentSession.prompt_tiles).toHaveLength(1)
+  })
+
+  it('loadSession keeps the last requested session when responses arrive out of order', async () => {
+    const resolvers = {}
+    vi.spyOn(apiClient.canvas, 'get').mockImplementation(id => new Promise(resolve => {
+      resolvers[id] = () => resolve({ id, prompt_tiles: [], debates: [] })
+    }))
+
+    const store = useCanvasStore()
+    const slow = store.loadSession('A')
+    const fast = store.loadSession('B')
+    resolvers.B()
+    await fast
+    resolvers.A()
+    await slow
+    expect(store.currentSession.id).toBe('B')
+
+    const superseded = store.loadSession('A')
+    const latest = store.loadSession('B')
+    resolvers.A()
+    await superseded
+    expect(store.loading).toBe(true)
+    resolvers.B()
+    await latest
+    expect(store.loading).toBe(false)
+  })
+
+  it('a failed loadSession clears the previous session', async () => {
+    const getSpy = vi.spyOn(apiClient.canvas, 'get').mockRejectedValue('Session not found: A')
+    const store = useCanvasStore()
+    store.currentSession = { id: 'B', prompt_tiles: [], debates: [] }
+
+    await store.loadSession('A')
+    expect(store.currentSession).toBeNull()
+    expect(store.sessionLoadFailed).toBe(true)
+
+    getSpy.mockResolvedValue({ id: 'B', prompt_tiles: [], debates: [] })
+    await store.loadSession('B')
+    expect(store.sessionLoadFailed).toBe(false)
+
+    getSpy.mockRejectedValue('disk busy')
+    await store.loadSession('B')
+    expect(store.currentSession.id).toBe('B')
+  })
+
+  it('debate_complete reconciles silently and keeps a dragged tile where it is', async () => {
+    const broadcast = captureBroadcast()
+    let resolveGet
+    vi.spyOn(apiClient.canvas, 'get').mockImplementation(() => new Promise(resolve => { resolveGet = resolve }))
+    vi.spyOn(apiClient.canvas, 'continueDebate').mockResolvedValue(undefined)
+
+    const store = useCanvasStore()
+    store.currentSession = {
+      id: 'session-1',
+      prompt_tiles: [{ id: 'tile-1', position: { x: 500, y: 0 }, responses: {} }],
+      debates: [{ id: 'debate-1', status: 'active', participating_models: ['m'] }]
+    }
+    const promise = store.continueDebate('debate-1', 'Go on')
+    await flushPromises()
+    broadcast({ session_id: 'session-1', type: 'debate_complete', debate_id: 'debate-1' })
+    await flushPromises()
+    expect(store.loading).toBe(false)
+
+    resolveGet({
+      id: 'session-1',
+      prompt_tiles: [{ id: 'tile-1', position: { x: 0, y: 0 }, responses: {} }],
+      debates: [{ id: 'debate-1', status: 'completed', participating_models: ['m'] }]
+    })
+    await promise
+    expect(store.currentSession.debates[0].status).toBe('completed')
+    expect(store.currentSession.prompt_tiles[0].position.x).toBe(500)
+  })
+
+  it('updateViewport saves each session its own viewport', async () => {
+    vi.useFakeTimers()
+    try {
+      const viewportSpy = vi.spyOn(apiClient.canvas, 'updateViewport').mockResolvedValue()
+      const store = useCanvasStore()
+      const own = { x: 0, y: 0, zoom: 1 }
+      store.currentSession = { id: 'N', prompt_tiles: [], debates: [], viewport: own }
+
+      store.updateViewport('A', { x: 9, y: 9, zoom: 2 })
+      expect(store.currentSession.viewport).toEqual(own)
+      store.updateViewport('N', { x: 3, y: 3, zoom: 1 })
+      expect(store.currentSession.viewport.x).toBe(3)
+      await vi.advanceTimersByTimeAsync(200)
+
+      expect(viewportSpy.mock.calls).toEqual([
+        ['A', { x: 9, y: 9, zoom: 2 }],
+        ['N', { x: 3, y: 3, zoom: 1 }]
+      ])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('a save from another operation does not blank a finished answer that is not on disk yet', async () => {
+    const broadcast = captureBroadcast()
+    const pending = { status: 'pending', content: '' }
+    vi.spyOn(apiClient.canvas, 'get').mockResolvedValue({
+      id: 'session-1',
+      prompt_tiles: [{ id: 'tile-1', responses: { fast: pending, broken: pending, slow: pending } }],
+      debates: []
+    })
+    vi.spyOn(apiClient.canvas, 'sendPrompt').mockImplementation(async () => {
+      broadcast({
+        session_id: 'session-1',
+        type: 'tile_created',
+        tile: { id: 'tile-1', responses: { fast: { ...pending }, broken: { ...pending }, slow: { ...pending } } }
+      })
+      return 'tile-1'
+    })
+
+    const store = useCanvasStore()
+    store.currentSession = { id: 'session-1', prompt_tiles: [], debates: [] }
+    const promise = store.sendPrompt({ prompt: 'Hi', models: ['fast', 'broken', 'slow'] })
+    await flushPromises()
+    broadcast({ session_id: 'session-1', type: 'chunk', tile_id: 'tile-1', model_id: 'fast', chunk: 'FAST ANSWER' })
+    broadcast({ session_id: 'session-1', type: 'complete', tile_id: 'tile-1', model_id: 'fast' })
+    broadcast({ session_id: 'session-1', type: 'error', tile_id: 'tile-1', model_id: 'broken', error: 'rate limited' })
+    broadcast({ session_id: 'session-1', type: 'session_saved' })
+    await flushPromises()
+
+    const { fast, broken } = store.currentSession.prompt_tiles[0].responses
+    expect([fast.status, fast.content]).toEqual(['completed', 'FAST ANSWER'])
+    expect([broken.status, broken.error]).toEqual(['error', 'rate limited'])
+
+    broadcast({ session_id: 'session-1', type: 'complete', tile_id: 'tile-1', model_id: 'slow' })
+    await promise
+  })
+
+  it('deleting a tile or a response removes its branch memory from the toolbar', async () => {
+    vi.spyOn(apiClient.canvas, 'deleteTile').mockResolvedValue()
+    vi.spyOn(apiClient.canvas, 'deleteResponse').mockResolvedValue()
+    const store = useCanvasStore()
+    store.currentSession = {
+      id: 'session-1',
+      prompt_tiles: [
+        { id: 'root', models: ['m', 'n'], responses: { m: {}, n: {} } },
+        { id: 'child', parent_tile_id: 'root', parent_model_id: 'm', models: ['m'], responses: { m: {} } },
+        { id: 'other', models: ['m'], responses: { m: {} } }
+      ],
+      debates: [],
+      branch_memories: { 'root::m': { goal: '1' }, 'root::n': { goal: '2' }, 'child::m': { goal: '3' }, 'other::m': { goal: '4' } }
+    }
+
+    await store.deleteResponse('root', 'm')
+    expect(Object.keys(store.currentSession.branch_memories)).toEqual(['root::n', 'other::m'])
+    await store.deleteTile('root')
+    expect(Object.keys(store.currentSession.branch_memories)).toEqual(['other::m'])
+  })
+
+  function sentPositions() {
+    const spy = vi.spyOn(apiClient.canvas, 'sendPrompt').mockRejectedValue(new Error('stop here'))
+    return () => spy.mock.calls.map(call => call[1].position)
+  }
+
+  function placedSession() {
+    const response = (x, y) => ({ status: 'completed', content: 'Answer', position: { x, y, width: 280, height: 200 } })
+    return {
+      id: 'session-1',
+      prompt_tiles: [{
+        id: 'root',
+        position: { x: 0, y: 0, width: 400, height: 300 },
+        responses: { 'model-a': response(480, 0), 'model-b': response(480, 300) }
+      }],
+      debates: [{ id: 'debate-1', position: { x: 860, y: 100, width: 400, height: 900 } }]
+    }
+  }
+
+  it('sendPrompt places a prompt without a parent below everything on the canvas', async () => {
+    const positions = sentPositions()
+    const store = useCanvasStore()
+    store.currentSession = placedSession()
+
+    await store.sendPrompt({ prompt: 'New topic', models: ['model-a'] }).catch(() => {})
+
+    expect(positions()[0].y).toBeGreaterThan(1000)
+  })
+
+  it('sendPrompt gives each branch of one answer its own free space', async () => {
+    const positions = sentPositions()
+    const store = useCanvasStore()
+    store.currentSession = { ...placedSession(), debates: [] }
+
+    await store.sendPrompt({
+      prompt: 'First', models: ['model-a', 'model-b'], parentTileId: 'root', parentModelId: 'model-a'
+    }).catch(() => {})
+    const [first] = positions()
+    // model-b's answer sits right under model-a's.
+    expect(first).toMatchObject({ x: 480, width: 400, height: 300 })
+    expect(first.y).toBeGreaterThanOrEqual(500)
+
+    store.currentSession.prompt_tiles.push({
+      id: 'child',
+      position: first,
+      responses: {
+        'model-a': { position: { x: 960, y: first.y, width: 280, height: 200 } },
+        'model-b': { position: { x: 960, y: first.y + 300, width: 280, height: 200 } }
+      }
+    })
+    await store.sendPrompt({
+      prompt: 'Second', models: ['model-a'], parentTileId: 'root', parentModelId: 'model-a'
+    }).catch(() => {})
+    expect(positions()[1].x).toBe(480)
+    expect(positions()[1].y).toBeGreaterThanOrEqual(first.y + 500)
+  })
+
+  it('keeps the tile count of the session list up to date', async () => {
+    const broadcast = captureBroadcast()
+    const saved = {
+      id: 'session-1',
+      updated_at: '2026-01-02T00:00:00Z',
+      prompt_tiles: [{ id: 'tile-1', responses: { m: { status: 'completed', content: 'Hi' } } }],
+      debates: []
+    }
+    vi.spyOn(apiClient.canvas, 'create').mockResolvedValue({
+      id: 'session-1', updated_at: '2026-01-01T00:00:00Z', prompt_tiles: [], debates: []
+    })
+    vi.spyOn(apiClient.canvas, 'get').mockResolvedValue(saved)
+    vi.spyOn(apiClient.canvas, 'sendPrompt').mockResolvedValue('tile-1')
+    vi.spyOn(apiClient.canvas, 'deleteTile').mockResolvedValue()
+    const store = useCanvasStore()
+
+    await store.createSession({ title: 'New' })
+    expect(store.sessions[0].tile_count).toBe(0)
+
+    const promise = store.sendPrompt({ prompt: 'Hi', models: ['m'] })
+    await flushPromises()
+    broadcast({ session_id: 'session-1', type: 'complete', tile_id: 'tile-1', model_id: 'm' })
+    broadcast({ session_id: 'session-1', type: 'session_saved' })
+    await flushPromises()
+    await promise
+    expect(store.sessions[0]).toMatchObject({ tile_count: 1, updated_at: '2026-01-02T00:00:00Z' })
+
+    await store.deleteTile('tile-1')
+    expect(store.sessions[0].tile_count).toBe(0)
+  })
+
+  it('shows the model that really answered when a regenerate changed it', async () => {
+    const broadcast = captureBroadcast()
+    const tile = model_name => ({ id: 'tile-1', responses: { 'openai/gpt-4o': { status: 'completed', content: 'Hi', model_name } } })
+    vi.spyOn(apiClient.canvas, 'regenerateResponse').mockResolvedValue()
+    vi.spyOn(apiClient.canvas, 'get').mockResolvedValue({ id: 'session-1', prompt_tiles: [tile('llama3.1:8b')], debates: [] })
+    const store = useCanvasStore()
+    store.currentSession = { id: 'session-1', prompt_tiles: [tile('gpt-4o')], debates: [] }
+
+    const promise = store.regenerateResponse('tile-1', 'openai/gpt-4o')
+    await flushPromises()
+    broadcast({ session_id: 'session-1', type: 'chunk', tile_id: 'tile-1', model_id: 'openai/gpt-4o', chunk: 'New' })
+    broadcast({ session_id: 'session-1', type: 'session_saved' })
+    await flushPromises()
+
+    expect(store.currentSession.prompt_tiles[0].responses['openai/gpt-4o']).toMatchObject({ content: 'New', model_name: 'llama3.1:8b' })
+    broadcast({ session_id: 'session-1', type: 'complete', tile_id: 'tile-1', model_id: 'openai/gpt-4o' })
+    await promise
+  })
+
+  it('counts a new prompt in the session list as soon as its tile appears', async () => {
+    const broadcast = captureBroadcast()
+    vi.spyOn(apiClient.canvas, 'sendPrompt').mockResolvedValue('tile-1')
+    const store = useCanvasStore()
+    store.currentSession = { id: 'session-1', prompt_tiles: [], debates: [] }
+    store.sessions = [{ id: 'session-1', tile_count: 0 }]
+
+    const promise = store.sendPrompt({ prompt: 'Hi', models: ['m'] })
+    await flushPromises()
+    broadcast({ session_id: 'session-1', type: 'tile_created', tile: { id: 'tile-1', responses: { m: { status: 'pending', content: '' } } } })
+    expect(store.sessions[0].tile_count).toBe(1)
+
+    broadcast({ session_id: 'session-1', type: 'complete', tile_id: 'tile-1', model_id: 'm' })
+    await promise
+  })
+
+  function answeredTile(answers) {
+    return {
+      id: 'tile-1',
+      responses: Object.fromEntries(Object.entries(answers).map(([modelId, content]) => [modelId, { status: 'completed', content }]))
+    }
+  }
+
+  function savedSession(tile) {
+    return { id: 'session-1', prompt_tiles: [tile], debates: [] }
+  }
+
+  it('a save announced before the last event leaves open answers open', async () => {
+    const broadcast = captureBroadcast()
+    vi.spyOn(apiClient.canvas, 'sendPrompt').mockResolvedValue('tile-1')
+    vi.spyOn(apiClient.canvas, 'get').mockImplementation(async () => {
+      const tile = answeredTile({ fast: 'FAST', slow: '' })
+      tile.responses.slow.status = 'pending'
+      return savedSession(tile)
+    })
+    const store = useCanvasStore()
+    store.currentSession = savedSession({
+      id: 'tile-1',
+      responses: { fast: { status: 'pending', content: '' }, slow: { status: 'pending', content: '' } }
+    })
+    const statuses = () => Object.values(store.currentSession.prompt_tiles[0].responses).map(r => [r.status, r.content])
+
+    const promise = store.sendPrompt({ prompt: 'Hi', models: ['fast', 'slow'] })
+    await flushPromises()
+    broadcast({ session_id: 'session-1', type: 'chunk', tile_id: 'tile-1', model_id: 'fast', chunk: 'FAST' })
+    broadcast({ session_id: 'session-1', type: 'chunk', tile_id: 'tile-1', model_id: 'slow', chunk: 'SL' })
+    broadcast({ session_id: 'session-1', type: 'session_saved' })
+    await flushPromises()
+    expect(statuses()).toEqual([['streaming', 'FAST'], ['streaming', 'SL']])
+
+    broadcast({ session_id: 'session-1', type: 'complete', tile_id: 'tile-1', model_id: 'fast' })
+    broadcast({ session_id: 'session-1', type: 'chunk', tile_id: 'tile-1', model_id: 'slow', chunk: 'OW' })
+    broadcast({ session_id: 'session-1', type: 'error', tile_id: 'tile-1', model_id: 'slow', error: 'Failed to save response: disk full' })
+    await promise
+    expect(statuses()).toEqual([['completed', 'FAST'], ['error', 'SLOW']])
+  })
+
+  it('a slow reload of an older save does not bring back an old answer', async () => {
+    const broadcast = captureBroadcast()
+    vi.spyOn(apiClient.canvas, 'regenerateResponse').mockResolvedValue()
+    let saved = answeredTile({ a: 'old a', b: 'old b' })
+    const loads = []
+    vi.spyOn(apiClient.canvas, 'get').mockImplementation(() => {
+      const copy = savedSession(structuredClone(saved))
+      return new Promise(resolve => loads.push(() => resolve(copy)))
+    })
+    const store = useCanvasStore()
+    store.currentSession = savedSession(answeredTile({ a: 'old a', b: 'old b' }))
+    const regenerates = []
+    for (const modelId of ['a', 'b']) {
+      regenerates.push(store.regenerateResponse('tile-1', modelId))
+      await flushPromises()
+    }
+
+    for (const [modelId, answers] of [['a', { a: 'new a', b: 'old b' }], ['b', { a: 'new a', b: 'new b' }]]) {
+      saved = answeredTile(answers)
+      broadcast({ session_id: 'session-1', type: 'chunk', tile_id: 'tile-1', model_id: modelId, chunk: `new ${modelId}` })
+      broadcast({ session_id: 'session-1', type: 'session_saved' })
+      broadcast({ session_id: 'session-1', type: 'complete', tile_id: 'tile-1', model_id: modelId })
+    }
+    await Promise.all(regenerates)
+    for (const finishLoad of loads.reverse()) {
+      finishLoad()
+      await flushPromises()
+    }
+
+    const { a, b } = store.currentSession.prompt_tiles[0].responses
+    expect([a.content, b.content]).toEqual(['new a', 'new b'])
+  })
+
+  it('keeps an added model that the saved copy does not have yet', async () => {
+    const broadcast = captureBroadcast()
+    vi.spyOn(apiClient.canvas, 'addModelsToTile').mockResolvedValue()
+    vi.spyOn(apiClient.canvas, 'get').mockResolvedValue(savedSession(answeredTile({ a: 'A' })))
+    const store = useCanvasStore()
+    store.currentSession = savedSession(answeredTile({ a: 'A' }))
+
+    const promise = store.addModelToTile('tile-1', ['b'])
+    await flushPromises()
+    broadcast({ session_id: 'session-1', type: 'session_saved' })
+    broadcast({ session_id: 'session-1', type: 'models_added', tile_id: 'tile-1', responses: { b: { status: 'pending', content: '' } } })
+    await flushPromises()
+    broadcast({ session_id: 'session-1', type: 'chunk', tile_id: 'tile-1', model_id: 'b', chunk: 'B' })
+    expect(store.currentSession.prompt_tiles[0].responses.b?.content).toBe('B')
+
+    broadcast({ session_id: 'session-1', type: 'complete', tile_id: 'tile-1', model_id: 'b' })
+    await promise
+  })
+
+  it.each([
+    ['regenerateResponse', 'regenerateResponse', 'a'],
+    ['addModelToTile', 'addModelsToTile', ['a']]
+  ])('%s shows the notes its new answer was given', async (action, command, model) => {
+    const broadcast = captureBroadcast()
+    vi.spyOn(apiClient.canvas, command).mockResolvedValue()
+    const store = useCanvasStore()
+    store.currentSession = {
+      id: 'session-1',
+      prompt_tiles: [{ ...answeredTile({ a: 'A' }), context_notes: [{ id: 'old' }] }, { id: 'other', responses: {}, context_notes: [] }],
+      debates: []
+    }
+
+    const promise = store[action]('tile-1', model)
+    await flushPromises()
+    broadcast({ session_id: 'session-1', type: 'context_notes', tile_id: 'tile-1', notes: [{ id: 'pinned' }] })
+    broadcast({ session_id: 'session-1', type: 'complete', tile_id: 'tile-1', model_id: 'a' })
+    await promise
+
+    expect(store.currentSession.prompt_tiles.map(tile => tile.context_notes)).toEqual([[{ id: 'pinned' }], []])
+  })
+
+  it('tells the caller once the backend has accepted a prompt', async () => {
+    const broadcast = captureBroadcast()
+    const sendPromptSpy = vi.spyOn(apiClient.canvas, 'sendPrompt').mockRejectedValueOnce(new Error('disk full')).mockResolvedValue('tile-1')
+    const onAccepted = vi.fn()
+    const store = useCanvasStore()
+    store.currentSession = { id: 'session-1', prompt_tiles: [], debates: [] }
+
+    await expect(store.sendPrompt({ prompt: 'Hi', models: ['m'], onAccepted })).rejects.toThrow('disk full')
+    expect(onAccepted).not.toHaveBeenCalled()
+
+    const promise = store.sendPrompt({ prompt: 'Hi', models: ['m'], onAccepted })
+    await flushPromises()
+    expect(sendPromptSpy).toHaveBeenCalledTimes(2)
+    expect(onAccepted).toHaveBeenCalledTimes(1)
+    broadcast({ session_id: 'session-1', type: 'complete', tile_id: 'tile-1', model_id: 'm' })
+    await promise
+  })
+
+  it('updatePinnedNotes changes the session only after the save worked', async () => {
+    const store = useCanvasStore()
+    store.currentSession = { id: 'session-1', prompt_tiles: [], debates: [], pinned_note_ids: ['note-1'] }
+    const update = vi.spyOn(apiClient.canvas, 'update').mockRejectedValueOnce('disk full')
+
+    await expect(store.updatePinnedNotes(['note-1', 'note-2'])).rejects.toBe('disk full')
+    expect(store.currentSession.pinned_note_ids).toEqual(['note-1'])
+
+    update.mockResolvedValueOnce()
+    await store.updatePinnedNotes(['note-1', 'note-2'])
+    expect(store.currentSession.pinned_note_ids).toEqual(['note-1', 'note-2'])
   })
 
   it('exportTwinData proxies export requests to the twin API', async () => {

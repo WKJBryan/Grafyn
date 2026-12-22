@@ -63,7 +63,7 @@ npm test             # or npm run test:ui for the UI runner
 
 ## Environment Notes
 - `OPENROUTER_API_KEY` (optional) enables the multi-LLM canvas.
-- App data lives under `~/Documents/Grafyn/` by default (vault, data, cache).
+- Notes live under `~/Documents/Grafyn/vault` by default. Indexes, canvas sessions, twin records and earlier versions of saved canvas notes live in `Grafyn/data` in the OS local data folder (`%LOCALAPPDATA%` on Windows), and `settings.json` in `Grafyn` in the OS config folder (`%APPDATA%` on Windows).
 
 ## Quick Start
 1) Install deps: `npm install` in `frontend` and `e2e`, `rustup` for Tauri.

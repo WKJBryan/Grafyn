@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { flushPromises, mount } from '@vue/test-utils'
 import PromptDialog from '@/components/canvas/PromptDialog.vue'
+import ModelSelector from '@/components/canvas/ModelSelector.vue'
 
-function mountDialog(props = {}) {
+function mountDialog(props = {}, options = {}) {
   return mount(PromptDialog, {
+    ...options,
     props: {
       models: [{ id: 'openai/gpt-4o', name: 'GPT-4o', context_length: 128000 }],
       twinIdentity: { name: 'Alex Chen', role: 'founder deciding from product evidence' },
@@ -22,9 +24,6 @@ function mountDialog(props = {}) {
               <button class="create-preset-stub" @click="$emit('create-preset', { name: 'Fast trio', modelIds: ['openai/gpt-4o'] })" />
             </div>
           `
-        },
-        ContextBudgetDisplay: {
-          template: '<div class="budget-stub" />'
         }
       }
     }
@@ -32,6 +31,25 @@ function mountDialog(props = {}) {
 }
 
 describe('PromptDialog', () => {
+  it('locks its fields while the prompt is being sent', async () => {
+    const wrapper = mountDialog({ sending: true })
+    const lockedBy = () => wrapper.find('#prompt').element.closest('[inert="true"]')
+    expect(lockedBy()).not.toBeNull()
+
+    await wrapper.setProps({ sending: false })
+    expect(lockedBy()).toBeNull()
+  })
+
+  it('puts the cursor back in the prompt after a rejection', async () => {
+    const wrapper = mountDialog({ sending: true }, { attachTo: document.body })
+
+    await wrapper.setProps({ sending: false })
+    await flushPromises()
+
+    expect(document.activeElement).toBe(wrapper.find('#prompt').element)
+    wrapper.unmount()
+  })
+
   it('clarifies that vault notes context is not live web search', () => {
     const wrapper = mountDialog()
 
@@ -51,7 +69,7 @@ describe('PromptDialog', () => {
 
   it('describes compact as summarizing the branch now even if short', async () => {
     const wrapper = mountDialog({
-      branchContext: { parentTileId: 'tile-1', parentModelId: 'openai/gpt-4o', parentContent: 'prior' }
+      branchContext: { parentTileId: 'tile-1', parentModelId: 'openai/gpt-4o' }
     })
 
     await wrapper.find('#contextMode').setValue('compact')
@@ -69,6 +87,41 @@ describe('PromptDialog', () => {
     expect(wrapper.find('.context-mode-hint').text()).toBe(
       'Retrieves relevant notes plus approved user records and relevant candidate records from Twin Review. Session memory is the branch dream when one exists.'
     )
+  })
+
+  it('keeps a reply to a local debate on Ollama and lets the user pick an installed model', async () => {
+    const wrapper = mountDialog({
+      models: [{ id: 'qwen3:14b', name: 'qwen3:14b' }],
+      branchContext: { parentDebateId: 'debate-1', isLocal: true },
+      twinLlmProvider: 'ollama',
+      ollamaModel: 'llama3.1:8b'
+    })
+
+    expect(wrapper.find('.context-mode-hint').text()).toBe('The debate recap and your prompt')
+    expect(wrapper.findAll('.runtime-toggle button').map(button => button.element.disabled)).toEqual([false, true])
+    await wrapper.find('#prompt').setValue('What is the latest news on this?')
+    await wrapper.find('#prompt').trigger('keydown', { key: 'Enter', ctrlKey: true })
+    expect(wrapper.emitted('submit')).toBeUndefined()
+
+    await wrapper.findComponent(ModelSelector).vm.$emit('update:modelValue', ['qwen3:14b'])
+    await wrapper.find('#prompt').trigger('keydown', { key: 'Enter', ctrlKey: true })
+
+    expect(wrapper.emitted('submit')[0][0]).toMatchObject({
+      models: ['qwen3:14b'], contextMode: 'none', twinLlmProvider: 'ollama', webSearch: false
+    })
+  })
+
+  it('sends no provider for a plain reply to a cloud debate', async () => {
+    const wrapper = mountDialog({
+      branchContext: { parentDebateId: 'debate-1', isLocal: false },
+      twinLlmProvider: 'ollama'
+    })
+
+    await wrapper.find('#prompt').setValue('Go on')
+    await wrapper.find('.model-selector-stub').trigger('click')
+    await wrapper.find('#prompt').trigger('keydown', { key: 'Enter', ctrlKey: true })
+
+    expect(wrapper.emitted('submit')[0][0]).toMatchObject({ models: ['openai/gpt-4o'], twinLlmProvider: null })
   })
 
   it('shows Twin context mode and emits simulation mode by default', async () => {

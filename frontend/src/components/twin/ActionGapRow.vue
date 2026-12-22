@@ -1,6 +1,5 @@
 <script>
-// Extracted verbatim from TwinReviewView.vue (Task 4.3). Render-function
-// component — no template block needed since it's built with h().
+// Render-function component — no template block needed since it's built with h().
 import { defineComponent, h } from 'vue'
 import { statusLabel, formatPercent } from '@/utils/twinFormat'
 import ReviewActions from './ReviewActions.vue'

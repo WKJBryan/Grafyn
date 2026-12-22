@@ -26,13 +26,38 @@ pub struct CanvasSession {
     #[serde(default)]
     pub pinned_note_ids: Vec<String>,
     #[serde(default)]
-    pub working_memory: CanvasWorkingMemory,
-    #[serde(default)]
     pub branch_memories: HashMap<String, CanvasWorkingMemory>,
 }
 
 fn default_status() -> String {
     "draft".to_string()
+}
+
+impl CanvasSession {
+    /// Every tile above a reply to this tile or debate. A debate's source answers
+    /// are its parents.
+    pub fn ancestors(&self, tile_id: Option<&str>, debate_id: Option<&str>) -> Vec<&PromptTile> {
+        let mut parents = vec![(tile_id, debate_id)];
+        let mut found: Vec<&PromptTile> = Vec::new();
+        while let Some((tile_id, debate_id)) = parents.pop() {
+            let sources = self
+                .debates
+                .iter()
+                .find(|debate| Some(debate.id.as_str()) == debate_id)
+                .map_or(&[][..], |debate| &debate.source_tile_ids);
+            for tile in &self.prompt_tiles {
+                let is_parent = Some(tile.id.as_str()) == tile_id || sources.contains(&tile.id);
+                if is_parent && !found.iter().any(|known| known.id == tile.id) {
+                    found.push(tile);
+                    parents.push((
+                        tile.parent_tile_id.as_deref(),
+                        tile.parent_debate_id.as_deref(),
+                    ));
+                }
+            }
+        }
+        found
+    }
 }
 
 impl Default for CanvasSession {
@@ -50,13 +75,12 @@ impl Default for CanvasSession {
             tags: Vec::new(),
             status: "draft".to_string(),
             pinned_note_ids: Vec::new(),
-            working_memory: CanvasWorkingMemory::default(),
             branch_memories: HashMap::new(),
         }
     }
 }
 
-/// Compiled short-term state for a canvas session.
+/// Compiled short-term state for one canvas branch.
 ///
 /// This is the compact artifact injected into follow-up prompts. It is rewritten
 /// by a sleep-time compile after a tile or debate round completes — not a
@@ -81,8 +105,6 @@ pub struct CanvasWorkingMemory {
     pub tried: Vec<String>,
     #[serde(default)]
     pub model_positions: Vec<ModelPosition>,
-    #[serde(default)]
-    pub note_ids: Vec<String>,
     #[serde(default)]
     pub summary: String,
     #[serde(default)]
@@ -204,8 +226,6 @@ pub struct PromptTile {
     #[serde(default)]
     pub twin_answer_mode: TwinAnswerMode,
     #[serde(default)]
-    pub twin_context_policy: Option<String>,
-    #[serde(default)]
     pub twin_llm_provider: Option<String>,
     #[serde(default)]
     pub decision_metadata: Option<DecisionPromptMetadata>,
@@ -217,6 +237,8 @@ pub struct PromptTile {
     pub web_search_max_results: u32,
     #[serde(default = "default_reasoning_effort")]
     pub reasoning_effort: String,
+    #[serde(default = "default_temperature")]
+    pub temperature: f64,
 }
 
 impl Default for PromptTile {
@@ -238,13 +260,13 @@ impl Default for PromptTile {
             approved_twin_records: Vec::new(),
             candidate_twin_records: Vec::new(),
             twin_answer_mode: TwinAnswerMode::default(),
-            twin_context_policy: None,
             twin_llm_provider: None,
             decision_metadata: None,
             decision_episode_id: None,
             web_search: false,
             web_search_max_results: default_web_search_max_results(),
             reasoning_effort: default_reasoning_effort(),
+            temperature: default_temperature(),
         }
     }
 }
@@ -278,11 +300,10 @@ pub enum ContextMode {
     None,
     FullHistory,
     Compact,
+    /// Old saved sessions call it "semantic".
+    #[serde(alias = "semantic")]
     KnowledgeSearch,
     Twin,
-    /// Legacy alias for KnowledgeSearch — accept "semantic" from old saved sessions
-    #[serde(rename = "semantic")]
-    Semantic,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -304,8 +325,6 @@ pub struct ModelResponse {
     #[serde(default)]
     pub error: Option<String>,
     #[serde(default)]
-    pub tokens_used: Option<u32>,
-    #[serde(default)]
     pub cost_usd: Option<f64>,
     pub created_at: DateTime<Utc>,
     #[serde(default)]
@@ -321,7 +340,6 @@ impl Default for ModelResponse {
             content: String::new(),
             status: ResponseStatus::Pending,
             error: None,
-            tokens_used: None,
             cost_usd: None,
             created_at: Utc::now(),
             position: TilePosition {
@@ -558,11 +576,12 @@ pub struct PromptRequest {
     #[serde(default)]
     pub twin_answer_mode: TwinAnswerMode,
     #[serde(default)]
-    pub twin_context_policy: Option<String>,
-    #[serde(default)]
     pub twin_llm_provider: Option<String>,
     #[serde(default)]
     pub decision_metadata: Option<DecisionPromptMetadata>,
+    /// Set when a saved decision is answered again, to keep its outcome out of the prompt.
+    #[serde(skip)]
+    pub decision_episode_id: Option<String>,
     #[serde(default)]
     pub parent_tile_id: Option<String>,
     #[serde(default)]
@@ -571,8 +590,6 @@ pub struct PromptRequest {
     pub parent_debate_id: Option<String>,
     #[serde(default = "default_temperature")]
     pub temperature: f64,
-    #[serde(default)]
-    pub max_tokens: Option<u32>,
     #[serde(default)]
     pub web_search: bool,
     #[serde(default = "default_web_search_max_results")]
@@ -621,10 +638,19 @@ mod tests {
         .unwrap();
 
         assert_eq!(request.web_search_max_results, 5);
-        assert_eq!(request.max_tokens, None);
         assert_eq!(request.prompt_type, PromptType::Standard);
         assert_eq!(request.context_mode, ContextMode::None);
         assert_eq!(request.reasoning_effort, "none");
+    }
+
+    #[test]
+    fn prompt_tile_without_a_temperature_loads_as_the_old_default() {
+        let mut saved = serde_json::to_value(PromptTile::default()).unwrap();
+        saved.as_object_mut().unwrap().remove("temperature");
+
+        let tile: PromptTile = serde_json::from_value(saved).unwrap();
+
+        assert_eq!(tile.temperature, 0.7);
     }
 
     #[test]
@@ -690,19 +716,38 @@ mod tests {
     }
 
     #[test]
-    fn canvas_session_defaults_working_memory_when_omitted() {
+    fn old_session_files_with_removed_fields_still_load() {
         let session: CanvasSession = serde_json::from_value(json!({
             "id": "session-1",
             "title": "Legacy session",
             "created_at": "2026-03-17T00:00:00Z",
-            "updated_at": "2026-03-17T00:00:00Z"
+            "updated_at": "2026-03-17T00:00:00Z",
+            "working_memory": { "version": 1, "question": "Which one?", "note_ids": ["n1"] },
+            "prompt_tiles": [{
+                "id": "tile-1",
+                "prompt": "Which one?",
+                "models": ["m"],
+                "position": { "x": 0.0, "y": 0.0, "width": 200.0, "height": 120.0 },
+                "created_at": "2026-03-17T00:00:00Z",
+                "context_mode": "semantic",
+                "responses": { "m": {
+                    "id": "r", "model_id": "m", "model_name": "M", "content": "Oslo",
+                    "status": "completed", "tokens_used": 12,
+                    "created_at": "2026-03-17T00:00:00Z"
+                } },
+                "twin_context_policy": "approved_plus_relevant_candidates"
+            }],
+            "branch_memories": {
+                "tile-1::m": { "question": "Which one?", "summary": "Two left.", "note_ids": ["n1"] }
+            }
         }))
         .unwrap();
 
-        assert!(session.working_memory.summary.is_empty());
-        assert_eq!(session.working_memory.version, 0);
-        assert!(session.working_memory.model_positions.is_empty());
-        assert!(session.working_memory.is_empty());
+        assert_eq!(session.branch_memories["tile-1::m"].summary, "Two left.");
+        let tile = &session.prompt_tiles[0];
+        assert_eq!(tile.prompt, "Which one?");
+        assert_eq!(tile.responses["m"].content, "Oslo");
+        assert_eq!(tile.context_mode, ContextMode::KnowledgeSearch);
     }
 
     #[test]
@@ -774,7 +819,6 @@ pub enum CanvasStreamEvent {
         session_id: String,
         tile_id: String,
         model_id: String,
-        tokens_used: Option<u32>,
         cost_usd: Option<f64>,
     },
     Error {
@@ -867,16 +911,10 @@ pub enum CanvasStreamEvent {
 pub struct DebateStartRequest {
     pub source_tile_ids: Vec<String>,
     pub participating_models: Vec<String>,
-    #[serde(default = "default_debate_mode")]
-    pub debate_mode: String,
     #[serde(default = "default_max_rounds")]
     pub max_rounds: u32,
     #[serde(default = "default_reasoning_effort")]
     pub reasoning_effort: String,
-}
-
-fn default_debate_mode() -> String {
-    "auto".to_string()
 }
 
 fn default_max_rounds() -> u32 {

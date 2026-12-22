@@ -19,17 +19,9 @@
         >
           {{ compactToolbarStats }}
         </span>
-        <span
-          v-if="session?.linked_note_id"
-          class="linked-note-badge"
-          title="Saved as note"
-        >
-          Linked
-        </span>
       </div>
       <div class="toolbar-actions">
         <div
-          ref="arrangeDropdown"
           class="arrange-dropdown"
         >
           <button
@@ -123,7 +115,7 @@
           class="btn btn-secondary btn-sm"
           data-guide="canvas-save-btn"
           :disabled="!session || saving"
-          title="Save as Note"
+          title="Save this canvas as a note, or update the note it was saved to"
           @click="handleSaveAsNote"
         >
           {{ saving ? 'Saving...' : 'Save as Note' }}
@@ -160,7 +152,6 @@
             :key="`p2l-${edge.source}-${edge.target}`"
             :d="edge.path"
             class="node-edge prompt-to-llm"
-            :style="{ stroke: edge.color }"
           />
           <!-- LLM → Prompt branch edges -->
           <path
@@ -201,7 +192,7 @@
           :web-search="node.webSearch"
           :is-streaming="streamingModels.has(`${node.tileId}:${node.modelId}`)"
           :selected="selectedNodes.includes(`llm:${node.tileId}:${node.modelId}`)"
-          :available-models="availableModels"
+          :available-models="node.isLocal ? localModels : availableModels"
           @drag="handleLLMDrag"
           @branch="handleLLMBranch"
           @select="handleNodeSelect"
@@ -265,7 +256,7 @@
         class="btn btn-primary"
         :disabled="!session"
         data-guide="canvas-prompt-btn"
-        @click="handleNewPromptClick"
+        @click="openPromptDialog()"
       >
         + New Prompt
       </button>
@@ -277,7 +268,7 @@
         Debate ({{ selectedLLMNodes.length }})
       </button>
       <button
-        v-if="selectedNodes.length > 0"
+        v-if="selectedLLMNodes.length > 0"
         class="btn btn-ghost"
         @click="clearSelection"
       >
@@ -288,14 +279,16 @@
     <!-- Prompt Dialog -->
     <PromptDialog
       v-if="showPromptDialog"
-      :models="availableModels"
-      :presets="canvasModelPresets"
+      :models="branchContext?.isLocal ? localModels : availableModels"
+      :presets="branchContext?.isLocal ? [] : canvasModelPresets"
       :branch-context="branchContext"
       :smart-web-search="smartWebSearch"
       :open-router-configured="hasApiKey"
-      :twin-llm-provider="twinLlmProvider"
+      :twin-llm-provider="branchContext?.isLocal ? 'ollama' : twinLlmProvider"
       :ollama-model="ollamaModel"
       :twin-identity="twinIdentity"
+      :sending="Boolean(sendingPrompt)"
+      :error="promptError"
       @submit="handlePromptSubmit"
       @cancel="closeBranchDialog"
       @create-preset="handleCreatePreset"
@@ -365,6 +358,19 @@
       <div class="spinner" />
       <p>Loading...</p>
     </div>
+    <div
+      v-else-if="!session && canvasStore.sessionLoadFailed"
+      class="loading-overlay load-failed"
+      role="alert"
+    >
+      <p>This canvas could not be opened. It may have been deleted, or its file could not be read.</p>
+      <router-link
+        to="/canvas"
+        class="btn btn-primary"
+      >
+        Back to all canvases
+      </router-link>
+    </div>
 
     <!-- Arranging Overlay -->
     <div
@@ -375,19 +381,28 @@
       <p>Arranging nodes...</p>
     </div>
 
-    <!-- Save Toast -->
-    <div
-      v-if="saveMessage"
-      class="save-toast"
-      :class="saveMessage.type"
-    >
-      {{ saveMessage.text }}
-    </div>
+    <ConfirmDialog
+      :visible="pendingDelete !== null"
+      :title="pendingDelete?.title"
+      :message="pendingDelete?.message"
+      confirm-label="Delete"
+      @confirm="confirmPendingDelete"
+      @cancel="pendingDelete = null"
+    />
+
+    <TwinFeedbackDialog
+      v-if="twinForm"
+      v-bind="twinForm.fields"
+      :saving="twinForm.saving"
+      :error="twinForm.error"
+      @submit="submitTwinForm"
+      @cancel="twinForm = null"
+    />
   </div>
 </template>
 
 <script setup>
-import { ref, computed, onMounted, onBeforeUnmount, watch, shallowRef } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, provide, watch, shallowRef } from 'vue'
 import { select } from 'd3-selection'
 import { zoom as d3Zoom, zoomIdentity } from 'd3-zoom'
 
@@ -401,6 +416,8 @@ import DebateNode from './DebateNode.vue'
 import PromptDialog from './PromptDialog.vue'
 import AddModelDialog from './AddModelDialog.vue'
 import PinnedNotesPanel from './PinnedNotesPanel.vue'
+import TwinFeedbackDialog from './TwinFeedbackDialog.vue'
+import ConfirmDialog from '@/components/ConfirmDialog.vue'
 import GIcon from '@/components/ui/GIcon.vue'
 
 const props = defineProps({
@@ -409,8 +426,6 @@ const props = defineProps({
     default: null
   }
 })
-
-const emit = defineEmits(['session-loaded'])
 
 const canvasStore = useCanvasStore()
 const toast = useToast()
@@ -421,19 +436,21 @@ const surface = ref(null)
 
 // Local state
 const viewport = ref({ x: 0, y: 0, zoom: 1 })
+provide('canvasZoom', () => viewport.value.zoom)
 const selectedNodes = ref([])  // Format: "prompt:{id}", "llm:{tileId}:{modelId}", "debate:{id}"
 const showPromptDialog = ref(false)
 const saving = ref(false)
 const exportingTwin = ref(false)
-const saveMessage = ref(null)
-const branchContext = ref(null)  // { parentTileId, parentModelId, parentContent }
+const branchContext = ref(null)  // { parentDebateId, isLocal } of the debate the dialog replies to
+const sendingPrompt = shallowRef(null)  // Prompt the open dialog has sent, until the backend accepts or rejects it
+const promptError = ref('')
 const expandedDebates = ref([])  // IDs of expanded debate nodes
 const showAddModelDialog = ref(false)
 const addModelContext = ref(null)  // { tileId, existingModelIds, models, isLocal }
-const showArrangeMenu = ref(false)
+const pendingDelete = ref(null)  // { title, message, run } awaiting confirmation
+const twinForm = ref(null)  // { fields, run, saving, error } of the open twin feedback form
 const showTwinActionsMenu = ref(false)
 const arranging = ref(false)  // Loading state during arrangement
-const arrangeDropdown = ref(null)  // Ref for dropdown element
 const twinActionsDropdown = ref(null)
 const showApiKeyRequired = ref(false)  // Show API key required dialog
 const hasApiKey = ref(true)  // Assume true initially, check on mount
@@ -442,6 +459,7 @@ const twinLlmProvider = ref('openrouter')
 const ollamaModel = ref('')
 const twinIdentity = ref({ name: '', role: '' })
 const canvasModelPresets = ref([])
+const localModels = ref([])  // Installed Ollama models, for tiles that were answered locally
 
 // D3 zoom
 let zoom = null
@@ -465,14 +483,15 @@ const llmNodes = computed(() => {
         response,
         promptType: tile.prompt_type || 'standard',
         decisionEpisodeId: tile.decision_episode_id || null,
-        webSearch: Boolean(tile.web_search)
+        webSearch: Boolean(tile.web_search),
+        isLocal: repliesRunLocally(tile)
       })
     }
   }
   return nodes
 })
 
-// Get selected LLM nodes for debate functionality
+// Selected answers that still exist: deleting a prompt also deletes its descendants
 const selectedLLMNodes = computed(() => {
   return selectedNodes.value
     .filter(id => id.startsWith('llm:'))
@@ -480,6 +499,7 @@ const selectedLLMNodes = computed(() => {
       const parts = id.split(':')
       return { tileId: parts[1], modelId: parts.slice(2).join(':') }
     })
+    .filter(({ tileId, modelId }) => getResponseNode(tileId, modelId))
 })
 
 const selectedBranchKey = computed(() => {
@@ -515,10 +535,6 @@ const toolbarStatsTitle = computed(() => {
   }
   return parts.join(', ')
 })
-
-watch(selectedBranchKey, (key) => {
-  canvasStore.setToolbarBranchKey?.(key)
-}, { immediate: true })
 
 const selectedCompletedLLMNodes = computed(() => {
   return selectedLLMNodes.value.filter(({ tileId, modelId }) => {
@@ -564,24 +580,24 @@ function buildEdgeSnapshot() {
   return parts.join('|')
 }
 
+// Curve from the right side of one node to the left side of another.
+function edgePath(from, to) {
+  const sourceX = from.x + from.width
+  const sourceY = from.y + from.height / 2
+  const targetY = to.y + to.height / 2
+  const midX = (sourceX + to.x) / 2
+  return `M ${sourceX} ${sourceY} C ${midX} ${sourceY}, ${midX} ${targetY}, ${to.x} ${targetY}`
+}
+
 function recomputeEdges() {
   // Prompt → LLM edges
   const p2l = []
   for (const tile of promptTiles.value) {
-    const promptPos = tile.position
     for (const [modelId, response] of Object.entries(tile.responses)) {
-      const llmPos = response.position
-      const sourceX = promptPos.x + (promptPos.width || 200)
-      const sourceY = promptPos.y + (promptPos.height || 120) / 2
-      const targetX = llmPos.x
-      const targetY = llmPos.y + (llmPos.height || 200) / 2
-      const midX = (sourceX + targetX) / 2
-      const path = `M ${sourceX} ${sourceY} C ${midX} ${sourceY}, ${midX} ${targetY}, ${targetX} ${targetY}`
       p2l.push({
         source: `prompt:${tile.id}`,
         target: `llm:${tile.id}:${modelId}`,
-        color: response.color || '#7c5cff',
-        path
+        path: edgePath(tile.position, response.position)
       })
     }
   }
@@ -593,18 +609,10 @@ function recomputeEdges() {
     if (!tile.parent_tile_id || !tile.parent_model_id) continue
     const parentTile = promptTiles.value.find(t => t.id === tile.parent_tile_id)
     if (!parentTile || !parentTile.responses[tile.parent_model_id]) continue
-    const parentPos = parentTile.responses[tile.parent_model_id].position
-    const childPos = tile.position
-    const sourceX = parentPos.x + (parentPos.width || 280)
-    const sourceY = parentPos.y + (parentPos.height || 200) / 2
-    const targetX = childPos.x
-    const targetY = childPos.y + (childPos.height || 120) / 2
-    const midX = (sourceX + targetX) / 2
-    const path = `M ${sourceX} ${sourceY} C ${midX} ${sourceY}, ${midX} ${targetY}, ${targetX} ${targetY}`
     br.push({
       source: `llm:${tile.parent_tile_id}:${tile.parent_model_id}`,
       target: `prompt:${tile.id}`,
-      path
+      path: edgePath(parentTile.responses[tile.parent_model_id].position, tile.position)
     })
   }
   branchEdges.value = br
@@ -612,23 +620,15 @@ function recomputeEdges() {
   // Debate edges (LLM → Debate)
   const de = []
   for (const debate of debates.value) {
-    const debatePos = debate.position
     for (const sourceTileId of debate.source_tile_ids || []) {
       const sourceTile = promptTiles.value.find(t => t.id === sourceTileId)
       if (!sourceTile) continue
       for (const modelId of debate.participating_models || []) {
         if (!sourceTile.responses[modelId]) continue
-        const llmPos = sourceTile.responses[modelId].position
-        const sourceX = llmPos.x + (llmPos.width || 280)
-        const sourceY = llmPos.y + (llmPos.height || 200) / 2
-        const targetX = debatePos.x
-        const targetY = debatePos.y + (debatePos.height || 150) / 2
-        const midX = (sourceX + targetX) / 2
-        const path = `M ${sourceX} ${sourceY} C ${midX} ${sourceY}, ${midX} ${targetY}, ${targetX} ${targetY}`
         de.push({
           source: `llm:${sourceTileId}:${modelId}`,
           target: `debate:${debate.id}`,
-          path
+          path: edgePath(sourceTile.responses[modelId].position, debate.position)
         })
       }
     }
@@ -679,7 +679,7 @@ function minimapLLMStyle(node) {
     top: `${node.response.position.y * MINIMAP_SCALE}px`,
     width: `${Math.max(4, (node.response.position.width || 280) * MINIMAP_SCALE)}px`,
     height: `${Math.max(3, (node.response.position.height || 200) * MINIMAP_SCALE)}px`,
-    background: node.response.color || '#7c5cff'
+    background: '#7c5cff'
   }
 }
 
@@ -718,19 +718,35 @@ function panToNode(position) {
   }
 }
 
+// Id of the session `viewport` belongs to; the store can already hold the next one.
+let viewportSessionId = null
+
+function saveViewport() {
+  if (viewportSessionId && session.value) {
+    canvasStore.updateViewport(viewportSessionId, viewport.value)
+  }
+  viewportSessionId = null
+}
+
 // Watch for session changes
-watch(() => props.sessionId, async (newId, oldId) => {
+watch(() => props.sessionId, async (newId) => {
   // Persist the OLD session's viewport before switching away. CanvasContainer is reused
   // (v-else, not keyed) across /canvas/A -> /canvas/B, so onBeforeUnmount never fires on
   // a session switch — only on a true unmount (e.g. leaving Canvas entirely). Without
-  // this, zoom/pan state for the session being left is silently lost. `oldId` guards
-  // against firing on the initial (immediate: true) mount, when there's nothing to save.
-  if (oldId && session.value) {
-    canvasStore.updateViewport(viewport.value)
-  }
+  // this, zoom/pan state for the session being left is silently lost.
+  saveViewport()
+  clearSelection()
+  expandedDebates.value = []
+  pendingDelete.value = null
+  twinForm.value = null
+  closeBranchDialog()
+  handleAddModelDialogCancel()
 
   if (newId) {
     await canvasStore.loadSession(newId)
+    // The load failed, or the user has already opened another canvas.
+    if (session.value?.id !== newId) return
+    viewportSessionId = newId
     // Restore viewport from session
     if (session.value?.viewport) {
       viewport.value = { ...session.value.viewport }
@@ -741,25 +757,28 @@ watch(() => props.sessionId, async (newId, oldId) => {
         select(surface.value).call(zoom.transform, transform)
       }
     }
-    emit('session-loaded', session.value)
   }
+}, { immediate: true })
+
+// Bring a newly sent prompt into view; opening another canvas changes the id as well.
+watch([() => session.value?.id, () => promptTiles.value.length], ([id, count], [oldId, oldCount]) => {
+  if (id === oldId && count > oldCount) panToNode(promptTiles.value[count - 1].position)
+})
+
+watch(() => llmNodes.value.filter(node => node.isLocal).length, (count) => {
+  if (count > 0) loadLocalModels()
 }, { immediate: true })
 
 // Lifecycle
 onMounted(async () => {
   initZoom()
+  // Before the first await: leaving the canvas while that runs must still remove it.
+  document.addEventListener('click', handleClickOutside)
   // Fire-and-forget: PromptDialog just renders whatever's in availableModels, so
   // don't block the rest of mount on this. Surface a failure via toast — silently
   // leaving availableModels empty makes PromptDialog look broken with no explanation.
-  canvasStore.loadModels().then(() => {
-    if (canvasStore.error) {
-      toast.error(`Failed to load models: ${canvasStore.error}`)
-    }
-  })
-  await loadCanvasPreferences()
-
-  // Add click outside listener for dropdown
-  document.addEventListener('click', handleClickOutside)
+  canvasStore.loadModels().catch(err => toast.error(`Failed to load models: ${err.message}`))
+  await loadModelPresets()
 
   // Check if OpenRouter API key is configured (desktop only)
   if (isDesktopApp()) {
@@ -778,10 +797,7 @@ onMounted(async () => {
 })
 
 onBeforeUnmount(() => {
-  // Save viewport state before unmounting
-  if (session.value) {
-    canvasStore.updateViewport(viewport.value)
-  }
+  saveViewport()
   
   // Remove click outside listener
   document.removeEventListener('click', handleClickOutside)
@@ -797,9 +813,7 @@ function initZoom() {
       // Block wheel events from inside nodes (let them scroll)
       if (event.target.closest('.prompt-node') ||
           event.target.closest('.llm-node') ||
-          event.target.closest('.debate-node') ||
-          event.target.closest('.prompt-tile') ||
-          event.target.closest('.debate-tile')) {
+          event.target.closest('.debate-node')) {
         return false
       }
       return true
@@ -840,31 +854,49 @@ function handleDebateDrag(debateId, position) {
 }
 
 // Node delete handlers
-async function handleDeletePrompt(tileId) {
-  if (!confirm('Delete this prompt and all its responses? This action cannot be undone.')) {
-    return
-  }
-  
-  try {
-    await canvasStore.deleteTile(tileId)
-    // Remove related nodes from selection
-    selectedNodes.value = selectedNodes.value.filter(id => !id.includes(tileId))
-  } catch (err) {
-    console.error('Failed to delete prompt:', err)
+function handleDeletePrompt(tileId) {
+  pendingDelete.value = {
+    title: 'Delete Prompt',
+    message: 'Delete this prompt and all its responses? This action cannot be undone.',
+    run: async () => {
+      await canvasStore.deleteTile(tileId)
+      // Remove related nodes from selection
+      selectedNodes.value = selectedNodes.value.filter(id => !id.includes(tileId))
+    }
   }
 }
 
-async function handleDeleteLLMNode(info) {
-  if (!confirm('Delete this model response? This action cannot be undone.')) {
-    return
+function handleDeleteLLMNode({ tileId, modelId }) {
+  pendingDelete.value = {
+    title: 'Delete Response',
+    message: 'Delete this model response? This action cannot be undone.',
+    run: async () => {
+      await canvasStore.deleteResponse(tileId, modelId)
+      selectedNodes.value = selectedNodes.value.filter(id => id !== `llm:${tileId}:${modelId}`)
+    }
   }
+}
 
-  const nodeId = `llm:${info.tileId}:${info.modelId}`
+function handleDeleteDebate(debateId) {
+  pendingDelete.value = {
+    title: 'Delete Debate',
+    message: 'Delete this debate? This action cannot be undone.',
+    run: async () => {
+      await canvasStore.deleteTile(debateId)
+      selectedNodes.value = selectedNodes.value.filter(id => id !== `debate:${debateId}`)
+      expandedDebates.value = expandedDebates.value.filter(id => id !== debateId)
+    }
+  }
+}
+
+async function confirmPendingDelete() {
+  const { title, run } = pendingDelete.value
+  pendingDelete.value = null
   try {
-    await canvasStore.deleteResponse(info.tileId, info.modelId)
-    selectedNodes.value = selectedNodes.value.filter(id => id !== nodeId)
+    await run()
   } catch (err) {
-    console.error('Failed to delete LLM response:', err)
+    console.error('Failed to delete canvas node:', err)
+    toast.error(`Failed to ${title.toLowerCase()}: ${err.message || err}`)
   }
 }
 
@@ -874,13 +906,34 @@ async function handleRegenerate({ tileId, modelId }) {
     await canvasStore.regenerateResponse(tileId, modelId)
   } catch (err) {
     console.error('Failed to regenerate response:', err)
+    toast.error(err.message || err || 'Failed to regenerate response')
   }
 }
 
+// Old tiles have no saved provider; the backend then uses the setting for context prompts.
 function isLocalContextTile(tile) {
-  return tile?.prompt_type === 'decision' ||
-    tile?.twin_llm_provider === 'ollama' ||
-    ['knowledge_search', 'semantic', 'twin', 'full_history', 'compact'].includes(tile?.context_mode)
+  if (tile.twin_llm_provider) return tile.twin_llm_provider === 'ollama'
+  const usesContext = tile.prompt_type === 'decision' || (tile.context_mode || 'none') !== 'none'
+  return usesContext && twinLlmProvider.value === 'ollama'
+}
+
+// The backend refuses to send a conversation to the cloud when any answer above it is local.
+function repliesRunLocally(tile, seen = new Set()) {
+  if (!tile || seen.has(tile.id)) return false
+  seen.add(tile.id)
+  if (isLocalContextTile(tile)) return true
+  const debate = debates.value.find(item => item.id === tile.parent_debate_id)
+  return [tile.parent_tile_id, ...(debate?.source_tile_ids || [])]
+    .some(id => repliesRunLocally(promptTiles.value.find(parent => parent.id === id), seen))
+}
+
+async function loadLocalModels() {
+  try {
+    localModels.value = isDesktopApp() ? await settingsApi.listOllamaModels() : []
+  } catch (err) {
+    console.error('Failed to load Ollama models:', err)
+    localModels.value = []
+  }
 }
 
 // Handle showing the add model dialog
@@ -891,29 +944,20 @@ async function handleShowAddModelDialog({ tileId }) {
 
   const existingModelIds = Object.keys(tile.responses || {})
   const isLocal = isLocalContextTile(tile)
-  let models = availableModels.value
-
-  if (isLocal) {
-    try {
-      models = isDesktopApp() ? await settingsApi.listOllamaModels() : []
-    } catch (err) {
-      console.error('Failed to load Ollama models:', err)
-      models = []
-    }
-  }
+  if (isLocal) await loadLocalModels()
 
   addModelContext.value = {
     tileId,
     existingModelIds,
-    models,
+    models: isLocal ? localModels.value : availableModels.value,
     isLocal
   }
   showAddModelDialog.value = true
 }
 
 // Handle follow-up from LLM node (quick continuation with same model)
-function handleFollowUp({ tileId, modelId, prompt }) {
-  handleLLMBranch(tileId, modelId, prompt, 'full_history', [modelId])
+function handleFollowUp({ tileId, modelId, prompt }, restoreDraft) {
+  handleLLMBranch(tileId, modelId, prompt, 'full_history', [modelId], restoreDraft)
 }
 
 async function handleThinkHarder({ tileId, modelId, webSearch }) {
@@ -921,11 +965,7 @@ async function handleThinkHarder({ tileId, modelId, webSearch }) {
     await canvasStore.thinkHarderFromResponse(tileId, modelId, { webSearch })
   } catch (err) {
     console.error('Failed to run think harder:', err)
-    saveMessage.value = {
-      type: 'error',
-      text: err.message || 'Failed to run think harder'
-    }
-    setTimeout(() => { saveMessage.value = null }, 5000)
+    toast.error(err.message || 'Failed to run think harder')
   }
 }
 
@@ -941,7 +981,7 @@ async function handleDecisionFeedback({ tileId, modelId, action }) {
         'accept',
         'Decision Mirror reflection marked useful'
       )
-      showCanvasMessage('success', `Marked ${label} useful`, 2000)
+      toast.success(`Marked ${label} useful`, 2000)
     } else if (action === 'not_me') {
       await canvasStore.recordPreferenceFeedback(
         tileId,
@@ -949,18 +989,9 @@ async function handleDecisionFeedback({ tileId, modelId, action }) {
         'reject',
         'Decision Mirror reflection marked Not Me'
       )
-      showCanvasMessage('success', `Recorded Not Me for ${label}`, 2000)
+      toast.success(`Recorded Not Me for ${label}`, 2000)
     } else if (action === 'save_insight') {
-      const content = responseNode?.response?.content?.trim()
-      await canvasStore.captureInsight('reasoning_pattern', content || 'Decision Mirror reflection saved as insight', {
-        rationale: 'Saved from Decision Mirror one-click feedback',
-        response: {
-          tile_id: tileId,
-          model_id: modelId
-        },
-        confidence: 0.75
-      })
-      showCanvasMessage('success', 'Saved reflection insight', 2000)
+      openInsightForm('reasoning_pattern', { tile_id: tileId, model_id: modelId })
     } else if (action === 'reject_pattern') {
       await canvasStore.recordPreferenceFeedback(
         tileId,
@@ -968,11 +999,11 @@ async function handleDecisionFeedback({ tileId, modelId, action }) {
         'reject',
         'Decision Mirror pattern rejected'
       )
-      showCanvasMessage('success', `Rejected pattern from ${label}`, 2000)
+      toast.success(`Rejected pattern from ${label}`, 2000)
     }
   } catch (err) {
     console.error('Failed to record decision feedback:', err)
-    showCanvasMessage('error', err.message || 'Failed to record decision feedback')
+    toast.error(err.message || 'Failed to record decision feedback')
   }
 }
 
@@ -980,13 +1011,13 @@ async function handleDecisionFeedback({ tileId, modelId, action }) {
 async function handleAddModelDialogSubmit(newModelIds) {
   if (!addModelContext.value || newModelIds.length === 0) return
 
+  const { tileId } = addModelContext.value
+  handleAddModelDialogCancel()
   try {
-    await canvasStore.addModelToTile(addModelContext.value.tileId, newModelIds)
+    await canvasStore.addModelToTile(tileId, newModelIds)
   } catch (err) {
     console.error('Failed to add models to tile:', err)
-  } finally {
-    showAddModelDialog.value = false
-    addModelContext.value = null
+    toast.error(err.message || err || 'Failed to add models')
   }
 }
 
@@ -994,20 +1025,6 @@ async function handleAddModelDialogSubmit(newModelIds) {
 function handleAddModelDialogCancel() {
   showAddModelDialog.value = false
   addModelContext.value = null
-}
-
-async function handleDeleteDebate(debateId) {
-  if (!confirm('Delete this debate? This action cannot be undone.')) {
-    return
-  }
-  
-  try {
-    await canvasStore.deleteTile(debateId)
-    selectedNodes.value = selectedNodes.value.filter(id => id !== `debate:${debateId}`)
-    expandedDebates.value = expandedDebates.value.filter(id => id !== debateId)
-  } catch (err) {
-    console.error('Failed to delete debate:', err)
-  }
 }
 
 // Node selection handler
@@ -1025,163 +1042,107 @@ function clearSelection() {
   selectedNodes.value = []
 }
 
-async function handleRecordFeedback(feedbackType) {
+async function submitTwinForm(values) {
+  const form = twinForm.value
+  form.saving = true
+  try {
+    await form.run(values)
+    if (twinForm.value === form) twinForm.value = null
+  } catch (err) {
+    // The form stays open so the typed text is not lost.
+    console.error('Failed to save twin feedback:', err)
+    form.error = err.message || err || 'Failed to save'
+  } finally {
+    form.saving = false
+  }
+}
+
+function handleRecordFeedback(feedbackType) {
   if (!selectedSingleCompleted.value) return
 
   const [selectedNode] = selectedCompletedLLMNodes.value
   const responseNode = getResponseNode(selectedNode.tileId, selectedNode.modelId)
   const label = responseNode?.response?.model_name || selectedNode.modelId
-  const promptText = feedbackType === 'accept'
-    ? `Optional note for why ${label} matches you. Leave blank to just record the signal.`
-    : `Optional note for why ${label} does not match you. Leave blank to just record the signal.`
-  const rationale = globalThis.prompt?.(promptText, '')
-  if (typeof rationale !== 'string') return
-
-  try {
-    await canvasStore.recordPreferenceFeedback(
-      selectedNode.tileId,
-      selectedNode.modelId,
-      feedbackType,
-      rationale.trim() || null
-    )
-    clearSelection()
-    showCanvasMessage(
-      'success',
-      feedbackType === 'accept'
-        ? `Recorded that ${label} matches you`
-        : `Recorded that ${label} does not match you`,
-      2500
-    )
-  } catch (err) {
-    console.error('Failed to record canvas feedback:', err)
-    showCanvasMessage('error', err.message || 'Failed to record feedback')
+  const matches = feedbackType === 'accept' ? 'matches' : 'does not match'
+  twinForm.value = {
+    fields: {
+      title: feedbackType === 'accept' ? 'Matches Me' : 'Not Me',
+      noteLabel: `Optional note for why ${label} ${matches} you. Leave blank to just record the signal.`
+    },
+    run: async ({ note }) => {
+      await canvasStore.recordPreferenceFeedback(selectedNode.tileId, selectedNode.modelId, feedbackType, note)
+      clearSelection()
+      toast.success(`Recorded that ${label} ${matches} you`, 2500)
+    }
   }
 }
 
-async function handleRankSelection() {
+function handleRankSelection() {
   if (selectedCompletedLLMNodes.value.length < 2) return
 
-  const rankedResponses = selectedCompletedLLMNodes.value.map(({ tileId, modelId }, index) => {
-    const responseNode = getResponseNode(tileId, modelId)
-    const label = responseNode?.response?.model_name || modelId
-    return {
-      rank: index + 1,
-      tileId,
-      modelId,
-      label
-    }
-  })
-
-  const preview = rankedResponses
-    .map(item => `${item.rank}. ${item.label}`)
-    .join('\n')
-  const rationale = globalThis.prompt?.(
-    `Current selection order will be stored as the ranking:\n\n${preview}\n\nOptional note about why this ordering fits you:`,
-    ''
-  )
-  if (typeof rationale !== 'string') return
-
-  try {
-    await canvasStore.recordSelectionRanking(
-      rankedResponses.map(item => ({
-        tile_id: item.tileId,
-        model_id: item.modelId
-      })),
-      rationale.trim() || null
+  const ranked = selectedCompletedLLMNodes.value
+  const preview = ranked
+    .map(({ tileId, modelId }, index) =>
+      `${index + 1}. ${getResponseNode(tileId, modelId)?.response?.model_name || modelId}`
     )
-    clearSelection()
-    showCanvasMessage('success', 'Recorded preference ranking', 2500)
-  } catch (err) {
-    console.error('Failed to record ranking:', err)
-    showCanvasMessage('error', err.message || 'Failed to record ranking')
+    .join('\n')
+  twinForm.value = {
+    fields: {
+      title: 'Rank Selection',
+      message: `Current selection order will be stored as the ranking:\n\n${preview}`,
+      noteLabel: 'Optional note about why this ordering fits you'
+    },
+    run: async ({ note }) => {
+      await canvasStore.recordSelectionRanking(
+        ranked.map(({ tileId, modelId }) => ({ tile_id: tileId, model_id: modelId })),
+        note
+      )
+      clearSelection()
+      toast.success('Recorded preference ranking', 2500)
+    }
   }
 }
 
-async function handleCorrectResponse() {
+function handleCorrectResponse() {
   if (!selectedSingleCompleted.value) return
 
   const [selectedNode] = selectedCompletedLLMNodes.value
   const responseNode = getResponseNode(selectedNode.tileId, selectedNode.modelId)
   const label = responseNode?.response?.model_name || selectedNode.modelId
-  const content = globalThis.prompt?.(
-    `What correction should Grafyn remember about ${label}'s response?`,
-    ''
-  )
-  if (typeof content !== 'string') return
-  if (!content.trim()) {
-    showCanvasMessage('error', 'Correction cannot be empty')
-    return
-  }
-
-  const rationale = globalThis.prompt?.(
-    'Optional note about what was wrong or what evidence supports the correction.',
-    ''
-  )
-  if (typeof rationale !== 'string') return
-
-  try {
-    await canvasStore.recordCorrectionFeedback(
-      selectedNode.tileId,
-      selectedNode.modelId,
-      content.trim(),
-      rationale.trim() || null
-    )
-    clearSelection()
-    showCanvasMessage('success', 'Recorded correction', 2500)
-  } catch (err) {
-    console.error('Failed to record correction:', err)
-    showCanvasMessage('error', err.message || 'Failed to record correction')
+  twinForm.value = {
+    fields: {
+      title: 'Correct',
+      contentLabel: `What correction should Grafyn remember about ${label}'s response?`,
+      noteLabel: 'Optional note about what was wrong or what evidence supports the correction'
+    },
+    run: async ({ content, note }) => {
+      await canvasStore.recordCorrectionFeedback(selectedNode.tileId, selectedNode.modelId, content, note)
+      clearSelection()
+      toast.success('Recorded correction', 2500)
+    }
   }
 }
 
-async function handleCaptureInsight() {
+function openInsightForm(initialKind, response) {
+  twinForm.value = {
+    fields: {
+      title: 'Capture Insight',
+      initialKind,
+      contentLabel: 'What should be captured as a durable user-model record?',
+      noteLabel: 'Optional note about why this matters or what evidence supports it'
+    },
+    run: async ({ kind, content, note }) => {
+      await canvasStore.captureInsight(kind, content, { rationale: note, response })
+      toast.success('Captured twin insight', 2500)
+    }
+  }
+}
+
+function handleCaptureInsight() {
   if (!session.value) return
 
-  const kind = globalThis.prompt?.(
-    'Record kind? Use fact, preference, or reasoning_pattern.',
-    'fact'
-  )
-  if (typeof kind !== 'string') return
-
-  const normalizedKind = kind.trim().toLowerCase()
-  if (!['fact', 'preference', 'reasoning_pattern'].includes(normalizedKind)) {
-    showCanvasMessage('error', 'Insight kind must be fact, preference, or reasoning_pattern')
-    return
-  }
-
-  const content = globalThis.prompt?.(
-    'What should be captured as a durable user-model record?',
-    ''
-  )
-  if (typeof content !== 'string') return
-  if (!content.trim()) {
-    showCanvasMessage('error', 'Insight content cannot be empty')
-    return
-  }
-
-  const rationale = globalThis.prompt?.(
-    'Optional note about why this matters or what evidence supports it.',
-    ''
-  )
-  if (typeof rationale !== 'string') return
-
-  const evidenceNode = selectedLLMNodes.value.length === 1
-    ? {
-        tile_id: selectedLLMNodes.value[0].tileId,
-        model_id: selectedLLMNodes.value[0].modelId
-      }
-    : null
-
-  try {
-    await canvasStore.captureInsight(normalizedKind, content.trim(), {
-      rationale: rationale.trim() || null,
-      response: evidenceNode
-    })
-    showCanvasMessage('success', 'Captured twin insight', 2500)
-  } catch (err) {
-    console.error('Failed to capture insight:', err)
-    showCanvasMessage('error', err.message || 'Failed to capture insight')
-  }
+  const [node, ...others] = selectedLLMNodes.value
+  openInsightForm('fact', node && !others.length ? { tile_id: node.tileId, model_id: node.modelId } : null)
 }
 
 async function handleExportTwinData() {
@@ -1190,14 +1151,13 @@ async function handleExportTwinData() {
   exportingTwin.value = true
   try {
     const bundle = await canvasStore.exportTwinData()
-    showCanvasMessage(
-      'success',
+    toast.success(
       `Twin export ready: ${bundle.approved_user_records.count} approved / ${bundle.candidate_user_records.count} candidate / ${bundle.rejected_user_records.count} rejected`,
       5000
     )
   } catch (err) {
     console.error('Failed to export twin data:', err)
-    showCanvasMessage('error', err.message || 'Failed to export twin data')
+    toast.error(err.message || 'Failed to export twin data')
   } finally {
     exportingTwin.value = false
   }
@@ -1225,17 +1185,7 @@ async function refreshTwinIdentity() {
 
 async function saveInlineTwinIdentity(identitySetup) {
   const existing = await twinApi.getConstitutionSetup()
-  const nextSetup = {
-    ...existing,
-    twin_name: identitySetup.twin_name,
-    twin_role: identitySetup.twin_role,
-    source_boundaries: existing?.source_boundaries || [],
-    values: existing?.values || [],
-    tastes: existing?.tastes || [],
-    constraints: existing?.constraints || [],
-    somatic_cues: existing?.somatic_cues || [],
-    action_tendencies: existing?.action_tendencies || []
-  }
+  const nextSetup = { ...existing, twin_name: identitySetup.twin_name, twin_role: identitySetup.twin_role }
   await twinApi.saveConstitutionSetup(nextSetup)
   twinIdentity.value = {
     name: nextSetup.twin_name || '',
@@ -1243,28 +1193,16 @@ async function saveInlineTwinIdentity(identitySetup) {
   }
 }
 
-async function loadCanvasPreferences() {
+async function loadModelPresets() {
   try {
     const settingsData = await settingsApi.get()
-    smartWebSearch.value = settingsData?.smart_web_search ?? true
-    twinLlmProvider.value = settingsData?.twin_llm_provider || 'openrouter'
-    ollamaModel.value = settingsData?.ollama_model || ''
     canvasModelPresets.value = Array.isArray(settingsData?.canvas_model_presets)
       ? settingsData.canvas_model_presets
       : []
   } catch (err) {
-    console.error('Failed to load canvas preferences:', err)
+    console.error('Failed to load model presets:', err)
     canvasModelPresets.value = []
   }
-}
-
-function showCanvasMessage(type, text, duration = 5000) {
-  saveMessage.value = { type, text }
-  setTimeout(() => {
-    if (saveMessage.value?.text === text) {
-      saveMessage.value = null
-    }
-  }, duration)
 }
 
 function createPresetId() {
@@ -1275,10 +1213,7 @@ function createPresetId() {
 }
 
 async function persistCanvasModelPresets(nextPresets, failureText) {
-  const previousPresets = canvasModelPresets.value.map(preset => ({
-    ...preset,
-    model_ids: [...preset.model_ids]
-  }))
+  const previousPresets = canvasModelPresets.value
 
   canvasModelPresets.value = nextPresets
 
@@ -1289,7 +1224,7 @@ async function persistCanvasModelPresets(nextPresets, failureText) {
   } catch (err) {
     canvasModelPresets.value = previousPresets
     console.error('Failed to persist canvas model presets:', err)
-    showCanvasMessage('error', failureText)
+    toast.error(failureText)
     throw err
   }
 }
@@ -1306,7 +1241,7 @@ async function handleCreatePreset({ name, modelIds }) {
 
   try {
     await persistCanvasModelPresets(nextPresets, 'Failed to save preset')
-    showCanvasMessage('success', `Saved preset "${name}"`, 2500)
+    toast.success(`Saved preset "${name}"`, 2500)
   } catch (_) { /* persistCanvasModelPresets handles error display */ }
 }
 
@@ -1323,7 +1258,6 @@ async function handleUpdatePreset({ id, modelIds }) {
   try {
     await persistCanvasModelPresets(nextPresets, 'Failed to update preset')
     toast.success(`Updated preset "${existing.name}"`, 2500)
-    showCanvasMessage('success', `Updated preset "${existing.name}"`, 2500)
   } catch (_) { /* persistCanvasModelPresets handles error display */ }
 }
 
@@ -1335,7 +1269,7 @@ async function handleDeletePreset(id) {
 
   try {
     await persistCanvasModelPresets(nextPresets, 'Failed to delete preset')
-    showCanvasMessage('success', `Deleted preset "${existing.name}"`, 2500)
+    toast.success(`Deleted preset "${existing.name}"`, 2500)
   } catch (_) { /* persistCanvasModelPresets handles error display */ }
 }
 
@@ -1350,9 +1284,10 @@ function collapseDebate(debateId) {
   expandedDebates.value = expandedDebates.value.filter(id => id !== debateId)
 }
 
-// Handle "+ New Prompt" click - check API key first
-async function handleNewPromptClick() {
-  branchContext.value = null
+// Settings may have changed since the canvas was opened, so the runtime is read again first.
+async function openPromptDialog(context = null) {
+  const sessionId = props.sessionId
+  branchContext.value = context
   if (isDesktopApp()) {
     try {
       await refreshOpenRouterStatus()
@@ -1365,36 +1300,53 @@ async function handleNewPromptClick() {
       console.error('Failed to refresh Twin Identity:', err)
     }
   }
-  showPromptDialog.value = true
+  if (props.sessionId === sessionId) showPromptDialog.value = true
 }
 
-async function handlePromptSubmit({
+// The dialog stays open until the backend has accepted the prompt, so a rejected one is not lost.
+function handlePromptSubmit(submission) {
+  sendingPrompt.value = submission
+  promptError.value = ''
+  // Opening another canvas closes the dialog, and a new one may be open by the time this is answered.
+  const isStillOpen = () => sendingPrompt.value === submission
+  submitPrompt(submission, branchContext.value, {
+    onAccepted: () => { if (isStillOpen()) closeBranchDialog() },
+    onRejected: (message = '') => {
+      if (isStillOpen()) {
+        sendingPrompt.value = null
+        promptError.value = message
+      } else if (message) {
+        toast.error(message)
+      }
+    }
+  })
+}
+
+async function submitPrompt({
   prompt,
   promptType = 'standard',
   decisionMetadata = null,
   models,
   systemPrompt,
   temperature,
-  maxTokens = null,
   contextMode,
   twinAnswerMode = 'simulation',
   webSearch,
   reasoningEffort = 'none',
   twinLlmProvider: selectedTwinLlmProvider = null,
   twinIdentitySetup = null
-}) {
-  const usesLocalTwinRuntime = (promptType === 'decision' || contextMode === 'twin') &&
-    selectedTwinLlmProvider === 'ollama'
-
-  if (isDesktopApp() && !usesLocalTwinRuntime) {
+}, parent, { onAccepted, onRejected }) {
+  if (isDesktopApp() && selectedTwinLlmProvider !== 'ollama') {
     try {
       if (!(await refreshOpenRouterStatus())) {
         showApiKeyRequired.value = true
+        onRejected()
         return
       }
     } catch (err) {
       console.error('Failed to refresh OpenRouter status before submit:', err)
       showApiKeyRequired.value = true
+      onRejected()
       return
     }
   }
@@ -1404,124 +1356,64 @@ async function handlePromptSubmit({
       await saveInlineTwinIdentity(twinIdentitySetup)
     } catch (err) {
       console.error('Failed to save Twin Identity before submit:', err)
-      saveMessage.value = {
-        type: 'error',
-        text: err.message || 'Failed to save Twin Identity'
-      }
-      setTimeout(() => { saveMessage.value = null }, 5000)
+      onRejected(err.message || 'Failed to save Twin Identity')
       return
     }
   }
 
-  showPromptDialog.value = false
-  const activeBranchContext = branchContext.value
-
   try {
-    if (activeBranchContext?.parentDebateId) {
-      await canvasStore.sendPrompt(
-        prompt,
-        models,
-        systemPrompt,
-        temperature,
-        maxTokens,
-        null,
-        null,
-        contextMode || 'none',
-        twinAnswerMode || 'simulation',
-        webSearch || false,
-        undefined,
-        promptType,
-        decisionMetadata,
-        reasoningEffort,
-        selectedTwinLlmProvider,
-        activeBranchContext.parentDebateId
-      )
-    } else if (activeBranchContext) {
-      // Branching from a tile
-      await canvasStore.branchFromResponse(
-        activeBranchContext.parentTileId,
-        activeBranchContext.parentModelId,
-        prompt,
-        models,
-        systemPrompt,
-        temperature,
-        maxTokens,
-        contextMode || 'none',
-        twinAnswerMode || 'simulation',
-        webSearch || false,
-        undefined,
-        promptType,
-        decisionMetadata,
-        reasoningEffort,
-        selectedTwinLlmProvider
-      )
-    } else {
-      // Regular prompt
-      await canvasStore.sendPrompt(
-        prompt,
-        models,
-        systemPrompt,
-        temperature,
-        maxTokens,
-        null,
-        null,
-        contextMode || 'none',
-        twinAnswerMode || 'simulation',
-        webSearch || false,
-        undefined,
-        promptType,
-        decisionMetadata,
-        reasoningEffort,
-        selectedTwinLlmProvider
-      )
-    }
+    const { parentTileId, parentModelId, parentDebateId } = parent || {}
+    await canvasStore.sendPrompt({
+      prompt,
+      models,
+      systemPrompt,
+      temperature,
+      parentTileId,
+      parentModelId,
+      parentDebateId,
+      contextMode: contextMode || 'none',
+      twinAnswerMode: twinAnswerMode || 'simulation',
+      webSearch: webSearch || false,
+      promptType,
+      decisionMetadata,
+      reasoningEffort,
+      twinLlmProvider: selectedTwinLlmProvider,
+      onAccepted
+    })
   } catch (err) {
     console.error('Failed to send prompt:', err)
-    saveMessage.value = {
-      type: 'error',
-      text: err.message || 'Failed to send prompt'
-    }
-    setTimeout(() => { saveMessage.value = null }, 5000)
-  } finally {
-    if (activeBranchContext) {
-      branchContext.value = null
-    }
+    onRejected(err.message || 'Failed to send prompt')
   }
 }
 
 // Handle branch from LLM node
-function handleLLMBranch(tileId, modelId, prompt, contextMode = 'none', selectedModels = null) {
-  // Get parent context
-  const parentInfo = canvasStore.getParentResponseContent(tileId, modelId)
-  branchContext.value = {
-    parentTileId: tileId,
-    parentModelId: modelId,
-    parentContent: parentInfo
-  }
-  
-  // If prompt is provided directly (inline branch), submit immediately
-  if (prompt) {
-    // Use selected models if provided, otherwise fall back to parent model
-    const models = selectedModels && selectedModels.length > 0 ? selectedModels : [modelId]
-    const parentTile = canvasStore.currentSession?.prompt_tiles?.find(tile => tile.id === tileId)
-    handlePromptSubmit({
-      prompt,
-      models,
-      systemPrompt: null,
-      temperature: 0.7,
-      maxTokens: null,
-      contextMode,
-      webSearch: false,
-      reasoningEffort: parentTile?.reasoning_effort || 'none'
-    })
-  } else {
-    showPromptDialog.value = true
-  }
+function handleLLMBranch(tileId, modelId, prompt, contextMode = 'none', selectedModels = null, restoreDraft = null) {
+  // Use selected models if provided, otherwise fall back to parent model
+  const models = selectedModels && selectedModels.length > 0 ? selectedModels : [modelId]
+  const parentTile = canvasStore.currentSession?.prompt_tiles?.find(tile => tile.id === tileId)
+  submitPrompt({
+    prompt,
+    models,
+    systemPrompt: null,
+    temperature: 0.7,
+    contextMode,
+    twinAnswerMode: parentTile?.context_mode === 'twin' ? parentTile.twin_answer_mode : undefined,
+    twinLlmProvider: repliesRunLocally(parentTile) ? 'ollama' : null,
+    webSearch: false,
+    reasoningEffort: parentTile?.reasoning_effort || 'none'
+  }, { parentTileId: tileId, parentModelId: modelId }, {
+    onRejected: (message) => {
+      restoreDraft?.()
+      if (message) toast.error(message)
+    }
+  })
 }
 
 function closeBranchDialog() {
   showPromptDialog.value = false
   branchContext.value = null
+  sendingPrompt.value = null
+  promptError.value = ''
 }
 
 async function handleStartDebate() {
@@ -1536,35 +1428,29 @@ async function handleStartDebate() {
     tileIds.add(node.tileId)
   }
 
+  clearSelection()
   try {
-    await canvasStore.startDebate(Array.from(tileIds), Array.from(models), 'auto')
-    clearSelection()
+    await canvasStore.startDebate(Array.from(tileIds), Array.from(models))
   } catch (err) {
     console.error('Failed to start debate:', err)
-    saveMessage.value = {
-      type: 'error',
-      text: err.message || 'Failed to start debate'
-    }
-    setTimeout(() => { saveMessage.value = null }, 5000)
+    toast.error(err.message || 'Failed to start debate')
   }
 }
 
 function handleDebateReply(debateId) {
   const debate = canvasStore.debates.find(item => item.id === debateId)
-  branchContext.value = {
-    parentDebateId: debateId,
-    parentContent: debate?.recap || ''
-  }
-  showPromptDialog.value = true
+  const isLocal = promptTiles.value.some(tile => debate?.source_tile_ids?.includes(tile.id) && repliesRunLocally(tile))
+  if (isLocal) loadLocalModels()
+  openPromptDialog({ parentDebateId: debateId, isLocal })
 }
 
 async function handleDebateVerdict(debateId, winnerModelId, rationale) {
   try {
     await canvasStore.recordDebateVerdict(debateId, winnerModelId, rationale)
-    showCanvasMessage('success', 'Saved. Your pick is waiting for review in the Twin workspace.')
+    toast.success('Saved. Your pick is waiting for review in the Twin workspace.', 5000)
   } catch (err) {
     console.error('Failed to record debate verdict:', err)
-    showCanvasMessage('error', err.message || err || 'Failed to save your pick')
+    toast.error(err.message || err || 'Failed to save your pick')
   }
 }
 
@@ -1573,7 +1459,7 @@ async function handleDebateContinue(debateId, prompt) {
     await canvasStore.continueDebate(debateId, prompt)
   } catch (err) {
     console.error('Failed to continue debate:', err)
-    showCanvasMessage('error', err.message || 'Failed to continue debate')
+    toast.error(err.message || 'Failed to continue debate')
   }
 }
 
@@ -1581,26 +1467,14 @@ async function handleSaveAsNote() {
   if (!session.value || saving.value) return
 
   saving.value = true
-  saveMessage.value = null
 
   try {
     const result = await canvasStore.saveAsNote()
     const action = result.updated ? 'Updated' : 'Saved as'
-    saveMessage.value = {
-      type: 'success',
-      text: `${action} "${result.title}"`
-    }
-
-    // Clear success message after 3 seconds
-    setTimeout(() => {
-      saveMessage.value = null
-    }, 3000)
+    toast.success(`${action} "${result.title}"`)
   } catch (err) {
     console.error('Failed to save as note:', err)
-    saveMessage.value = {
-      type: 'error',
-      text: 'Failed to save as note'
-    }
+    toast.error('Failed to save as note')
   } finally {
     saving.value = false
   }
@@ -1608,9 +1482,6 @@ async function handleSaveAsNote() {
 
 // Close arrange menu when clicking outside
 function handleClickOutside(event) {
-  if (arrangeDropdown.value && !arrangeDropdown.value.contains(event.target)) {
-    showArrangeMenu.value = false
-  }
   if (twinActionsDropdown.value && !twinActionsDropdown.value.contains(event.target)) {
     showTwinActionsMenu.value = false
   }
@@ -1626,7 +1497,6 @@ async function handleAutoArrange() {
   if (!session.value || promptTiles.value.length === 0) return
 
   arranging.value = true
-  showArrangeMenu.value = false
 
   const positions = {}
   const NODE_GAP = 100
@@ -1825,18 +1695,6 @@ async function handleAutoArrange() {
   white-space: nowrap;
 }
 
-.stat-divider {
-  color: var(--bg-tertiary);
-}
-
-.linked-note-badge {
-  font-size: 0.6875rem;
-  padding: 2px 6px;
-  background: rgba(74, 222, 128, 0.2);
-  color: var(--accent-green, #4ade80);
-  border-radius: var(--radius-sm);
-}
-
 .toolbar-divider {
   width: 1px;
   height: 20px;
@@ -1907,34 +1765,6 @@ async function handleAutoArrange() {
 
 .dropdown-item:disabled:hover {
   background: transparent;
-}
-
-.dropdown-item.active {
-  background: color-mix(in srgb, var(--accent-primary) 15%, transparent);
-  border-left: 3px solid var(--accent-primary);
-}
-
-.layout-icon {
-  font-size: 1.25rem;
-  flex-shrink: 0;
-}
-
-.layout-info {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-}
-
-.layout-name {
-  font-size: 0.875rem;
-  font-weight: 500;
-  color: var(--text-primary);
-}
-
-.layout-desc {
-  font-size: 0.75rem;
-  color: var(--text-muted);
 }
 
 .twin-actions-menu {
@@ -2022,8 +1852,7 @@ async function handleAutoArrange() {
 }
 
 .node-edge.prompt-to-llm {
-  /* Stroke color set dynamically via style attribute, fallback to theme color */
-  stroke: var(--accent-primary);
+  stroke: #7c5cff;
   filter: drop-shadow(0 0 2px color-mix(in srgb, var(--accent-primary) 40%, transparent));
 }
 
@@ -2037,20 +1866,6 @@ async function handleAutoArrange() {
 .node-edge.debate-edge {
   stroke: var(--accent-cyan);
   stroke-width: 2;
-  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--accent-cyan) 50%, transparent));
-}
-
-/* Legacy tile-edge for backwards compatibility */
-.tile-edge {
-  fill: none;
-  stroke: var(--accent-primary);
-  stroke-width: 3;
-  stroke-linecap: round;
-  filter: drop-shadow(0 0 3px color-mix(in srgb, var(--accent-primary) 50%, transparent));
-}
-
-.tile-edge.debate-edge {
-  stroke: var(--accent-cyan);
   filter: drop-shadow(0 0 3px color-mix(in srgb, var(--accent-cyan) 50%, transparent));
 }
 
@@ -2094,19 +1909,6 @@ async function handleAutoArrange() {
 
 
 
-/* Legacy minimap-tile for backwards compatibility */
-.minimap-tile {
-  position: absolute;
-  background: var(--accent-primary);
-  border-radius: 1px;
-  opacity: 0.7;
-  cursor: pointer;
-}
-
-.minimap-tile:hover {
-  opacity: 1;
-}
-
 .minimap-viewport {
   position: absolute;
   border: 1px solid var(--text-primary);
@@ -2148,6 +1950,10 @@ async function handleAutoArrange() {
   z-index: 150;
 }
 
+.load-failed {
+  gap: var(--spacing-md);
+}
+
 .spinner {
   width: 32px;
   height: 32px;
@@ -2175,40 +1981,6 @@ async function handleAutoArrange() {
 .icon {
   font-size: 1rem;
   line-height: 1;
-}
-
-.save-toast {
-  position: absolute;
-  top: 60px;
-  right: var(--spacing-md);
-  padding: var(--spacing-sm) var(--spacing-md);
-  border-radius: var(--radius-sm);
-  font-size: 0.875rem;
-  z-index: 200;
-  animation: slideIn 0.3s ease;
-}
-
-.save-toast.success {
-  background: rgba(74, 222, 128, 0.2);
-  color: var(--accent-green, #4ade80);
-  border: 1px solid rgba(74, 222, 128, 0.3);
-}
-
-.save-toast.error {
-  background: rgba(248, 113, 113, 0.2);
-  color: var(--accent-red, #f87171);
-  border: 1px solid rgba(248, 113, 113, 0.3);
-}
-
-@keyframes slideIn {
-  from {
-    opacity: 0;
-    transform: translateX(20px);
-  }
-  to {
-    opacity: 1;
-    transform: translateX(0);
-  }
 }
 
 /* API Key Required Dialog */

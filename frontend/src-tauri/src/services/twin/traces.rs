@@ -66,8 +66,8 @@ fn resolve_event_evidence(
             .model_id
             .clone()
             .or_else(|| extract_event_model_id(&event.payload)),
-        event_type: event.event_type.clone(),
-        created_at: event.created_at,
+        event_type: Some(event.event_type.clone()),
+        created_at: Some(event.created_at),
         note: evidence_ref.note.clone(),
         summary: Some(event_summary(
             event,
@@ -139,7 +139,6 @@ impl TwinStore {
         event_type: TraceEventType,
         payload: serde_json::Value,
     ) -> Result<TraceEvent> {
-        Self::validate_file_id(session_id)?;
         let now = Utc::now();
         let event = TraceEvent {
             id: uuid::Uuid::new_v4().to_string(),
@@ -157,24 +156,9 @@ impl TwinStore {
         Ok(event)
     }
 
+    #[cfg(test)]
     pub fn get_session_trace(&mut self, session_id: &str) -> Result<SessionTrace> {
-        Self::validate_file_id(session_id)?;
-        if let Some(trace) = self.trace_cache.get(session_id) {
-            return Ok(trace.clone());
-        }
-
-        let path = self.trace_file_path(session_id);
-        if !path.exists() {
-            let trace = SessionTrace::new(session_id);
-            self.trace_cache
-                .insert(session_id.to_string(), trace.clone());
-            return Ok(trace);
-        }
-
-        let trace = self.read_trace_file(&path)?;
-        self.trace_cache
-            .insert(session_id.to_string(), trace.clone());
-        Ok(trace)
+        Ok(self.get_or_create_trace_mut(session_id)?.clone())
     }
 
     pub(super) fn list_session_traces(&mut self) -> Result<Vec<SessionTrace>> {
@@ -208,16 +192,33 @@ impl TwinStore {
             } else {
                 &evidence_ref.trace_id
             };
-            let trace = self.get_session_trace(trace_id)?;
+            let trace = self.get_or_create_trace_mut(trace_id)?;
             let Some(event) = trace
                 .events
                 .iter()
                 .find(|event| event.id == evidence_ref.event_id)
             else {
+                // Vault notes are cited by note id and have no trace event.
+                if evidence_ref.excerpt.is_some() {
+                    resolved.push(ResolvedEvidenceRef {
+                        trace_id: evidence_ref.trace_id.clone(),
+                        event_id: evidence_ref.event_id.clone(),
+                        session_id: evidence_ref.session_id.clone(),
+                        tile_id: evidence_ref.tile_id.clone(),
+                        model_id: evidence_ref.model_id.clone(),
+                        note: evidence_ref.note.clone(),
+                        source_type: evidence_ref.source_type.clone(),
+                        source_id: evidence_ref.source_id.clone(),
+                        source_label: evidence_ref.source_label.clone(),
+                        excerpt: evidence_ref.excerpt.clone(),
+                        speaker_role: evidence_ref.speaker_role.clone(),
+                        ..ResolvedEvidenceRef::default()
+                    });
+                }
                 continue;
             };
 
-            resolved.push(resolve_event_evidence(&trace, event, evidence_ref));
+            resolved.push(resolve_event_evidence(trace, event, evidence_ref));
         }
 
         resolved.sort_by_key(|item| std::cmp::Reverse(item.created_at));
@@ -225,6 +226,7 @@ impl TwinStore {
     }
 
     fn get_or_create_trace_mut(&mut self, session_id: &str) -> Result<&mut SessionTrace> {
+        Self::validate_file_id(session_id)?;
         if !self.trace_cache.contains_key(session_id) {
             let path = self.trace_file_path(session_id);
             let loaded = if path.exists() {
@@ -332,6 +334,42 @@ mod tests {
             .as_deref()
             .unwrap_or_default()
             .contains("frontend/src/api/client.js"));
+    }
+
+    #[test]
+    fn evidence_without_a_trace_event_resolves_to_its_stored_excerpt() {
+        let temp_dir = tempdir().expect("temp dir should be created");
+        let mut store = TwinStore::new(temp_dir.path().to_path_buf());
+        let evidence_ref: EvidenceRef = serde_json::from_value(serde_json::json!({
+            "trace_id": "note-interview-1",
+            "event_id": "interview-1",
+            "session_id": "vault-note",
+            "source_type": "interview-answer",
+            "source_id": "interview-1",
+            "source_label": "Interviewee answer",
+            "excerpt": "I need a working demo before I trust the system.",
+            "speaker_role": "interviewee",
+        }))
+        .expect("evidence ref should parse");
+        let without_excerpt = EvidenceRef {
+            excerpt: None,
+            ..evidence_ref.clone()
+        };
+
+        let resolved = store
+            .resolve_evidence_refs(&[evidence_ref, without_excerpt])
+            .expect("evidence should resolve");
+
+        assert_eq!(resolved.len(), 1);
+        let value = serde_json::to_value(&resolved[0]).expect("evidence should serialize");
+        assert_eq!(
+            value["excerpt"],
+            "I need a working demo before I trust the system."
+        );
+        assert_eq!(value["source_label"], "Interviewee answer");
+        assert!(value["event_type"].is_null());
+        assert!(value["created_at"].is_null());
+        serde_json::from_value::<ResolvedEvidenceRef>(value).expect("saved evidence should load");
     }
 
     #[test]

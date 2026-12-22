@@ -1,6 +1,5 @@
 <script>
-// Extracted verbatim from TwinReviewView.vue (Task 4.3). Shared by the
-// Constitution, Action Gaps, and Memory Review tabs. Render-function
+// Shared by the Constitution, Action Gaps, and Memory Review tabs. Render-function
 // component — no template block needed since it's built with h().
 import { defineComponent, h } from 'vue'
 import { actionLabel } from '@/utils/twinFormat'

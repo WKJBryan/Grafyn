@@ -75,7 +75,7 @@ describe('SearchBar', () => {
 
   describe('Search Debouncing', () => {
     it('debounces search input with 300ms delay', async () => {
-      const mockSearch = vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue({ results: [] })
+      const mockSearch = vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue([])
 
       wrapper = mount(SearchBar)
 
@@ -97,7 +97,7 @@ describe('SearchBar', () => {
     })
 
     it('resets debounce timer on each keystroke', async () => {
-      const mockSearch = vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue({ results: [] })
+      const mockSearch = vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue([])
 
       wrapper = mount(SearchBar)
 
@@ -156,7 +156,7 @@ describe('SearchBar', () => {
     it('calls search API with correct parameters', async () => {
       const mockSearch = vi
         .spyOn(apiClient.retrieval, 'recall')
-        .mockResolvedValue({ results: [] })
+        .mockResolvedValue([])
 
       wrapper = mount(SearchBar)
 
@@ -168,7 +168,7 @@ describe('SearchBar', () => {
     })
 
     it('limits results to 5', async () => {
-      const mockSearch = vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue({ results: [] })
+      const mockSearch = vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue([])
 
       wrapper = mount(SearchBar)
 
@@ -209,7 +209,7 @@ describe('SearchBar', () => {
         { note_id: 'note-2', title: 'Test Note 2', score: 0.85 },
       ]
 
-      vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue({ results: mockResults })
+      vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue(mockResults)
 
       wrapper = mount(SearchBar)
 
@@ -223,10 +223,13 @@ describe('SearchBar', () => {
       expect(results[1].text()).toContain('Test Note 2')
     })
 
-    it('shows score bars for results', async () => {
-      const mockResults = [{ note_id: 'note-1', title: 'Test Note', score: 0.75 }]
+    it('draws each score bar relative to the best result', async () => {
+      const mockResults = [
+        { note_id: 'note-1', title: 'Best Note', score: 8 },
+        { note_id: 'note-2', title: 'Weaker Note', score: 2 },
+      ]
 
-      vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue({ results: mockResults })
+      vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue(mockResults)
 
       wrapper = mount(SearchBar)
 
@@ -234,14 +237,13 @@ describe('SearchBar', () => {
       vi.advanceTimersByTime(300)
       await flushPromises()
 
-      const scoreBar = wrapper.find('.score-bar')
-      expect(scoreBar.attributes('style')).toContain('width: 75%')
+      expect(wrapper.findAll('.score-bar').map(bar => bar.element.style.width)).toEqual(['100%', '25%'])
     })
 
     it('does not show results when query is cleared', async () => {
       const mockResults = [{ note_id: 'note-1', title: 'Test Note', score: 0.95 }]
 
-      vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue({ results: mockResults })
+      vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue(mockResults)
 
       wrapper = mount(SearchBar)
 
@@ -258,7 +260,7 @@ describe('SearchBar', () => {
     })
 
     it('does not show dropdown when no results', async () => {
-      vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue({ results: [] })
+      vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue([])
 
       wrapper = mount(SearchBar)
 
@@ -281,7 +283,7 @@ describe('SearchBar', () => {
         { note_id: 'note-2', title: 'Test Note 2', score: 0.85 },
       ]
 
-      vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue({ results: mockResults })
+      vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue(mockResults)
 
       wrapper = mount(SearchBar)
 
@@ -299,7 +301,7 @@ describe('SearchBar', () => {
     it('clears input and results after selection', async () => {
       const mockResults = [{ note_id: 'note-1', title: 'Test Note', score: 0.95 }]
 
-      vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue({ results: mockResults })
+      vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue(mockResults)
 
       wrapper = mount(SearchBar)
 
@@ -325,7 +327,7 @@ describe('SearchBar', () => {
         { note_id: 'note-2', title: 'Second Note', score: 0.85 },
       ]
 
-      vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue({ results: mockResults })
+      vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue(mockResults)
 
       wrapper = mount(SearchBar)
 
@@ -340,7 +342,7 @@ describe('SearchBar', () => {
     })
 
     it('does not emit select on Enter if no results', async () => {
-      vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue({ results: [] })
+      vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue([])
 
       wrapper = mount(SearchBar)
 
@@ -356,7 +358,7 @@ describe('SearchBar', () => {
     it('clears query and results on Escape key', async () => {
       const mockResults = [{ note_id: 'note-1', title: 'Test Note', score: 0.95 }]
 
-      vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue({ results: mockResults })
+      vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue(mockResults)
 
       wrapper = mount(SearchBar)
 
@@ -392,7 +394,7 @@ describe('SearchBar', () => {
     it('clears results when clear button is clicked', async () => {
       const mockResults = [{ note_id: 'note-1', title: 'Test Note', score: 0.95 }]
 
-      vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue({ results: mockResults })
+      vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue(mockResults)
 
       wrapper = mount(SearchBar)
 
@@ -427,7 +429,7 @@ describe('SearchBar', () => {
     it('hides results when clicking outside', async () => {
       const mockResults = [{ note_id: 'note-1', title: 'Test Note', score: 0.95 }]
 
-      vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue({ results: mockResults })
+      vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue(mockResults)
 
       wrapper = mount(SearchBar, { attachTo: document.body })
 
@@ -449,7 +451,7 @@ describe('SearchBar', () => {
     it('keeps results visible when clicking inside search bar', async () => {
       const mockResults = [{ note_id: 'note-1', title: 'Test Note', score: 0.95 }]
 
-      vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue({ results: mockResults })
+      vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue(mockResults)
 
       wrapper = mount(SearchBar, { attachTo: document.body })
 
@@ -507,7 +509,7 @@ describe('SearchBar', () => {
   describe('Edge Cases', () => {
     it('handles very long search queries', async () => {
       const longQuery = 'a'.repeat(1000)
-      const mockSearch = vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue({ results: [] })
+      const mockSearch = vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue([])
 
       wrapper = mount(SearchBar)
 
@@ -520,7 +522,7 @@ describe('SearchBar', () => {
 
     it('handles special characters in search query', async () => {
       const specialQuery = '@#$%^&*()[]{}|;:\'",.<>?/~`'
-      const mockSearch = vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue({ results: [] })
+      const mockSearch = vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue([])
 
       wrapper = mount(SearchBar)
 
@@ -533,7 +535,7 @@ describe('SearchBar', () => {
 
     it('handles unicode characters in search', async () => {
       const unicodeQuery = '你好世界 🌍'
-      const mockSearch = vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue({ results: [] })
+      const mockSearch = vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue([])
 
       wrapper = mount(SearchBar)
 
@@ -544,8 +546,35 @@ describe('SearchBar', () => {
       expect(mockSearch).toHaveBeenCalledWith(unicodeQuery, [], 5)
     })
 
+    it('drops a pending search and a slow response once a result is picked', async () => {
+      let resolveSlow
+      const recall = vi.spyOn(apiClient.retrieval, 'recall')
+        .mockResolvedValueOnce([{ note_id: 'n1', title: 'First', score: 1 }])
+        .mockReturnValueOnce(new Promise(resolve => { resolveSlow = resolve }))
+
+      wrapper = mount(SearchBar)
+      await wrapper.find('input').setValue('one')
+      vi.advanceTimersByTime(300)
+      await flushPromises()
+
+      // Typed again, picked an old result before the debounce ended
+      await wrapper.find('input').setValue('one t')
+      await wrapper.find('.search-result-item').trigger('click')
+      vi.advanceTimersByTime(300)
+      await flushPromises()
+      expect(recall).toHaveBeenCalledTimes(1)
+
+      // Escape while the request is running
+      await wrapper.find('input').setValue('two')
+      vi.advanceTimersByTime(300)
+      await wrapper.find('input').trigger('keydown', { key: 'Escape' })
+      resolveSlow([{ note_id: 'n2', title: 'Late', score: 1 }])
+      await flushPromises()
+      expect(wrapper.find('.search-results').exists()).toBe(false)
+    })
+
     it('handles rapid consecutive searches', async () => {
-      const mockSearch = vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue({ results: [] })
+      const mockSearch = vi.spyOn(apiClient.retrieval, 'recall').mockResolvedValue([])
 
       wrapper = mount(SearchBar)
 

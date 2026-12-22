@@ -1,6 +1,10 @@
 <template>
   <div class="home-view">
-    <div class="app-container">
+    <!-- A vault switch closes the open note, so no text may be typed behind Settings -->
+    <div
+      class="app-container"
+      :inert="showSettingsModal"
+    >
       <!-- Header -->
       <header class="app-header">
         <div class="header-left">
@@ -20,7 +24,7 @@
         <div class="header-center">
           <SearchBar
             data-guide="search-bar"
-            @select="handleSearchSelect"
+            @select="handleNoteSelect"
           />
         </div>
         <div class="header-right">
@@ -35,7 +39,7 @@
             <router-link
               to="/twin"
               class="btn btn-secondary"
-              title="Review inferred twin records"
+              title="Open the Twin Workspace"
             >
               Twin
             </router-link>
@@ -72,6 +76,7 @@
           />
           <div class="sidebar-section">
             <TagTree 
+              :key="vaultKey"
               :tags="allTags" 
               @filter="handleTagFilter" 
             />
@@ -101,7 +106,7 @@
           >
             <GraphView
               :refresh-key="graphRefreshKey"
-              @node-click="handleGraphNodeClick"
+              @node-click="handleNoteSelect"
             />
           </div>
           
@@ -123,16 +128,19 @@
                 </button>
               </div>
               <NoteEditor
+                ref="noteEditor"
                 :note="selectedNote"
+                :saving="isSaving"
                 @save="handleSaveNote"
                 @delete="handleDeleteNote"
-                @close="handleCloseNote"
+                @navigate="handleWikilink"
+                @distill-success="reloadNotes()"
               />
             </div>
           </div>
         </main>
 
-        <!-- Right Sidebar: Info, Graph, Backlinks & Mentions -->
+        <!-- Right Sidebar: Info, Graph, Backlinks -->
         <aside class="sidebar-right">
           <div
             v-if="!selectedNoteId"
@@ -152,18 +160,6 @@
             <BacklinksPanel
               :note-id="selectedNoteId"
               @navigate="handleNoteSelect"
-            />
-          </div>
-
-          <div
-            v-if="selectedNoteId && selectedNote"
-            class="sidebar-section"
-          >
-            <UnlinkedMentions
-              :note-id="selectedNoteId"
-              :note-title="selectedNote.title"
-              @navigate="handleNoteSelect"
-              @link-created="handleCreateLink"
             />
           </div>
 
@@ -206,6 +202,7 @@
     <SettingsModal
       v-model="showSettingsModal"
       :is-setup="isSetupMode"
+      :before-vault-switch="canLeaveNote"
       @saved="handleSettingsSaved"
       @setup-complete="handleSetupComplete"
       @open-feedback="handleOpenFeedback"
@@ -226,15 +223,15 @@
 </template>
 
 <script setup>
-import { ref, watch, onMounted, computed } from 'vue'
-import { notes as notesApi, retrieval, settings as settingsApi, isDesktopApp } from '../api/client'
-import { useCanvasStore } from '../stores/canvas'
+import { ref, watch, onMounted, onBeforeUnmount, computed } from 'vue'
+import { onBeforeRouteLeave } from 'vue-router'
+import { graph as graphApi, notes as notesApi, retrieval, settings as settingsApi, isDesktopApp } from '../api/client'
+import { useBootStore } from '../stores/boot'
 import SearchBar from '../components/SearchBar.vue'
 import NoteEditor from '../components/NoteEditor.vue'
 import BacklinksPanel from '../components/BacklinksPanel.vue'
 import TreeNav from '../components/TreeNav.vue'
 import TagTree from '../components/TagTree.vue'
-import UnlinkedMentions from '../components/UnlinkedMentions.vue'
 import GraphView from '../components/GraphView.vue'
 import LinkSuggestionInbox from '../components/LinkSuggestionInbox.vue'
 import FeedbackModal from '../components/FeedbackModal.vue'
@@ -243,10 +240,12 @@ import ConfirmDialog from '../components/ConfirmDialog.vue'
 import { useToast } from '../composables/useToast'
 import grafynLogo from '../assets/grafyn-logo.png'
 
-const canvasStore = useCanvasStore()
+const boot = useBootStore()
 const notes = ref([])
 const selectedNoteId = ref(null)
 const selectedNote = ref(null)
+const noteEditor = ref(null)
+const isSaving = ref(false)
 const toast = useToast()
 const selectedTags = ref([])
 const showDeleteConfirm = ref(false)
@@ -257,18 +256,11 @@ const isSetupMode = ref(false)
 const isDesktop = isDesktopApp()
 const contradictions = ref([])
 const graphRefreshKey = ref(0)
+const vaultKey = ref(0)
 let selectedNoteRequestId = 0
 
-// Extract all unique tags
-const allTags = computed(() => {
-  const tags = new Set()
-  notes.value.forEach(note => {
-    if (note.tags && Array.isArray(note.tags)) {
-      note.tags.forEach(tag => tags.add(tag))
-    }
-  })
-  return Array.from(tags).sort()
-})
+// One entry per use: TagTree counts them
+const allTags = computed(() => notes.value.flatMap(note => note.tags || []).sort())
 
 // Extract unique root topics (first part of tags before /)
 // Filter notes based on selected tags
@@ -292,63 +284,24 @@ function handleTagFilter(tags) {
   selectedTags.value = tags
 }
 
-// Function to handle creating a link from unlinked mentions
-async function handleCreateLink({ sourceNoteId, targetTitle }) {
-  try {
-    // 1. Get the source note content
-    const sourceNote = await notesApi.get(sourceNoteId)
-    if (!sourceNote) return
-    
-    // 2. Replace the mention with a wikilink
-    // We replace the first occurrence of the title (case-insensitive)
-    const titleRegex = new RegExp(targetTitle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i')
-    const newContent = sourceNote.content.replace(titleRegex, `[[${targetTitle}]]`)
-    
-    // 3. Update the note
-    await notesApi.update(sourceNoteId, {
-      content: newContent
-    })
-    
-    // 4. Refresh everything
-    if (selectedNoteId.value === sourceNoteId) {
-      await loadSelectedNote()
-    }
-    // Also refresh the collection to update link counts etc
-    await loadNotes()
-    
-    // 5. Notify user
-    toast.success(`Linked "${targetTitle}" in "${sourceNote.title}"`)
-
-  } catch (error) {
-    console.error('Failed to create link:', error)
-    toast.error('Failed to create link')
-  }
-}
-
 // Load contradictions when selected note changes (debounced to avoid hammering API during rapid navigation)
 let contradictionTimer = null
 watch(selectedNoteId, (newId) => {
   clearTimeout(contradictionTimer)
+  contradictions.value = []
   if (newId) {
     contradictionTimer = setTimeout(async () => {
       try {
         const data = await retrieval.contradictions(newId)
-        const items = data.contradictions || data // unwrap Pydantic wrapper (web) or flat array (Tauri)
-        contradictions.value = (Array.isArray(items) ? items : []).map(c => ({
-          note_id: c.note_id,
-          title: c.title,
-          details: c.details || `${c.conflicting_field}: "${c.this_value}" vs "${c.other_value}"`,
-          similarity_score: c.similarity_score,
-        }))
+        if (selectedNoteId.value !== newId) return
+        contradictions.value = data
       } catch {
         // Contradiction check is optional
-        contradictions.value = []
       }
     }, 300)
-  } else {
-    contradictions.value = []
   }
 })
+onBeforeUnmount(() => clearTimeout(contradictionTimer))
 
 // Open feedback modal from Settings
 function handleOpenFeedback() {
@@ -387,77 +340,165 @@ async function loadNotes() {
     graphRefreshKey.value++
   } catch (error) {
     console.error('Failed to load notes:', error)
-    toast.error('Failed to load notes. Your vault may be unreadable or the index may need rebuilding.')
+    toast.error(`Failed to load notes: ${error.message}`)
   }
 }
 
-function handleSearchSelect(noteId) {
-  selectedNoteId.value = noteId
-  loadSelectedNote(noteId)
-}
-
-function handleNoteSelect(noteId) {
-  selectedNoteId.value = noteId
-  loadSelectedNote(noteId)
-}
-
-function handleGraphNodeClick(noteId) {
-  selectedNoteId.value = noteId
-  loadSelectedNote(noteId)
-}
-
-async function loadSelectedNote(noteId = selectedNoteId.value) {
-  if (!noteId) {
-    selectedNote.value = null
-    return
+// Picks up edits made in other programs; the open note stays as it is
+let isSyncing = false
+async function syncOnFocus() {
+  if (isSyncing || !boot.ready || isSetupMode.value) return
+  isSyncing = true
+  try {
+    await graphApi.rebuild()
+    notes.value = await notesApi.list()
+    graphRefreshKey.value++
+  } catch (error) {
+    console.error('Failed to sync the vault on focus:', error)
+  } finally {
+    isSyncing = false
   }
+}
+
+window.addEventListener('focus', syncOnFocus)
+onBeforeUnmount(() => window.removeEventListener('focus', syncOnFocus))
+
+// Desktop confirm() is replaced by the dialog plugin and returns a promise
+async function canLeaveNote() {
+  return !noteEditor.value?.isDirty || confirm('Discard unsaved changes to this note?')
+}
+
+// Swaps or closes the open note, dropping its edits: call it only after canLeaveNote
+function showNote(note) {
+  if (noteEditor.value) noteEditor.value.isDirty = false
+  selectedNote.value = note
+  selectedNoteId.value = note?.id || null
+}
+
+function selectOpenNote() {
+  selectedNoteId.value = selectedNote.value?.id || null
+}
+
+onBeforeRouteLeave(canLeaveNote)
+
+if (isDesktop) {
+  const unlistenClose = import('@tauri-apps/api/window').then(({ getCurrentWindow }) =>
+    getCurrentWindow().onCloseRequested(async (event) => {
+      if (!(await canLeaveNote())) event.preventDefault()
+    })
+  )
+  onBeforeUnmount(async () => (await unlistenClose)())
+}
+
+async function handleNoteSelect(noteId) {
+  const editor = noteEditor.value
+  const hadEdits = editor?.isDirty
+  if (!(await canLeaveNote())) return
+  // While the note loads, isDirty means text typed after the user agreed to discard
+  if (hadEdits) editor.isDirty = false
+  selectedNoteId.value = noteId
+  const failed = (await loadSelectedNote()) === false
+  if (failed && hadEdits) editor.isDirty = true
+}
+
+// Same lookup order as the graph index
+function handleWikilink(target) {
+  const names = [target, target.split('#')[0]].map(name => name.trim().toLowerCase())
+  const notesById = [...notes.value].sort((a, b) => (a.id < b.id ? -1 : 1))
+  for (const key of [...names, ...names.map(name => `${name}.md`)]) {
+    const note =
+      notesById.find(n => n.relative_path?.toLowerCase() === key) ??
+      notesById.find(n => n.title.toLowerCase() === key) ??
+      notesById.find(n => n.aliases?.some(alias => alias.toLowerCase() === key))
+    if (note) return handleNoteSelect(note.id)
+  }
+  toast.error(`No note named "${target}"`)
+}
+
+// Resolves to false when the note could not be loaded. savedId is the note a save just wrote.
+async function loadSelectedNote(savedId) {
+  const noteId = selectedNoteId.value
+  if (!noteId) return
 
   const requestId = ++selectedNoteRequestId
+  const isStale = () => requestId !== selectedNoteRequestId || selectedNoteId.value !== noteId
 
   try {
     const note = await notesApi.get(noteId)
-    if (requestId !== selectedNoteRequestId || selectedNoteId.value !== noteId) {
-      return
+    if (isStale()) return
+    if (noteId !== selectedNote.value?.id) {
+      const canLeave = await canLeaveNote()
+      if (isStale()) return
+      if (canLeave) showNote(note)
+      else selectOpenNote()
+    } else if (noteId === savedId || !noteEditor.value?.isDirty) {
+      selectedNote.value = note
     }
-    selectedNote.value = note
+    // Otherwise the edits are based on the version that was open, so their save has to ask
   } catch (error) {
-    if (requestId !== selectedNoteRequestId) {
-      return
-    }
+    if (isStale()) return
     console.error('Failed to load note:', error)
+    toast.error(`Failed to load note: ${error.message}`)
+    selectOpenNote()
+    return false
   }
 }
 
-function handleNewNote() {
+async function reloadNotes(savedId) {
+  await loadNotes()
+  await loadSelectedNote(savedId)
+}
+
+async function handleNewNote() {
+  if (!(await canLeaveNote())) return
   // Open a blank draft straight away; tags can be added in the editor.
-  selectedNoteId.value = null
-  selectedNote.value = {
+  showNote({
     id: '',
     title: '',
     content: '',
     status: 'draft',
     tags: []
-  }
+  })
+}
+
+const EDITED_FIELDS = ['title', 'content', 'status', 'tags']
+
+async function canOverwriteNote(id, openedNote) {
+  const noteOnDisk = await notesApi.get(id)
+  const changed = EDITED_FIELDS.some(
+    field => JSON.stringify(noteOnDisk[field]) !== JSON.stringify(openedNote[field])
+  )
+  return !changed || confirm('This note was changed outside the editor since you opened it. Overwrite those changes?')
 }
 
 async function handleSaveNote(id, data) {
+  const savedNote = selectedNote.value
+  let savedId = id
+  isSaving.value = true
   try {
     const saveData = {
       ...data,
-      title: data.title ?? selectedNote.value.title
+      title: data.title ?? savedNote.title
     }
     if (id) {
+      if (!(await canOverwriteNote(id, savedNote))) return
       await notesApi.update(id, saveData)
     } else {
       const created = await notesApi.create(saveData)
-      selectedNoteId.value = created.id
+      savedId = created.id
+      // Another note may have been opened, or be loading, while this draft was being created
+      if (selectedNote.value === savedNote) {
+        selectedNote.value = created
+        selectedNoteId.value ??= created.id
+      }
     }
-    await loadNotes()
-    await loadSelectedNote()
+    await reloadNotes(savedId)
     toast.success('Note saved')
   } catch (error) {
     console.error('Failed to save note:', error)
-    toast.error('Failed to save note')
+    toast.error(`Failed to save note: ${error.message}`)
+  } finally {
+    isSaving.value = false
   }
 }
 
@@ -472,19 +513,19 @@ async function confirmDeleteNote() {
   pendingDeleteId.value = null
   try {
     await notesApi.delete(id)
-    selectedNoteId.value = null
-    selectedNote.value = null
+    // Another note may have been opened, or be loading, while this one was being deleted
+    if (selectedNote.value?.id === id) selectedNote.value = null
+    if (selectedNoteId.value === id) selectOpenNote()
     await loadNotes()
     toast.success('Note deleted')
   } catch (error) {
     console.error('Failed to delete note:', error)
-    toast.error('Failed to delete note')
+    toast.error(`Failed to delete note: ${error.message}`)
   }
 }
 
-function handleCloseNote() {
-  selectedNoteId.value = null
-  selectedNote.value = null
+async function handleCloseNote() {
+  if (await canLeaveNote()) showNote(null)
 }
 
 function handleFeedbackSubmitted() {
@@ -492,12 +533,11 @@ function handleFeedbackSubmitted() {
 }
 
 // A vault switch invalidates any note selection tied to the old vault (the id may not
-// exist in the new vault at all) and any canvas sessions loaded from the old vault's
-// data directory — both must be reset/reloaded, not just the note list.
+// exist in the new vault at all), so it is cleared, not just the note list reloaded.
 function resetForVaultSwitch() {
-  selectedNoteId.value = null
-  selectedNote.value = null
-  canvasStore.loadSessions()
+  showNote(null)
+  selectedTags.value = []
+  vaultKey.value++
 }
 
 function handleSettingsSaved(changes = {}) {

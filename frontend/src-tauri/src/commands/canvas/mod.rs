@@ -1,9 +1,9 @@
 //! Multi-LLM canvas: the `#[tauri::command]` surface for canvas sessions,
 //! prompt streaming, model debates, and twin/note context assembly.
 //!
-//! Split into focused submodules (Task 4.1):
-//! - `shared` — model-routing helpers and the trace-append helper used by
-//!   every command handler below.
+//! Submodules:
+//! - `shared` — model-routing helpers, the provider client (`ModelClient`),
+//!   and the trace-append helper used by every command handler below.
 //! - `context` — note/twin context-prompt assembly, including the twin
 //!   Simulation identity gate.
 //! - `streaming` — `send_prompt`, `add_models_to_tile`, `regenerate_response`
@@ -12,9 +12,8 @@
 //! - `session` — session CRUD, tile/node positions, viewport, auto-arrange,
 //!   and note export.
 //!
-//! Command names and signatures are unchanged from the pre-split
-//! `canvas.rs` — `main.rs`'s `generate_handler!` list still resolves them
-//! via the glob re-exports below.
+//! `main.rs`'s `generate_handler!` list resolves the commands via the glob
+//! re-exports below.
 
 mod shared;
 

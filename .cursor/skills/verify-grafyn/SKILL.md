@@ -46,7 +46,7 @@ node .cursor/skills/verify-grafyn/scripts/exercise-app.mjs \
 
 Paste the proof into the PR, from the first `PASS` line through `VERIFICATION PASSED`. A good run names the binary and the temp vault, then passes each of these:
 
-- The process initializes. `serverInfo` is currently the rmcp default (`rmcp 0.15.0`) because `get_info()` does not override it. The instructions string is what identifies the process as Grafyn, and the proof checks for that. The vault tools are advertised.
+- The process initializes. `serverInfo` names `grafyn` and the package version, and the instructions string names Grafyn. The vault tools are advertised.
 - Create, read, and update move a note through `draft` → `evidence` → `canonical`, and the markdown file on disk matches.
 - `[[Harbor Note]] (supports)` is an outgoing `supports` edge. The backlink on Harbor Note is the reverse relation `related`.
 - `[[Phantom Note]]` written only inside a code fence does not become an edge, even though a Phantom Note file exists.
@@ -54,7 +54,7 @@ Paste the proof into the PR, from the first `PASS` line through `VERIFICATION PA
 - Status `published` is rejected and does not write a file.
 - A ChatGPT export imports as an `evidence` note with `source`, `created_via`, and `migration_source` in the frontmatter.
 - `search_chunks` reports that the chunk index is absent. That index is built by the desktop app, so this message is the expected result for an MCP-only vault.
-- A second `grafyn-mcp` on the same data directory falls back to read-only search and warns that the index may be stale.
+- A second `grafyn-mcp` on the same data directory can create a note and find it by search while the first is still open.
 - No `*.tmp-*` files remain from atomic writes.
 
 ## Regression suites
@@ -87,5 +87,5 @@ Use a display (`xvfb-run` when the machine has no screen) and a vault that is no
 - `webkit2gtk-4.1` missing while building the default features: you started the Tauri binary. Install `libwebkit2gtk-4.1-dev`, or build `grafyn-mcp` with `--no-default-features --features mcp` instead.
 - Splash `data-phase="failed"` in a browser: there is no IPC backend. That page is not the live check.
 - `search_chunks` says the chunk index is not available: expected for a vault this script just created.
-- Second server logs `Falling back to read-only search`: expected. That is the writer-lock invariant.
+- A save returns the warning that the search index may be stale: another process, usually the desktop app, holds the index writer. The note file is still written.
 - `cargo test` (default features) without WebKitGTK 4.1: the Tauri crate needs `libwebkit2gtk-4.1-dev` and a stub `dist/index.html`. CI runs that job on `ubuntu-22.04`. On a machine without the package, use the `--features mcp` command above.

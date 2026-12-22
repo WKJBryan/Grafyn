@@ -3,54 +3,41 @@ pub mod claude;
 pub mod document;
 pub mod gemini;
 pub mod grok;
-pub mod semantic_links;
+pub mod plan;
 pub mod transcript;
 
-use crate::models::import::ParsedConversation;
-use anyhow::{Context, Result};
+use crate::models::import::{ParsedConversation, ParsedMessage};
 use chrono::{DateTime, Utc};
+use serde_json::Value;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
-/// Auto-detect format and parse conversations from JSON content.
-pub fn parse_content(content: &str) -> Result<Vec<ParsedConversation>> {
-    if chatgpt::can_parse(content) {
-        return chatgpt::parse(content).context("ChatGPT parser failed");
+/// Detects the export format and parses its conversations. `None` means the
+/// content is not a conversation.
+pub fn parse_content(content: &str) -> Option<(&'static str, Vec<ParsedConversation>)> {
+    let Ok(data) = serde_json::from_str::<Value>(content) else {
+        return transcript::parse(content).map(|conv| ("interview", vec![conv]));
+    };
+    if chatgpt::can_parse(&data) {
+        Some(("chatgpt", chatgpt::parse(&data)))
+    } else if claude::can_parse(&data) {
+        Some(("claude", claude::parse(&data)))
+    } else if grok::can_parse(&data) {
+        Some(("grok", grok::parse(&data)))
+    } else if gemini::can_parse(&data) {
+        Some(("gemini", gemini::parse(&data)))
+    } else {
+        None
     }
-    if claude::can_parse(content) {
-        return claude::parse(content).context("Claude parser failed");
-    }
-    if grok::can_parse(content) {
-        return grok::parse(content).context("Grok parser failed");
-    }
-    if gemini::can_parse(content) {
-        return gemini::parse(content).context("Gemini parser failed");
-    }
-    if transcript::can_parse(content) {
-        return transcript::parse(content).context("Transcript parser failed");
-    }
-
-    Err(anyhow::anyhow!(
-        "Could not detect conversation format. Supported: ChatGPT, Claude, Grok, Gemini, labeled transcript"
-    ))
 }
 
-/// Detect the platform without fully parsing.
-pub fn detect_platform(content: &str) -> Option<&'static str> {
-    if chatgpt::can_parse(content) {
-        return Some("chatgpt");
+/// Id for a conversation whose export has none. The export time changes every time.
+fn messages_id(platform: &str, messages: &[ParsedMessage]) -> String {
+    let mut hasher = DefaultHasher::new();
+    for message in messages {
+        (&message.role, &message.content).hash(&mut hasher);
     }
-    if claude::can_parse(content) {
-        return Some("claude");
-    }
-    if grok::can_parse(content) {
-        return Some("grok");
-    }
-    if gemini::can_parse(content) {
-        return Some("gemini");
-    }
-    if transcript::can_parse(content) {
-        return Some("interview");
-    }
-    None
+    format!("{platform}_{:016x}", hasher.finish())
 }
 
 /// Format a parsed conversation as a markdown container note.
@@ -121,11 +108,14 @@ pub fn parse_timestamp(value: Option<&serde_json::Value>) -> Option<DateTime<Utc
         }
         // Try common date formats
         let cleaned = s.replace('T', " ").replace('Z', "");
-        for fmt in &["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"] {
+        for fmt in &["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"] {
             if let Ok(naive) = chrono::NaiveDateTime::parse_from_str(&cleaned, fmt) {
                 return Some(naive.and_utc());
             }
         }
+        return chrono::NaiveDate::parse_from_str(&cleaned, "%Y-%m-%d")
+            .ok()
+            .map(|date| date.and_time(chrono::NaiveTime::MIN).and_utc());
     }
 
     None
@@ -134,6 +124,10 @@ pub fn parse_timestamp(value: Option<&serde_json::Value>) -> Option<DateTime<Utc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn detect_platform(content: &str) -> Option<&'static str> {
+        parse_content(content).map(|(platform, _)| platform)
+    }
 
     #[test]
     fn test_detect_chatgpt() {
@@ -169,7 +163,7 @@ mod tests {
     fn test_detect_labeled_interview_transcript() {
         let content = "Interviewer: How do you decide what to trust?\nParticipant: I need to see a real demo first.";
         assert_eq!(detect_platform(content), Some("interview"));
-        let parsed = parse_content(content).expect("transcript should parse");
+        let (_, parsed) = parse_content(content).expect("transcript should parse");
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].platform, "interview");
         assert_eq!(parsed[0].messages[0].role, "user");
@@ -181,7 +175,7 @@ mod tests {
         let content =
             "Interviewer: How do you decide what to trust?\nExpert: I need to see a real demo first.";
         assert_eq!(detect_platform(content), Some("interview"));
-        let parsed = parse_content(content).expect("expert transcript should parse");
+        let (_, parsed) = parse_content(content).expect("expert transcript should parse");
         assert_eq!(parsed[0].messages[0].role, "user");
         assert_eq!(parsed[0].messages[1].role, "interviewee");
     }
@@ -190,7 +184,6 @@ mod tests {
     fn test_unlabeled_transcript_does_not_parse_for_extraction() {
         let content = "How do you decide what to trust?\nI need to see a real demo first.";
         assert_eq!(detect_platform(content), None);
-        assert!(parse_content(content).is_err());
     }
 
     #[test]
@@ -212,6 +205,13 @@ mod tests {
         let val = serde_json::json!("2024-01-01 14:30:00");
         let dt = parse_timestamp(Some(&val)).unwrap();
         assert_eq!(dt.format("%H:%M").to_string(), "14:30");
+    }
+
+    #[test]
+    fn test_parse_timestamp_date_only() {
+        let val = serde_json::json!("2024-01-01");
+        let dt = parse_timestamp(Some(&val)).unwrap();
+        assert_eq!(dt.to_rfc3339(), "2024-01-01T00:00:00+00:00");
     }
 
     #[test]
@@ -265,22 +265,23 @@ https://www.sutd.edu.sg/about/design-ai/
 SUTD is the world's first Design AI university.
 Design AI expands human-machine collaboration across education and research.";
 
-        let batch = document::parse_document_text("1. About SUTD Design AI.docx", "docx", content)
-            .expect("document should parse");
+        let batch =
+            document::parse_document_text("1. About SUTD Design AI.docx", "docx", content, &[])
+                .expect("document should parse");
 
         assert_eq!(batch.items.len(), 3);
         assert_eq!(batch.items[0].content_kind, "document_index");
-        assert!(batch.items[0].content.contains("[[SUTD Pivots Towards Artificial Intelligence With $50M Investment, Becoming World's First Design AI University]]"));
-        assert!(batch.items[0]
-            .content
-            .contains("[[SUTD is the world's first Design AI university.]]"));
+        assert!(batch.items[0].content.contains("[[1. About SUTD Design AI - SUTD Pivots Towards Artificial Intelligence With $50M Investment, Becoming World's First Design AI University]]"));
+        assert!(batch.items[0].content.contains(
+            "[[1. About SUTD Design AI - SUTD is the world's first Design AI university.]]"
+        ));
         assert_eq!(batch.items[1].content_kind, "document_section");
         assert!(batch.items[1]
             .content
             .contains("Part of: [[1. About SUTD Design AI]]"));
-        assert!(batch.items[1]
-            .content
-            .contains("Next: [[SUTD is the world's first Design AI university.]]"));
+        assert!(batch.items[1].content.contains(
+            "Next: [[1. About SUTD Design AI - SUTD is the world's first Design AI university.]]"
+        ));
         assert_eq!(
             batch.items[1].metadata.get("source_url").and_then(|v| v.as_str()),
             Some("https://www.sutd.edu.sg/media-releases-listing/sutd-pivots-50m-investment-worlds-first-design-ai-university/")
@@ -288,7 +289,7 @@ Design AI expands human-machine collaboration across education and research.";
     }
 
     #[test]
-    fn document_import_uses_pdf_headings_and_excludes_sources_tail() {
+    fn document_import_uses_pdf_headings_and_keeps_sources_as_one_section() {
         let content = "\
 Mr. Poon King Wang: A Decade of Professional Perspectives (2015-2025)
 Decision-Making Style
@@ -307,7 +308,7 @@ Sources:
 Helping Workers Weather Crisis and
 Disruption: A Task Approach for Designing a New Future of Work";
 
-        let batch = document::parse_document_text("Poon perspectives.pdf", "pdf", content)
+        let batch = document::parse_document_text("Poon perspectives.pdf", "pdf", content, &[])
             .expect("pdf text should parse");
         let titles = batch
             .items
@@ -315,44 +316,27 @@ Disruption: A Task Approach for Designing a New Future of Work";
             .map(|item| item.title.as_str())
             .collect::<Vec<_>>();
 
-        assert!(titles.contains(&"Decision-Making Style"));
-        assert!(titles.contains(&"Core Values and Priorities"));
-        assert!(titles.contains(&"Evolution of Thinking (2015-2025)"));
-        assert!(titles.contains(&"Perspective on Artificial Intelligence (AI)"));
-        assert!(titles.contains(&"Views on the Future of Work"));
-        assert!(titles.contains(&"Views on the Future of Education"));
-        assert!(!titles.contains(&"Helping Workers Weather Crisis and"));
+        assert!(titles.contains(&"Poon perspectives - Decision-Making Style"));
+        assert!(titles.contains(&"Poon perspectives - Core Values and Priorities"));
+        assert!(titles.contains(&"Poon perspectives - Evolution of Thinking (2015-2025)"));
+        assert!(titles.contains(&"Poon perspectives - Perspective on Artificial Intelligence (AI)"));
+        assert!(titles.contains(&"Poon perspectives - Views on the Future of Work"));
+        assert!(titles.contains(&"Poon perspectives - Views on the Future of Education"));
+        assert!(!titles.contains(&"Poon perspectives - Helping Workers Weather Crisis and"));
+        let sources = batch.items.last().unwrap();
+        assert_eq!(sources.title, "Poon perspectives - Sources");
+        assert!(sources
+            .content
+            .contains("Disruption: A Task Approach for Designing a New Future of Work"));
     }
 
     #[test]
-    fn semantic_link_response_keeps_only_exact_known_titles() {
-        let allowed = vec![
-            "SUTD Pivots Towards Artificial Intelligence".to_string(),
-            "Perspective on Artificial Intelligence (AI)".to_string(),
-        ];
-        let raw = r#"{
-            "links": [
-                {
-                    "from_title": "SUTD Pivots Towards Artificial Intelligence",
-                    "to_title": "Perspective on Artificial Intelligence (AI)",
-                    "reason": "Both describe AI as a partner."
-                },
-                {
-                    "from_title": "Made Up",
-                    "to_title": "Perspective on Artificial Intelligence (AI)",
-                    "reason": "Invalid endpoint."
-                }
-            ],
-            "concerns": []
-        }"#;
-
-        let parsed = semantic_links::parse_semantic_link_response(raw, &allowed)
-            .expect("valid JSON should parse");
-
-        assert_eq!(parsed.links.len(), 1);
-        assert_eq!(
-            parsed.links[0].from_title,
-            "SUTD Pivots Towards Artificial Intelligence"
-        );
+    fn repeated_headings_get_their_own_titles_and_ids() {
+        let text = "# X\n\na\n\n# X\n\nb\n\n# X (2)\n\nc\n";
+        let batch = document::parse_document_text("guide.md", "md", text, &[]).unwrap();
+        let ids: std::collections::HashSet<_> = batch.items.iter().map(|item| &item.id).collect();
+        let titles: std::collections::HashSet<_> =
+            batch.items.iter().map(|item| &item.title).collect();
+        assert_eq!((ids.len(), titles.len()), (4, 4), "{titles:?}");
     }
 }

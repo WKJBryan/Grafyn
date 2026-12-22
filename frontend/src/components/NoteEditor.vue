@@ -11,36 +11,27 @@
         >
       </div>
       <div class="editor-actions">
-        <select
-          v-if="canDistill"
-          v-model="distillMode"
-          class="distill-mode-select"
-          title="Method for distill"
-        >
-          <option value="algorithm">
-            Algorithm
-          </option>
-          <option value="llm">
-            LLM
-          </option>
-        </select>
         <button
           v-if="canDistill"
           class="btn btn-accent"
           data-guide="distill-btn"
-          :disabled="isDistilling"
-          title="Extract atomic notes from this container"
+          :disabled="isDistilling || isDirty"
+          :title="isDirty ? 'Save the note before distilling it' : 'Extract atomic notes from this container'"
           @click="handleDistill"
         >
           {{ isDistilling ? '⏳ Distilling...' : '⚗️ Distill' }}
         </button>
         <button
           class="btn btn-secondary"
-          :disabled="!isDirty"
+          :disabled="!isDirty || saving"
           @click="handleSave"
         >
           Save
         </button>
+        <NoteVersions
+          v-if="note.id"
+          :note-id="note.id"
+        />
         <button
           v-if="note.id"
           class="btn btn-ghost"
@@ -77,6 +68,7 @@
       <div
         v-else
         class="editor-preview"
+        @click="handlePreviewClick"
         v-html="renderedContent"
       />
     </div>
@@ -119,75 +111,61 @@
 
 <script setup>
 import { ref, computed, watch } from 'vue'
-import { marked } from 'marked'
 import DOMPurify from 'dompurify'
+import NoteVersions from '@/components/NoteVersions.vue'
 import { notes } from '@/api/client'
 import { useToast } from '@/composables/useToast'
+import { renderMarkdown } from '@/utils/markdown'
 
 const props = defineProps({
   note: {
     type: Object,
     required: true
-  }
+  },
+  saving: { type: Boolean, default: false }
 })
 
-const emit = defineEmits(['save', 'delete', 'distill-success', 'close'])
+const emit = defineEmits(['save', 'delete', 'distill-success', 'navigate'])
 const toast = useToast()
 
 const localNote = ref({ ...props.note })
 const mode = ref('edit')
 const isDirty = ref(false)
+let editsSent = false
 const tagsInput = ref(props.note.tags ? props.note.tags.join(', ') : '')
 const isDistilling = ref(false)
 const distillMessage = ref('')
-const distillMode = ref('algorithm')
 
-// Computed: can distill if status is evidence, has canvas-export tag, or source is mcp
-const canDistill = computed(() => {
-  const status = localNote.value.frontmatter?.status || localNote.value.status
-  const tags = localNote.value.frontmatter?.tags || localNote.value.tags || []
-  const source = localNote.value.frontmatter?.source
-  return status === 'evidence' || tags.includes('canvas-export') || source === 'mcp'
-})
+const canDistill = computed(() =>
+  localNote.value.status === 'evidence' || localNote.value.tags?.includes('canvas-export')
+)
+
+defineExpose({ isDirty })
 
 // Watch for prop changes
 watch(() => props.note, (newNote) => {
+  // The reload after a save must not replace text typed while the save was running
+  if (isDirty.value && !editsSent) return
   localNote.value = { ...newNote }
   tagsInput.value = newNote.tags ? newNote.tags.join(', ') : ''
   isDirty.value = false
 }, { deep: true })
 
-// HTML-escape helper for safe attribute interpolation
-function escapeHtml(str) {
-  return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;')
-}
+// Rendered text is already HTML-escaped except for quotes
+const escapeQuotes = (text) => text.replace(/"/g, '&quot;')
 
 const renderedContent = computed(() => {
-  if (!localNote.value.content) return ''
-
-  // Configure marked to add IDs to headings for On This Page navigation
-  marked.use({
-    renderer: {
-      heading(text, level) {
-        const id = text.toLowerCase().replace(/[^\w]+/g, '-')
-        return `<h${level} id="${id}">${text}</h${level}>`
-      }
-    }
-  })
-
-  let html = marked(localNote.value.content)
+  let html = renderMarkdown(localNote.value.content)
 
   // Render embed syntax ![[Note]] - these become embedded content placeholders
   html = html.replace(
     /!\[\[([^\]|#]+)(?:#([^\]|]+))?(?:\|([^\]]+))?\]\]/g,
     (_match, target, anchor, display) => {
-      const safeTarget = escapeHtml(target)
-      const safeAnchor = anchor ? escapeHtml(anchor) : ''
-      const anchorAttr = anchor ? ` data-anchor="${safeAnchor}"` : ''
-      const displayText = escapeHtml(display || target)
-      return `<div class="embed-placeholder" data-target="${safeTarget}"${anchorAttr}>
+      const link = anchor ? `${target}#${anchor}` : target
+      const anchorAttr = anchor ? ` data-anchor="${escapeQuotes(anchor)}"` : ''
+      return `<div class="embed-placeholder" data-target="${escapeQuotes(link)}"${anchorAttr}>
         <span class="embed-icon">📄</span>
-        <span class="embed-title">${displayText}${anchor ? '#' + safeAnchor : ''}</span>
+        <span class="embed-title">${display || target}${anchor ? '#' + anchor : ''}</span>
         <span class="embed-hint">Click to view embedded content</span>
       </div>`
     }
@@ -198,19 +176,23 @@ const renderedContent = computed(() => {
   html = html.replace(
     /\[\[([^\]|#]+)(?:#([^\]|]+))?(?:\|([^\]]+))?\]\]/g,
     (_match, target, anchor, display) => {
-      const safeTarget = escapeHtml(target)
-      const safeAnchor = anchor ? escapeHtml(anchor) : ''
-      const text = escapeHtml(display || (anchor ? `${target}#${anchor}` : target))
-      const anchorAttr = anchor ? ` data-anchor="${safeAnchor}"` : ''
-      return `<span class="wikilink" data-target="${safeTarget}"${anchorAttr}>${text}</span>`
+      const link = anchor ? `${target}#${anchor}` : target
+      const anchorAttr = anchor ? ` data-anchor="${escapeQuotes(anchor)}"` : ''
+      return `<span class="wikilink" data-target="${escapeQuotes(link)}"${anchorAttr}>${display || link}</span>`
     }
   )
 
   return DOMPurify.sanitize(html)
 })
 
+function handlePreviewClick(event) {
+  const link = event.target.closest('[data-target]')
+  if (link) emit('navigate', link.dataset.target)
+}
+
 function handleDirty() {
   isDirty.value = true
+  editsSent = false
 }
 
 function handleTagsInput() {
@@ -219,7 +201,7 @@ function handleTagsInput() {
     .map(tag => tag.trim())
     .filter(tag => tag.length > 0)
   localNote.value.tags = tags
-  isDirty.value = true
+  handleDirty()
 }
 
 function handleSave() {
@@ -232,10 +214,9 @@ function handleSave() {
     title: localNote.value.title,
     content: localNote.value.content,
     status: localNote.value.status,
-    tags: localNote.value.tags,
-    note_type: localNote.value.note_type
+    tags: localNote.value.tags
   })
-  isDirty.value = false
+  editsSent = true
 }
 
 function handleDelete() {
@@ -249,11 +230,7 @@ async function handleDistill() {
   distillMessage.value = ''
 
   try {
-    const result = await notes.distill(props.note.id, {
-      extraction_mode: distillMode.value,
-      hub_policy: 'auto',
-      dedup_action: 'skip',
-    })
+    const result = await notes.distill(props.note.id)
 
     const parts = []
     if (result.created_note_ids?.length > 0) {
@@ -261,9 +238,6 @@ async function handleDistill() {
     }
     if (result.skipped_duplicates > 0) {
       parts.push(`skipped ${result.skipped_duplicates} duplicates`)
-    }
-    if (result.merged_into?.length > 0) {
-      parts.push(`merged into ${result.merged_into.length} existing`)
     }
 
     if (parts.length > 0) {
@@ -377,7 +351,7 @@ async function handleDistill() {
   background: transparent;
   border: none;
   color: var(--text-primary);
-  font-family: 'Fira Code', monospace;
+  font-family: var(--font-mono);
   font-size: 0.875rem;
   line-height: 1.6;
   resize: none;
@@ -544,12 +518,6 @@ async function handleDistill() {
   overflow-x: auto;
 }
 
-/* Responsive table container for mobile */
-.editor-preview :deep(.table-wrapper) {
-  overflow-x: auto;
-  -webkit-overflow-scrolling: touch;
-}
-
 .editor-footer {
   display: flex;
   gap: var(--spacing-md);
@@ -564,17 +532,6 @@ async function handleDistill() {
 
 .tags-input {
   flex: 1;
-}
-
-.distill-mode-select {
-  width: auto;
-  min-width: 100px;
-  padding: 4px 8px;
-  font-size: 0.8rem;
-  background: var(--bg-tertiary);
-  color: var(--text-secondary);
-  border: 1px solid var(--bg-tertiary);
-  border-radius: var(--radius-sm);
 }
 
 .distill-message {

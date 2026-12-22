@@ -2,14 +2,14 @@
  * Unit tests for Tauri-only API client
  *
  * Tests cover:
- * - Notes API methods (list, get, create, update, delete, reindex, distill, normalizeTags)
- * - Search API methods (query, similar)
- * - Graph API methods (backlinks, outgoing, neighbors, rebuild, full, unlinked)
+ * - Notes API methods (list, get, create, update, delete, distill)
+ * - Search API methods (query)
+ * - Graph API methods (backlinks, rebuild, full)
  * - Canvas API methods (list, get, create, update, delete, getModels, sendPrompt, etc.)
- * - Twin collector API methods (records, traces, feedback, export)
- * - Feedback API methods (submit, status, getSystemInfo, getPending, retryPending)
- * - Settings API methods (get, getStatus, update, completeSetup, pickVaultFolder, etc.)
- * - MCP API methods (getStatus, getConfigSnippet)
+ * - Twin collector API methods (records, feedback, export)
+ * - Feedback API methods (submit, status, getSystemInfo)
+ * - Settings API methods (get, getStatus, update, pickVaultFolder, etc.)
+ * - MCP API methods (getStatus)
  * - Retrieval API recall and contradictions
  * - Zettelkasten API methods (applyLinks, suggestion queue)
  * - isDesktopApp detects the Tauri IPC bridge
@@ -99,23 +99,17 @@ describe('API Client (Tauri)', () => {
       expect(mockInvoke).toHaveBeenCalledWith('delete_note', { id: 'n1' })
     })
 
-    it('reindex() invokes reindex', async () => {
-      mockInvoke.mockResolvedValue(null)
-      await notes.reindex()
-      expect(mockInvoke).toHaveBeenCalledWith('reindex', {})
+    it('distill() invokes distill_note with the id only', async () => {
+      mockInvoke.mockResolvedValue({})
+      await notes.distill('n1')
+      expect(mockInvoke).toHaveBeenCalledWith('distill_note', { id: 'n1' })
     })
 
-    it('distill() invokes distill_note with id and request', async () => {
-      const request = { mode: 'rules' }
-      mockInvoke.mockResolvedValue({})
-      await notes.distill('n1', request)
-      expect(mockInvoke).toHaveBeenCalledWith('distill_note', { id: 'n1', request })
-    })
-
-    it('normalizeTags() invokes normalize_tags with id', async () => {
-      mockInvoke.mockResolvedValue({})
-      await notes.normalizeTags('n1')
-      expect(mockInvoke).toHaveBeenCalledWith('normalize_tags', { id: 'n1' })
+    it('versions() and version() read the earlier versions of a note', async () => {
+      await notes.versions('n1')
+      expect(mockInvoke).toHaveBeenCalledWith('list_note_versions', { noteId: 'n1' })
+      await notes.version('n1', 'v1')
+      expect(mockInvoke).toHaveBeenCalledWith('get_note_version', { noteId: 'n1', version: 'v1' })
     })
   })
 
@@ -135,18 +129,6 @@ describe('API Client (Tauri)', () => {
       await search.query('test', { limit: 5 })
       expect(mockInvoke).toHaveBeenCalledWith('search_notes', { query: 'test', limit: 5 })
     })
-
-    it('similar() invokes find_similar with defaults', async () => {
-      mockInvoke.mockResolvedValue([])
-      await search.similar('n1')
-      expect(mockInvoke).toHaveBeenCalledWith('find_similar', { noteId: 'n1', limit: 5 })
-    })
-
-    it('similar() uses custom limit', async () => {
-      mockInvoke.mockResolvedValue([])
-      await search.similar('n1', 3)
-      expect(mockInvoke).toHaveBeenCalledWith('find_similar', { noteId: 'n1', limit: 3 })
-    })
   })
 
   // ============================================================================
@@ -160,18 +142,6 @@ describe('API Client (Tauri)', () => {
       expect(mockInvoke).toHaveBeenCalledWith('get_backlinks', { noteId: 'n1' })
     })
 
-    it('outgoing() invokes get_outgoing', async () => {
-      mockInvoke.mockResolvedValue([])
-      await graph.outgoing('n1')
-      expect(mockInvoke).toHaveBeenCalledWith('get_outgoing', { noteId: 'n1' })
-    })
-
-    it('neighbors() invokes get_neighbors', async () => {
-      mockInvoke.mockResolvedValue({ nodes: [], edges: [] })
-      await graph.neighbors('n1', 2)
-      expect(mockInvoke).toHaveBeenCalledWith('get_neighbors', { noteId: 'n1' })
-    })
-
     it('rebuild() invokes rebuild_graph', async () => {
       mockInvoke.mockResolvedValue(null)
       await graph.rebuild()
@@ -182,12 +152,6 @@ describe('API Client (Tauri)', () => {
       mockInvoke.mockResolvedValue({ nodes: [], edges: [] })
       await graph.full()
       expect(mockInvoke).toHaveBeenCalledWith('get_full_graph', {})
-    })
-
-    it('unlinked() invokes get_unlinked', async () => {
-      mockInvoke.mockResolvedValue([])
-      await graph.unlinked()
-      expect(mockInvoke).toHaveBeenCalledWith('get_unlinked', {})
     })
   })
 
@@ -242,12 +206,6 @@ describe('API Client (Tauri)', () => {
   })
 
   describe('Twin API', () => {
-    it('listRecords() invokes list_user_records', async () => {
-      mockInvoke.mockResolvedValue([])
-      await twin.listRecords()
-      expect(mockInvoke).toHaveBeenCalledWith('list_user_records', {})
-    })
-
     it('recordCanvasFeedback() invokes record_canvas_feedback', async () => {
       const request = {
         feedback_type: 'accept',
@@ -260,12 +218,6 @@ describe('API Client (Tauri)', () => {
         sessionId: 'session-1',
         request
       })
-    })
-
-    it('runInference() invokes run_twin_inference', async () => {
-      mockInvoke.mockResolvedValue({ created_records: 1 })
-      await twin.runInference()
-      expect(mockInvoke).toHaveBeenCalledWith('run_twin_inference', {})
     })
 
     it('getReview() invokes get_twin_review', async () => {
@@ -308,17 +260,6 @@ describe('API Client (Tauri)', () => {
         update: { outcome: 'shipped' }
       })
 
-      await twin.getDecisionMirrorConfig()
-      expect(mockInvoke).toHaveBeenLastCalledWith('get_decision_mirror_config', {})
-
-      await twin.updateDecisionMirrorConfig({ preset: 'evidence_strict' })
-      expect(mockInvoke).toHaveBeenLastCalledWith('update_decision_mirror_config', {
-        update: { preset: 'evidence_strict' }
-      })
-
-      await twin.resetDecisionMirrorConfig()
-      expect(mockInvoke).toHaveBeenLastCalledWith('reset_decision_mirror_config', {})
-
       await twin.listMemoryDigest()
       expect(mockInvoke).toHaveBeenLastCalledWith('list_memory_digest', {})
 
@@ -330,17 +271,6 @@ describe('API Client (Tauri)', () => {
 
       await twin.listConstitutionItems()
       expect(mockInvoke).toHaveBeenLastCalledWith('list_constitution_items', {})
-
-      await twin.createConstitutionItem({ claim: 'Validate first', dimension: 'values' })
-      expect(mockInvoke).toHaveBeenLastCalledWith('create_constitution_item', {
-        item: { claim: 'Validate first', dimension: 'values' }
-      })
-
-      await twin.updateConstitutionItem('constitution-1', { confidence: 0.9 })
-      expect(mockInvoke).toHaveBeenLastCalledWith('update_constitution_item', {
-        id: 'constitution-1',
-        update: { confidence: 0.9 }
-      })
 
       await twin.reviewConstitutionItem('constitution-1', { action: 'soften' })
       expect(mockInvoke).toHaveBeenLastCalledWith('review_constitution_item', {
@@ -431,12 +361,6 @@ describe('API Client (Tauri)', () => {
       expect(mockInvoke).toHaveBeenCalledWith('validate_openrouter_key', { apiKey: 'sk-123' })
     })
 
-    it('getOllamaStatus() invokes get_ollama_status', async () => {
-      mockInvoke.mockResolvedValue({ available: true })
-      await settings.getOllamaStatus()
-      expect(mockInvoke).toHaveBeenCalledWith('get_ollama_status', {})
-    })
-
     it('listOllamaModels() invokes list_ollama_models', async () => {
       mockInvoke.mockResolvedValue([])
       await settings.listOllamaModels()
@@ -453,12 +377,6 @@ describe('API Client (Tauri)', () => {
       mockInvoke.mockResolvedValue({ available: true })
       await mcp.getStatus()
       expect(mockInvoke).toHaveBeenCalledWith('get_mcp_status', {})
-    })
-
-    it('getConfigSnippet() invokes get_mcp_config_snippet', async () => {
-      mockInvoke.mockResolvedValue('{}')
-      await mcp.getConfigSnippet()
-      expect(mockInvoke).toHaveBeenCalledWith('get_mcp_config_snippet', {})
     })
   })
 
@@ -504,10 +422,7 @@ describe('API Client (Tauri)', () => {
       await zettelkasten.applyLinks('n1', candidates)
       expect(mockInvoke).toHaveBeenCalledWith('apply_links', {
         noteId: 'n1',
-        request: {
-          link_ids: ['l1', 'l2'],
-          candidates,
-        },
+        request: { candidates },
       })
     })
 
@@ -546,9 +461,11 @@ describe('API Client (Tauri)', () => {
       await expect(notes.list()).rejects.toThrow('Tauri error')
     })
 
-    it('propagates string errors from Rust backend', async () => {
+    it('turns string errors from the Rust backend into Error objects', async () => {
       mockInvoke.mockRejectedValue('Note not found')
-      await expect(notes.get('nonexistent')).rejects.toBe('Note not found')
+      const error = await notes.get('nonexistent').catch((e) => e)
+      expect(error).toBeInstanceOf(Error)
+      expect(error.message).toBe('Note not found')
     })
   })
 })

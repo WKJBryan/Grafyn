@@ -2,11 +2,14 @@ import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import CanvasView from '@/views/CanvasView.vue'
 
-const { push, loadSessions, loadSession, loadModels, updateSettings, setTheme } = vi.hoisted(() => ({
+const { push, loadSessions, loadSession, loadModels, createSession, deleteSession, toastError, updateSettings, setTheme } = vi.hoisted(() => ({
   push: vi.fn(),
   loadSessions: vi.fn().mockResolvedValue(),
   loadSession: vi.fn().mockResolvedValue(),
   loadModels: vi.fn().mockResolvedValue(),
+  createSession: vi.fn(),
+  deleteSession: vi.fn().mockResolvedValue(),
+  toastError: vi.fn(),
   updateSettings: vi.fn().mockResolvedValue({}),
   setTheme: vi.fn()
 }))
@@ -31,10 +34,12 @@ vi.mock('@/stores/canvas', () => ({
     loadSessions,
     loadSession,
     loadModels,
-    createSession: vi.fn(),
-    deleteSession: vi.fn()
+    createSession,
+    deleteSession
   })
 }))
+
+vi.mock('@/composables/useToast', () => ({ useToast: () => ({ error: toastError }) }))
 
 vi.mock('@/stores/theme', () => ({
   useThemeStore: () => ({
@@ -53,6 +58,42 @@ vi.mock('@/api/client', () => ({
 describe('CanvasView', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+  })
+
+  it('names the canvas list and the canvas delete when they fail', async () => {
+    loadSessions.mockRejectedValueOnce(new Error('file is locked'))
+    deleteSession.mockRejectedValueOnce(new Error('disk full'))
+    const wrapper = mount(CanvasView, {
+      global: {
+        stubs: {
+          RouterLink: { template: '<a><slot /></a>' },
+          CanvasContainer: { template: '<div />' },
+          SettingsModal: { template: '<div />' },
+          ConfirmDialog: { emits: ['confirm'], template: '<button class="confirm-stub" @click="$emit(\'confirm\')" />' }
+        }
+      }
+    })
+    await flushPromises()
+    expect(toastError.mock.calls).toEqual([['Failed to load canvases: file is locked']])
+
+    await wrapper.find('.confirm-stub').trigger('click')
+    await flushPromises()
+    expect(toastError).toHaveBeenLastCalledWith('Failed to delete canvas: disk full')
+  })
+
+  it('says why a canvas could not be created and keeps the dialog open', async () => {
+    createSession.mockRejectedValueOnce(new Error('disk full'))
+    const wrapper = mount(CanvasView, {
+      global: { stubs: { CanvasContainer: true, SettingsModal: true, ConfirmDialog: true } }
+    })
+    await flushPromises()
+    await wrapper.find('[data-guide="canvas-new-btn"]').trigger('click')
+    await wrapper.find('#sessionTitle').setValue('Pricing')
+    await wrapper.find('.dialog-footer .btn-primary').trigger('click')
+    await flushPromises()
+
+    expect(toastError.mock.calls).toEqual([['Failed to create canvas: disk full']])
+    expect(wrapper.find('#sessionTitle').element.value).toBe('Pricing')
   })
 
   it('shows a settings button in the canvas sidebar header', async () => {

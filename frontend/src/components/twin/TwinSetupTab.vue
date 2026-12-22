@@ -55,7 +55,7 @@
     <div class="setup-actions">
       <button
         class="btn btn-primary"
-        :disabled="twinStore.savingSetup"
+        :disabled="twinStore.savingSetup || !twinStore.setupLoaded"
         @click="twinStore.saveSetup"
       >
         {{ twinStore.savingSetup ? 'Saving...' : 'Save Setup' }}

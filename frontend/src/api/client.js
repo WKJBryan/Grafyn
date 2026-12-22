@@ -1,4 +1,13 @@
-import { invoke } from '@tauri-apps/api/core'
+import { invoke as tauriInvoke } from '@tauri-apps/api/core'
+
+// Rust commands reject with a plain string; callers read error.message
+async function invoke(...args) {
+  try {
+    return await tauriInvoke(...args)
+  } catch (error) {
+    throw error instanceof Error ? error : new Error(String(error))
+  }
+}
 
 // App boot API
 export const boot = {
@@ -17,33 +26,25 @@ export const notes = {
 
   delete: (id) => invoke('delete_note', { id }),
 
-  reindex: () => invoke('reindex', {}),
+  distill: (id) => invoke('distill_note', { id }),
 
-  distill: (id, request) => invoke('distill_note', { id, request }),
+  versions: (id) => invoke('list_note_versions', { noteId: id }),
 
-  normalizeTags: (id) => invoke('normalize_tags', { id }),
+  version: (id, version) => invoke('get_note_version', { noteId: id, version }),
 }
 
 // Search API
 export const search = {
   query: (q, { limit = 10 } = {}) => invoke('search_notes', { query: q, limit }),
-
-  similar: (noteId, limit = 5) => invoke('find_similar', { noteId, limit }),
 }
 
 // Graph API
 export const graph = {
   backlinks: (id) => invoke('get_backlinks', { noteId: id }),
 
-  outgoing: (id) => invoke('get_outgoing', { noteId: id }),
-
-  neighbors: (id) => invoke('get_neighbors', { noteId: id }),
-
   rebuild: () => invoke('rebuild_graph', {}),
 
   full: () => invoke('get_full_graph', {}),
-
-  unlinked: () => invoke('get_unlinked', {}),
 }
 
 // Canvas API
@@ -96,18 +97,6 @@ export const canvas = {
 
 // Twin collector API
 export const twin = {
-  listRecords: () => invoke('list_user_records', {}),
-
-  getRecord: (id) => invoke('get_user_record', { id }),
-
-  createRecord: (record) => invoke('create_user_record', { record }),
-
-  updateRecord: (id, update) => invoke('update_user_record', { id, update }),
-
-  getSessionTrace: (sessionId) => invoke('get_session_trace', { sessionId }),
-
-  runInference: () => invoke('run_twin_inference', {}),
-
   getReview: () => invoke('get_twin_review', {}),
 
   resolveEvidence: (id) => invoke('resolve_user_record_evidence', { id }),
@@ -125,24 +114,12 @@ export const twin = {
   updateDecisionOutcome: (id, update) =>
     invoke('update_decision_outcome', { id, update }),
 
-  getDecisionMirrorConfig: () => invoke('get_decision_mirror_config', {}),
-
-  updateDecisionMirrorConfig: (update) =>
-    invoke('update_decision_mirror_config', { update }),
-
-  resetDecisionMirrorConfig: () => invoke('reset_decision_mirror_config', {}),
-
   listMemoryDigest: () => invoke('list_memory_digest', {}),
 
   reviewMemoryDigestItem: (id, request) =>
     invoke('review_memory_digest_item', { id, request }),
 
   listConstitutionItems: () => invoke('list_constitution_items', {}),
-
-  createConstitutionItem: (item) => invoke('create_constitution_item', { item }),
-
-  updateConstitutionItem: (id, update) =>
-    invoke('update_constitution_item', { id, update }),
 
   reviewConstitutionItem: (id, request) =>
     invoke('review_constitution_item', { id, request }),
@@ -168,10 +145,6 @@ export const feedback = {
   status: () => invoke('feedback_status', {}),
 
   getSystemInfo: (currentPage = null) => invoke('get_system_info', { currentPage }),
-
-  getPending: () => invoke('get_pending_feedback', {}),
-
-  retryPending: () => invoke('retry_pending_feedback', {}),
 }
 
 // Settings API
@@ -182,15 +155,11 @@ export const settings = {
 
   update: (data) => invoke('update_settings', { update: data }),
 
-  completeSetup: () => invoke('complete_setup', {}),
-
   pickVaultFolder: () => invoke('pick_vault_folder'),
 
   validateOpenRouterKey: (apiKey) => invoke('validate_openrouter_key', { apiKey }),
 
   getOpenRouterStatus: () => invoke('get_openrouter_status', {}),
-
-  getOllamaStatus: () => invoke('get_ollama_status', {}),
 
   listOllamaModels: () => invoke('list_ollama_models', {}),
 }
@@ -198,8 +167,6 @@ export const settings = {
 // MCP API
 export const mcp = {
   getStatus: () => invoke('get_mcp_status', {}),
-
-  getConfigSnippet: () => invoke('get_mcp_config_snippet', {}),
 }
 
 // Zettelkasten Link Discovery API
@@ -207,10 +174,7 @@ export const zettelkasten = {
   applyLinks: (noteId, candidates) =>
     invoke('apply_links', {
       noteId,
-      request: {
-        link_ids: candidates.map(candidate => candidate.target_id),
-        candidates,
-      },
+      request: { candidates },
     }),
 
   listSuggestionQueue: (status = 'pending', limit = 25) =>
@@ -224,17 +188,10 @@ export const zettelkasten = {
 
 // Retrieval API (temporal + graph-aware)
 export const retrieval = {
-  retrieve: (query, limit = 10, contextNoteIds = []) =>
-    invoke('retrieve_relevant', { query, limit, contextNoteIds }),
-
   recall: (query, contextNoteIds = [], limit = 5) =>
     invoke('recall_relevant', { request: { query, context_note_ids: contextNoteIds, limit } }),
 
   contradictions: (noteId) => invoke('find_contradictions', { noteId }),
-
-  getConfig: () => invoke('get_retrieval_config', {}),
-
-  updateConfig: (update) => invoke('update_retrieval_config', { update }),
 }
 
 // Import API
@@ -243,8 +200,6 @@ export const importApi = {
 
   apply: (filePath, contentIds = []) =>
     invoke('apply_import', { filePath, conversationIds: contentIds }),
-
-  getSupportedFormats: () => invoke('get_supported_formats', {}),
 }
 
 export const isDesktopApp = () => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window

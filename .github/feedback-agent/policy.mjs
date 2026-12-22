@@ -37,7 +37,7 @@ const DENIED_PATH_PATTERNS = [
   /frontend\/src-tauri\/src\/services\/(openrouter|settings|ollama)\.rs$/,
 ];
 
-/** Test files: a fix must add or change at least one. */
+/** Test files: a fix must add or change at least one, or add an inline Rust `#[test]`. */
 const TEST_PATH_PATTERNS = [
   /^frontend\/src\/__tests__\//,
   /\.spec\.js$/,
@@ -110,11 +110,12 @@ export function parsePatch(patch) {
   for (const line of patch.split('\n')) {
     const header = line.match(/^diff --git a\/(.+?) b\/(.+)$/);
     if (header) {
-      current = { from: header[1], to: header[2], changed: 0, binary: false, mode: false };
+      current = { from: header[1], to: header[2], changed: 0, binary: false, mode: false, rustTest: false };
       files.set(`${header[1]}\u0000${header[2]}`, current);
       continue;
     }
     if (!current) continue;
+    if (current.to.endsWith('.rs') && /^\+\s*#\[(tokio::)?test\b/.test(line)) current.rustTest = true;
     if (/^(new|deleted) file mode 1[02]0755|^(old|new) mode /.test(line)) current.mode = true;
     if (/^new file mode 120000|^GIT binary patch|^Binary files /.test(line)) current.binary = true;
     if ((line.startsWith('+') && !line.startsWith('+++')) || (line.startsWith('-') && !line.startsWith('---'))) {
@@ -143,7 +144,7 @@ export function checkPatch(patch) {
   if (changed > MAX_PATCH_CHANGED_LINES) {
     return { ok: false, reason: `changes ${changed} lines (max ${MAX_PATCH_CHANGED_LINES})` };
   }
-  if (!files.some((f) => TEST_PATH_PATTERNS.some((rx) => rx.test(f.to)))) {
+  if (!files.some((f) => f.rustTest || TEST_PATH_PATTERNS.some((rx) => rx.test(f.to)))) {
     return { ok: false, reason: 'no test added or changed' };
   }
   return { ok: true, files: files.map((f) => f.to) };

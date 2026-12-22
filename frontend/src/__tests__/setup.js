@@ -136,7 +136,6 @@ export const mockNotes = [
     tags: ['test', 'sample'],
     created_at: '2025-01-01T10:00:00Z',
     updated_at: '2025-01-01T10:00:00Z',
-    wikilinks: ['note-2'],
   },
   {
     id: 'note-2',
@@ -146,7 +145,6 @@ export const mockNotes = [
     tags: ['test'],
     created_at: '2025-01-02T10:00:00Z',
     updated_at: '2025-01-02T10:00:00Z',
-    wikilinks: ['note-1'],
   },
   {
     id: 'note-3',
@@ -156,7 +154,6 @@ export const mockNotes = [
     tags: ['test', 'example'],
     created_at: '2025-01-03T10:00:00Z',
     updated_at: '2025-01-03T10:00:00Z',
-    wikilinks: [],
   },
 ]
 
@@ -215,7 +212,6 @@ export const mockApiHandlers = {
         ...data,
         created_at: new Date().toISOString(),
         updated_at: new Date().toISOString(),
-        wikilinks: [],
       },
     }),
   updateNote: (id, data) => {
@@ -231,7 +227,6 @@ export const mockApiHandlers = {
 
   // Graph API
   getBacklinks: (_id) => Promise.resolve({ data: mockBacklinks }),
-  getOutgoing: (_id) => Promise.resolve({ data: [] }),
 
   // Auth API
   getAuthUrl: (_provider) =>

@@ -72,8 +72,8 @@ describe('Boot Store', () => {
     const statusSpy = vi.spyOn(apiClient.boot, 'status')
     statusSpy
       .mockResolvedValueOnce({
-        phase: 'building_graph',
-        message: 'Building graph from your notes',
+        phase: 'building_search_index',
+        message: 'Building search index',
         ready: false,
         error: null,
       })
@@ -148,8 +148,8 @@ describe('Boot Store', () => {
 
   it('cleanup stops polling and watchdog timers', async () => {
     const statusSpy = vi.spyOn(apiClient.boot, 'status').mockResolvedValue({
-      phase: 'building_graph',
-      message: 'Building graph from your notes',
+      phase: 'building_search_index',
+      message: 'Building search index',
       ready: false,
       error: null,
     })

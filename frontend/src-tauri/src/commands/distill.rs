@@ -1,27 +1,17 @@
-use crate::commands::{commit_note_write, commit_note_writes, sync_chunk_index_for_note};
-use crate::models::note::{
-    DeduplicationAction, DistillRequest, DistillResponse, ExtractionMode, HubCreatePolicy,
-    HubUpdate, NoteCreate, NoteStatus, NoteUpdate,
-};
-use crate::services::openrouter::{ChatMessage, OpenRouterChatRequest};
+use crate::commands::commit_note_writes;
+use crate::models::note::{DistillResponse, Note, NoteCreate, NoteStatus, NoteUpdate};
+use crate::services::canvas_block;
 use crate::services::texttiling::{self, TextTilingConfig};
 use crate::services::yake;
 use crate::AppState;
+use chrono::NaiveDateTime;
 use lazy_static::lazy_static;
 use regex::Regex;
-use serde::Deserialize;
+use std::collections::HashMap;
+use std::ops::Range;
 use tauri::State;
 
 lazy_static! {
-    /// Inline tag pattern: # followed by letter/digit, then letters/digits/hyphens/underscores
-    /// Must not be preceded by ` or # (to skip code and headings)
-    /// Uses (?m) multiline + character class instead of lookbehind (unsupported by regex crate)
-    static ref INLINE_TAG_RE: Regex =
-        Regex::new(r"(?m)(?:^|[^#`])#([a-zA-Z0-9][a-zA-Z0-9_/\-]*)").unwrap();
-    /// Fenced code block removal
-    static ref FENCED_CODE_RE: Regex = Regex::new(r"(?s)```.*?```").unwrap();
-    /// Inline code removal
-    static ref INLINE_CODE_RE: Regex = Regex::new(r"`[^`]+`").unwrap();
     /// Whitespace run for tag normalization (collapse multiple spaces → single hyphen)
     static ref WHITESPACE_RUN: Regex = Regex::new(r"\s+").unwrap();
 }
@@ -49,16 +39,9 @@ fn normalize_all_tags(tags: &[String]) -> Vec<String> {
 
 /// Parse inline #tags from markdown, ignoring code blocks and headings
 fn parse_inline_tags(content: &str) -> Vec<String> {
-    // 1. Remove fenced code blocks
-    let clean = FENCED_CODE_RE.replace_all(content, "");
-    // 2. Remove inline code
-    let clean = INLINE_CODE_RE.replace_all(&clean, "");
-    // 3. Find tags
-    let tags: std::collections::HashSet<String> = INLINE_TAG_RE
-        .captures_iter(&clean)
-        .filter_map(|cap| cap.get(1).map(|m| normalize_tag(m.as_str())))
-        .collect();
-    tags.into_iter().collect()
+    normalize_all_tags(&crate::services::knowledge_store::extract_inline_hashtags(
+        content,
+    ))
 }
 
 /// Suggest a hub title from tags, preferring the tag most relevant to the section title.
@@ -99,18 +82,25 @@ fn suggest_hub(title: &str, tags: &[String]) -> Option<String> {
 // ── Candidate extraction (rules-based) ─────────────────────────────────────
 
 struct AtomicCandidate {
+    heading: String,
     title: String,
     summary: Vec<String>,
     recommended_tags: Vec<String>,
     suggested_hub: Option<String>,
 }
 
+const EXTRACTED_HEADER: &str = "## Extracted Atomic Notes";
+
+/// Property of an atomic note that holds the id of its container.
+const DISTILLED_FROM: &str = "distilled_from";
+
 /// META_SECTIONS that should be skipped during extraction
 const META_SECTIONS: &[&str] = &["metadata", "extracted atomic notes", "sources", "updates"];
 
-/// Extract up to 5 summary bullet points from a section body
-fn extract_summary_bullets(body: &str) -> Vec<String> {
-    body.lines()
+/// Up to 5 bullet points from a section body, or its opening text when it has none
+fn extract_summary(body: &str) -> Vec<String> {
+    let bullets: Vec<String> = body
+        .lines()
         .filter_map(|line| {
             let trimmed = line.trim();
             trimmed
@@ -119,7 +109,16 @@ fn extract_summary_bullets(body: &str) -> Vec<String> {
                 .map(str::to_string)
         })
         .take(5)
-        .collect()
+        .collect();
+    if !bullets.is_empty() {
+        return bullets;
+    }
+    let opening: String = body.chars().take(200).collect();
+    vec![if opening.len() < body.len() {
+        format!("{}...", opening)
+    } else {
+        opening
+    }]
 }
 
 /// Build inherited container tags (excluding meta tags)
@@ -141,320 +140,53 @@ fn merge_and_limit_tags(section_tags: Vec<String>, inherited: &[String]) -> Vec<
     tags
 }
 
+/// Build a candidate titled with the bare heading; `extract_candidates_algorithm` adds the container.
+fn build_candidate(heading: &str, body: &str, inherited: &[String]) -> AtomicCandidate {
+    let mut section_tags = parse_inline_tags(body);
+    section_tags.extend(yake::extract_tags(body, 3));
+    let recommended_tags = merge_and_limit_tags(section_tags, inherited);
+    AtomicCandidate {
+        heading: heading.to_string(),
+        title: heading.to_string(),
+        summary: extract_summary(body),
+        suggested_hub: suggest_hub(heading, &recommended_tags),
+        recommended_tags,
+    }
+}
+
 /// Extract atomic candidates by splitting on H2 headings (rules-based).
 ///
 /// When an H2 section contains H3 sub-headings (e.g. `## Conversation History`
-/// with `### Message N` children), performs a secondary split on H3 to produce
-/// individual candidates from each sub-section. This handles imported
+/// with `### Message N` children), each H3 becomes a candidate of its own, and
+/// so does the text between the H2 and the first H3. This handles imported
 /// conversation container notes which pack all content under a single H2.
 fn extract_candidates_rules(content: &str, container_tags: &[String]) -> Vec<AtomicCandidate> {
     let mut candidates = Vec::new();
     let inherited = inherited_tags(container_tags);
 
-    // Split on \n## (keeping content before first ## is skipped)
-    let sections: Vec<&str> = content.split("\n## ").collect();
-
-    for section in sections.iter().skip(1) {
-        let lines: Vec<&str> = section.lines().collect();
-        if lines.is_empty() {
-            continue;
-        }
-
-        let title = lines[0].trim().to_string();
-        let body = lines[1..].join("\n").trim().to_string();
+    // The added newline lets a heading on the first line match; text before the first H2 is skipped
+    for section in format!("\n{}", content).split("\n## ").skip(1) {
+        let (title, body) = section.split_once('\n').unwrap_or((section, ""));
 
         // Skip meta sections
-        if META_SECTIONS.contains(&title.to_lowercase().as_str()) {
+        if META_SECTIONS.contains(&title.trim().to_lowercase().as_str()) {
             continue;
         }
 
-        // Skip if too short
-        if body.len() < 50 {
-            continue;
-        }
-
-        // Check for H3 sub-headings — if present, extract each as a candidate
-        let h3_sections: Vec<&str> = body.split("\n### ").collect();
-        if h3_sections.len() > 1 {
-            // H3 sub-headings present — extract each as a candidate
-            for h3_section in h3_sections.iter().skip(1) {
-                let h3_lines: Vec<&str> = h3_section.lines().collect();
-                if h3_lines.is_empty() {
-                    continue;
-                }
-                let h3_title = h3_lines[0].trim().to_string();
-                let h3_body = h3_lines[1..].join("\n").trim().to_string();
-
-                if h3_body.len() < 50 {
-                    continue;
-                }
-
-                let summary = extract_summary_bullets(&h3_body);
-                let mut section_tags = parse_inline_tags(&h3_body);
-                section_tags.extend(yake::extract_tags(&h3_body, 3));
-                let section_tags = section_tags;
-                let recommended_tags = merge_and_limit_tags(section_tags, &inherited);
-                let suggested_hub = suggest_hub(&h3_title, &recommended_tags);
-
-                let summary = if summary.is_empty() {
-                    if h3_body.len() > 200 {
-                        vec![format!("{}...", &h3_body[..200])]
-                    } else {
-                        vec![h3_body.clone()]
-                    }
-                } else {
-                    summary
-                };
-
-                candidates.push(AtomicCandidate {
-                    title: format!("Atomic: {}", h3_title),
-                    summary,
-                    recommended_tags,
-                    suggested_hub,
-                });
+        let body = format!("\n{}", body);
+        let mut parts = body.split("\n### ");
+        let lead = (title, parts.next().unwrap_or_default());
+        let children = parts.map(|part| part.split_once('\n').unwrap_or((part, "")));
+        for (heading, text) in std::iter::once(lead).chain(children) {
+            let text = text.trim();
+            // Skip if too short
+            if text.len() >= 50 {
+                candidates.push(build_candidate(heading.trim(), text, &inherited));
             }
-            continue; // skip H2-level candidate since we extracted H3 children
         }
-
-        // Normal H2 section — extract as single candidate
-        let summary = extract_summary_bullets(&body);
-        let mut section_tags = parse_inline_tags(&body);
-        section_tags.extend(yake::extract_tags(&body, 3));
-        let section_tags = section_tags;
-        let recommended_tags = merge_and_limit_tags(section_tags, &inherited);
-        let suggested_hub = suggest_hub(&title, &recommended_tags);
-
-        let summary = if summary.is_empty() {
-            if body.len() > 200 {
-                vec![format!("{}...", &body[..200])]
-            } else {
-                vec![body.clone()]
-            }
-        } else {
-            summary
-        };
-
-        candidates.push(AtomicCandidate {
-            title: format!("Atomic: {}", title),
-            summary,
-            recommended_tags,
-            suggested_hub,
-        });
     }
 
     candidates
-}
-
-// ── LLM structured extraction ─────────────────────────────────────────────
-
-/// LLM response format for structured extraction
-#[derive(Debug, Deserialize)]
-struct LlmExtractionResponse {
-    candidates: Vec<LlmCandidate>,
-}
-
-#[derive(Debug, Deserialize)]
-struct LlmCandidate {
-    title: String,
-    summary: Vec<String>,
-    #[serde(default)]
-    tags: Vec<String>,
-    suggested_hub: Option<String>,
-}
-
-/// LLM V2 response format with confidence scoring and recursive splitting
-#[derive(Debug, Deserialize)]
-struct LlmExtractionResponseV2 {
-    candidates: Vec<LlmCandidateV2>,
-}
-
-#[derive(Debug, Deserialize)]
-struct LlmCandidateV2 {
-    title: String,
-    summary: Vec<String>,
-    #[serde(default)]
-    tags: Vec<String>,
-    suggested_hub: Option<String>,
-    #[serde(default)]
-    keyphrases: Vec<String>,
-    #[serde(default = "default_confidence")]
-    confidence: f64,
-    #[serde(default)]
-    sub_candidates: Option<Vec<LlmCandidateV2>>,
-}
-
-fn default_confidence() -> f64 {
-    1.0
-}
-
-/// Recursively flatten sub_candidates where confidence < 0.7.
-fn flatten_candidates(candidates: Vec<LlmCandidateV2>) -> Vec<LlmCandidateV2> {
-    let mut flat = Vec::new();
-    for c in candidates {
-        if c.confidence < 0.7 {
-            if let Some(subs) = c.sub_candidates {
-                if !subs.is_empty() {
-                    flat.extend(flatten_candidates(subs));
-                    continue;
-                }
-            }
-        }
-        flat.push(LlmCandidateV2 {
-            sub_candidates: None,
-            ..c
-        });
-    }
-    flat
-}
-
-/// Extract JSON from an LLM response, handling ```json wrapping
-fn extract_json_from_response(response: &str) -> String {
-    let trimmed = response.trim();
-    // Handle ```json ... ``` wrapping
-    if let Some(start) = trimmed.find("```json") {
-        let json_start = start + 7;
-        if let Some(end) = trimmed[json_start..].find("```") {
-            return trimmed[json_start..json_start + end].trim().to_string();
-        }
-    }
-    // Handle ``` ... ``` wrapping (without language tag)
-    if trimmed.starts_with("```") {
-        let json_start = trimmed.find('\n').map(|p| p + 1).unwrap_or(3);
-        if let Some(end) = trimmed[json_start..].find("```") {
-            return trimmed[json_start..json_start + end].trim().to_string();
-        }
-    }
-    trimmed.to_string()
-}
-
-/// Extract atomic candidates using structured LLM extraction (JSON response).
-///
-/// Uses V2 prompt format requesting confidence scoring, keyphrases, and recursive
-/// sub_candidates for low-coherence chunks. Falls back to V1 format parsing if
-/// the model doesn't handle V2 well.
-async fn extract_candidates_llm(
-    content: &str,
-    container_tags: &[String],
-    state: &AppState,
-) -> Result<Vec<AtomicCandidate>, String> {
-    let system = "You extract structured knowledge from notes. \
-        Always respond with valid JSON only, no additional text or markdown formatting.";
-
-    let prompt = format!(
-        "Analyze this note and extract distinct atomic knowledge units. \
-        Each unit should be a single focused concept, insight, or claim.\n\n\
-        Note content:\n---\n{}\n---\n\n\
-        Respond with ONLY a JSON object in this exact format:\n\
-        {{\"candidates\": [{{\"title\": \"Clear Descriptive Title\", \
-        \"summary\": [\"Key point 1\", \"Key point 2\"], \
-        \"tags\": [\"lowercase-hyphenated-tag\"], \
-        \"suggested_hub\": \"Hub: Topic\", \
-        \"keyphrases\": [\"key phrase 1\", \"key phrase 2\"], \
-        \"confidence\": 0.85, \
-        \"sub_candidates\": null }}]}}\n\n\
-        Rules:\n\
-        - Set suggested_hub to null if no hub is appropriate\n\
-        - Use lowercase hyphenated tags\n\
-        - Extract 3-5 keyphrases per chunk (significant terms from the content)\n\
-        - Rate confidence 0-1 for how coherent/focused each chunk is\n\
-        - If a chunk covers multiple sub-topics (confidence < 0.7), split it \
-        into sub_candidates with the same format\n\
-        - Extract 1-10 candidates",
-        content
-    );
-
-    let messages = vec![ChatMessage {
-        role: "user".to_string(),
-        content: prompt,
-    }];
-
-    let model = {
-        let settings = state.settings_service.read().await;
-        settings.get().llm_model.clone()
-    };
-
-    let openrouter = state.openrouter.read().await;
-    let response = openrouter
-        .chat(OpenRouterChatRequest {
-            model: &model,
-            messages,
-            system_prompt: Some(system),
-            temperature: Some(0.3),
-            max_tokens: Some(4096),
-            reasoning_effort: None,
-            web_search: false,
-            web_search_max_results: 5,
-        })
-        .await
-        .map_err(|e| format!("LLM extraction failed: {}", e))?;
-
-    let json_str = extract_json_from_response(&response);
-    let inherited = inherited_tags(container_tags);
-
-    // Try V2 format first, fall back to V1
-    if let Ok(parsed_v2) = serde_json::from_str::<LlmExtractionResponseV2>(&json_str) {
-        let flattened = flatten_candidates(parsed_v2.candidates);
-        return Ok(flattened
-            .into_iter()
-            .map(|c| {
-                let mut section_tags: Vec<String> =
-                    c.tags.iter().map(|t| normalize_tag(t)).collect();
-                // Merge 1-2 word keyphrases as additional tag candidates
-                for kp in &c.keyphrases {
-                    if kp.split_whitespace().count() <= 2 {
-                        section_tags.push(normalize_tag(kp));
-                    }
-                }
-                let recommended_tags = merge_and_limit_tags(section_tags, &inherited);
-                let suggested_hub = c
-                    .suggested_hub
-                    .or_else(|| suggest_hub(&c.title, &recommended_tags));
-
-                AtomicCandidate {
-                    title: c.title,
-                    summary: if c.summary.is_empty() {
-                        vec!["No summary provided".to_string()]
-                    } else {
-                        c.summary
-                    },
-                    recommended_tags,
-                    suggested_hub,
-                }
-            })
-            .collect());
-    }
-
-    // V1 fallback
-    let parsed: LlmExtractionResponse = serde_json::from_str(&json_str).map_err(|e| {
-        format!(
-            "Failed to parse LLM JSON: {} (response: {})",
-            e,
-            &json_str[..json_str.len().min(200)]
-        )
-    })?;
-
-    Ok(parsed
-        .candidates
-        .into_iter()
-        .map(|c| {
-            let section_tags: Vec<String> = c.tags.iter().map(|t| normalize_tag(t)).collect();
-            let recommended_tags = merge_and_limit_tags(section_tags, &inherited);
-            let suggested_hub = c
-                .suggested_hub
-                .or_else(|| suggest_hub(&c.title, &recommended_tags));
-
-            AtomicCandidate {
-                title: c.title,
-                summary: if c.summary.is_empty() {
-                    vec!["No summary provided".to_string()]
-                } else {
-                    c.summary
-                },
-                recommended_tags,
-                suggested_hub,
-            }
-        })
-        .collect())
 }
 
 // ── TextTile extraction ──────────────────────────────────────────────────
@@ -472,415 +204,190 @@ fn extract_candidates_texttile(content: &str, container_tags: &[String]) -> Vec<
         .into_iter()
         .filter(|seg| seg.content.split_whitespace().count() >= 30)
         .map(|seg| {
-            let title = format!("Atomic: {}", yake::generate_title(&seg.content));
-            let yake_tags = yake::extract_tags(&seg.content, 3);
-            let inline_tags = parse_inline_tags(&seg.content);
-            let section_tags: Vec<String> = yake_tags.into_iter().chain(inline_tags).collect();
-            let recommended_tags = merge_and_limit_tags(section_tags, &inherited);
-            let suggested_hub = suggest_hub(&title, &recommended_tags);
-
-            let summary = extract_summary_bullets(&seg.content);
-            let summary = if summary.is_empty() {
-                let truncated: String = seg.content.chars().take(200).collect();
-                vec![if seg.content.len() > 200 {
-                    format!("{}...", truncated)
-                } else {
-                    truncated
-                }]
-            } else {
-                summary
-            };
-
-            AtomicCandidate {
-                title,
-                summary,
-                recommended_tags,
-                suggested_hub,
-            }
+            build_candidate(
+                &yake::generate_title(&seg.content),
+                &seg.content,
+                &inherited,
+            )
         })
         .collect()
 }
 
 /// Algorithm extraction: heading heuristic (≥2 H2 → rules splitting, else TextTiling).
-fn extract_candidates_algorithm(content: &str, tags: &[String]) -> Vec<AtomicCandidate> {
+fn extract_candidates_algorithm(
+    container_title: &str,
+    content: &str,
+    tags: &[String],
+) -> Vec<AtomicCandidate> {
     let h2_count = content.matches("\n## ").count();
-    if h2_count >= 2 {
+    let mut candidates = if h2_count >= 2 {
         extract_candidates_rules(content, tags)
     } else {
         extract_candidates_texttile(content, tags)
+    };
+
+    // Duplicates are found by title, and headings such as "Summary" repeat across and within notes
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for candidate in &mut candidates {
+        candidate.title = format!("Atomic: {} - {}", container_title, candidate.title);
+        let count = seen.entry(candidate.title.to_lowercase()).or_default();
+        *count += 1;
+        if *count > 1 {
+            candidate.title = format!("{} ({})", candidate.title, count);
+        }
     }
+    candidates
+}
+
+/// Byte range of the list of a container's atomic notes, heading included. It ends at the
+/// first line `distill` did not write, because a new run replaces the whole range.
+fn extracted_section(content: &str) -> Option<Range<usize>> {
+    let start = content.find(EXTRACTED_HEADER)?;
+    let mut pos = start + EXTRACTED_HEADER.len();
+    let mut end = pos;
+    for line in content[pos..].split_inclusive('\n') {
+        pos += line.len();
+        if line.starts_with("- [[") || line.starts_with("*Last distilled: ") {
+            end = pos;
+        } else if !line.trim().is_empty() {
+            break;
+        }
+    }
+    Some(start..end)
 }
 
 // ── Deduplication ─────────────────────────────────────────────────────────
 
-/// Check for existing notes with the same or very similar title.
-/// Returns (id, title) of the matching note if found.
-async fn find_duplicate(title: &str, state: &AppState) -> Option<(String, String)> {
-    let search = state.search_service.read().await;
-    // Strip "Atomic: " prefix for broader matching
-    let query = title.trim_start_matches("Atomic: ");
-    if let Ok(results) = search.search(query, 5) {
-        let candidate_lower = title.to_lowercase();
-        let candidate_core = candidate_lower.trim_start_matches("atomic: ");
-        for result in results {
-            let existing_lower = result.note.title.to_lowercase();
-            let existing_core = existing_lower.trim_start_matches("atomic: ");
-            if existing_core == candidate_core {
-                return Some((result.note.id.clone(), result.note.title.clone()));
+/// Find this container's atomic note with the same title, ignoring case and the "Atomic: " prefix.
+/// Full-text search cannot do this: its query syntax rejects titles such as "Message 2: User".
+/// `extracted` is the container's list of atomic notes.
+fn find_duplicate<'a>(
+    candidate: &AtomicCandidate,
+    container_id: &str,
+    extracted: &str,
+    existing: &'a [Note],
+) -> Option<&'a Note> {
+    let core = |title: &str| {
+        title
+            .to_lowercase()
+            .trim_start_matches("atomic: ")
+            .to_string()
+    };
+    let wanted = core(&candidate.title);
+    let old = core(&candidate.heading);
+    let lists = |target: &str| extracted.contains(&format!("- [[{target}]]"));
+    existing.iter().find(|note| {
+        let title = core(&note.title);
+        match note.properties.get(DISTILLED_FROM) {
+            Some(container) => title == wanted && container == container_id,
+            // Earlier versions stored no container. The first ones titled atomic notes by
+            // heading alone and listed them by id.
+            None => {
+                (title == wanted && lists(&note.title))
+                    || ((title == wanted || title == old) && lists(&note.id))
             }
         }
-    }
-    None
+    })
 }
 
 // ── Hub policy ────────────────────────────────────────────────────────────
 
-/// Determine which candidates should get hubs based on the policy.
-/// Returns a Vec parallel to `candidates` — Some(hub_title) or None.
-fn apply_hub_policy(
-    candidates: &[AtomicCandidate],
-    policy: &HubCreatePolicy,
-) -> Vec<Option<String>> {
-    match policy {
-        HubCreatePolicy::Never => vec![None; candidates.len()],
-        HubCreatePolicy::Always => candidates.iter().map(|c| c.suggested_hub.clone()).collect(),
-        HubCreatePolicy::Auto => {
-            // Count tag frequency across all candidates
-            let mut tag_counts: std::collections::HashMap<String, usize> =
-                std::collections::HashMap::new();
-            for candidate in candidates {
-                for tag in &candidate.recommended_tags {
-                    *tag_counts.entry(tag.clone()).or_default() += 1;
+/// Hub title for each candidate, or None. Only a tag that 3 or more candidates share gives a hub.
+fn apply_hub_policy(candidates: &[AtomicCandidate]) -> Vec<Option<String>> {
+    // Count tag frequency across all candidates
+    let mut tag_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for candidate in candidates {
+        for tag in &candidate.recommended_tags {
+            *tag_counts.entry(tag.clone()).or_default() += 1;
+        }
+    }
+
+    // Only create hubs for tags appearing 3+ times
+    let frequent_tags: std::collections::HashSet<String> = tag_counts
+        .iter()
+        .filter(|(_, count)| **count >= 3)
+        .map(|(tag, _)| tag.clone())
+        .collect();
+
+    candidates
+        .iter()
+        .map(|c| {
+            c.suggested_hub.as_ref().and_then(|hub| {
+                let has_frequent = c.recommended_tags.iter().any(|t| frequent_tags.contains(t));
+                if has_frequent {
+                    Some(hub.clone())
+                } else {
+                    None
                 }
-            }
-
-            // Only create hubs for tags appearing 3+ times
-            let frequent_tags: std::collections::HashSet<String> = tag_counts
-                .iter()
-                .filter(|(_, count)| **count >= 3)
-                .map(|(tag, _)| tag.clone())
-                .collect();
-
-            candidates
-                .iter()
-                .map(|c| {
-                    c.suggested_hub.as_ref().and_then(|hub| {
-                        let has_frequent =
-                            c.recommended_tags.iter().any(|t| frequent_tags.contains(t));
-                        if has_frequent {
-                            Some(hub.clone())
-                        } else {
-                            None
-                        }
-                    })
-                })
-                .collect()
-        }
-    }
-}
-
-// ── Hub management ─────────────────────────────────────────────────────────
-
-/// Create or update a hub note, returning a HubUpdate if successful
-#[allow(dead_code)]
-async fn update_hub(hub_title: &str, atomic_id: &str, state: &AppState) -> Option<HubUpdate> {
-    let hub_id = hub_title.replace(' ', "_").replace(':', "").to_lowercase();
-
-    // Check if hub exists
-    let hub_exists = {
-        let store = state.knowledge_store.read().await;
-        store.get_note(&hub_id).ok()
-    };
-
-    if let Some(hub) = hub_exists {
-        // Update existing hub — add link if not present
-        let link = format!("[[{}]]", atomic_id);
-        if hub.content.contains(&link) {
-            return Some(HubUpdate {
-                hub_id,
-                hub_title: hub_title.to_string(),
-                action: "unchanged".to_string(),
-                atomic_ids_added: vec![atomic_id.to_string()],
-            });
-        }
-
-        let new_content = if hub.content.contains("## Atomic Notes") {
-            hub.content
-                .replace("## Atomic Notes", &format!("## Atomic Notes\n- {}", link))
-        } else {
-            format!("{}\n\n## Atomic Notes\n- {}", hub.content, link)
-        };
-
-        let update = NoteUpdate {
-            content: Some(new_content),
-            ..Default::default()
-        };
-
-        let updated = {
-            let mut store = state.knowledge_store.write().await;
-            store.update_note(&hub_id, update).ok()
-        };
-
-        if let Some(updated_note) = updated {
-            // Update search + graph
-            {
-                let mut search = state.search_service.write().await;
-                let _ = search.index_note(&updated_note);
-                let _ = search.commit();
-            }
-            {
-                let mut graph = state.graph_index.write().await;
-                graph.update_note(&updated_note);
-            }
-            sync_chunk_index_for_note(state, &updated_note).await;
-        }
-
-        Some(HubUpdate {
-            hub_id,
-            hub_title: hub_title.to_string(),
-            action: "updated".to_string(),
-            atomic_ids_added: vec![atomic_id.to_string()],
-        })
-    } else {
-        // Create new hub
-        let content = format!(
-            "# {}\n\n\
-            ## Stance / Current Summary\n\
-            <!-- Brief overview of this topic -->\n\n\
-            ## Atomic Notes\n\
-            - [[{}]]\n\n\
-            ## Open Questions\n\
-            <!-- Unanswered questions -->\n\n\
-            ## Related Hubs\n\
-            <!-- Links to adjacent topic hubs -->\n",
-            hub_title, atomic_id
-        );
-
-        let hub_create = NoteCreate {
-            title: hub_title.to_string(),
-            content,
-            relative_path: None,
-            aliases: Vec::new(),
-            status: NoteStatus::Draft,
-            tags: vec!["hub".to_string(), "grafyn".to_string()],
-            schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
-            migration_source: None,
-            optimizer_managed: true,
-            properties: Default::default(),
-        };
-
-        let created = {
-            let mut store = state.knowledge_store.write().await;
-            store.create_note(hub_create).ok()
-        };
-
-        if let Some(created_note) = created {
-            // Update search + graph
-            {
-                let mut search = state.search_service.write().await;
-                let _ = search.index_note(&created_note);
-                let _ = search.commit();
-            }
-            {
-                let mut graph = state.graph_index.write().await;
-                graph.update_note(&created_note);
-            }
-            sync_chunk_index_for_note(state, &created_note).await;
-
-            Some(HubUpdate {
-                hub_id: created_note.id,
-                hub_title: hub_title.to_string(),
-                action: "created".to_string(),
-                atomic_ids_added: vec![atomic_id.to_string()],
             })
-        } else {
-            log::error!("Failed to create hub: {}", hub_title);
-            None
-        }
-    }
-}
-
-fn build_topic_hub_updates(
-    notes: &[crate::models::note::Note],
-    atomic_ids: &[String],
-    existing_hub_ids: &std::collections::HashSet<String>,
-) -> Vec<HubUpdate> {
-    let mut updates = std::collections::HashMap::<String, HubUpdate>::new();
-
-    for atomic_id in atomic_ids {
-        for membership in crate::services::topic_hub::collect_note_topic_hubs(notes, atomic_id) {
-            let entry = updates
-                .entry(membership.hub_id.clone())
-                .or_insert_with(|| HubUpdate {
-                    hub_id: membership.hub_id.clone(),
-                    hub_title: membership.hub_title.clone(),
-                    action: if existing_hub_ids.contains(&membership.hub_id) {
-                        "updated".to_string()
-                    } else {
-                        "created".to_string()
-                    },
-                    atomic_ids_added: Vec::new(),
-                });
-            entry.atomic_ids_added.push(atomic_id.clone());
-        }
-    }
-
-    let mut ordered = updates.into_values().collect::<Vec<_>>();
-    for update in &mut ordered {
-        update.atomic_ids_added.sort();
-        update.atomic_ids_added.dedup();
-    }
-    ordered.sort_by(|left, right| left.hub_title.cmp(&right.hub_title));
-    ordered
+        })
+        .collect()
 }
 
 // ── Main distill command ───────────────────────────────────────────────────
 
-/// Distill a container note into atomic draft notes with configurable
-/// extraction mode, deduplication, and hub creation policy.
+/// Distill a container note into atomic draft notes, skipping those it already has.
 #[tauri::command]
 pub async fn distill_note(
     id: String,
-    request: DistillRequest,
     state: State<'_, AppState>,
 ) -> Result<DistillResponse, String> {
+    distill(state.inner(), id).await
+}
+
+async fn distill(state: &AppState, id: String) -> Result<DistillResponse, String> {
     // 1. Get the container note
     let note = {
         let store = state.knowledge_store.read().await;
         store.get_note(&id).map_err(|e| e.to_string())?
     };
 
-    // 2. Determine extraction strategy
-    let use_llm = match request.extraction_mode {
-        ExtractionMode::Llm => {
-            return Err(
-                "LLM extraction is disabled because it would send vault note content to OpenRouter. Use algorithm extraction or a local-only extractor."
-                    .into(),
-            );
-        }
-        ExtractionMode::Algorithm => false,
-    };
-
-    let mut extraction_method_used = if use_llm {
-        "llm".to_string()
-    } else {
-        "algorithm".to_string()
-    };
-
-    // 3. Extract candidates
-    let mut llm_fallback_msg: Option<String> = None;
-    let candidates = if use_llm {
-        // Structured LLM extraction with V2 JSON response, fallback to Algorithm
-        match extract_candidates_llm(&note.content, &note.tags, &state).await {
-            Ok(c) if !c.is_empty() => c,
-            Ok(_) => {
-                log::info!("LLM returned no candidates, falling back to algorithm");
-                llm_fallback_msg =
-                    Some("LLM returned no candidates, fell back to algorithm".to_string());
-                extraction_method_used = "algorithm".to_string();
-                extract_candidates_algorithm(&note.content, &note.tags)
-            }
-            Err(e) => {
-                log::warn!("LLM extraction failed, falling back to algorithm: {}", e);
-                llm_fallback_msg = Some(format!(
-                    "LLM extraction failed ({}), fell back to algorithm",
-                    e
-                ));
-                extraction_method_used = "algorithm".to_string();
-                extract_candidates_algorithm(&note.content, &note.tags)
-            }
-        }
-    } else {
-        extract_candidates_algorithm(&note.content, &note.tags)
-    };
+    // 2. Extract candidates; the list written by an earlier run is not source text
+    let extracted = extracted_section(&note.content);
+    let earlier_list = extracted.clone().map_or("", |range| &note.content[range]);
+    let mut source = note.content.clone();
+    if let Some(range) = extracted.clone() {
+        // Nor is the text below it, up to the next H2, or it would join the section above
+        let next_h2 = source[range.start..].find("\n## ");
+        let end = next_h2.map_or(source.len(), |offset| range.start + offset);
+        source.replace_range(range.start..end, "");
+    }
+    // The date line under each canvas answer would end up in the tags
+    let source = canvas_block::without_markers(&source)
+        .lines()
+        .filter(|line| NaiveDateTime::parse_from_str(line, "*%Y-%m-%d %H:%M*").is_err())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let candidates = extract_candidates_algorithm(&note.title, &source, &note.tags);
 
     if candidates.is_empty() {
         return Ok(DistillResponse {
             created_note_ids: vec![],
-            hub_updates: vec![],
-            container_updated: false,
             message: "No atomic note candidates found in this note".to_string(),
-            extraction_method_used: extraction_method_used.to_string(),
-            status: "completed".to_string(),
             skipped_duplicates: 0,
-            merged_into: vec![],
         });
     }
 
-    let existing_hub_ids = {
-        let store = state.knowledge_store.read().await;
-        store
-            .list_full_notes()
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .filter(|existing| existing.is_topic_hub())
-            .map(|existing| existing.id)
-            .collect::<std::collections::HashSet<_>>()
-    };
+    // 3. Apply hub policy — determine which candidates get hubs
+    let hub_assignments = apply_hub_policy(&candidates);
 
-    // 4. Apply hub policy — determine which candidates get hubs
-    let hub_assignments = apply_hub_policy(&candidates, &request.hub_policy);
-
-    // 5. Create atomic notes (with deduplication)
+    // 4. Create atomic notes (with deduplication)
+    let existing_notes = state.knowledge_store.read().await.cached_full_notes();
     let mut created_ids: Vec<String> = Vec::new();
+    let mut created_links: Vec<String> = Vec::new();
     let mut skipped_duplicates: usize = 0;
-    let mut merged_into: Vec<String> = Vec::new();
     let mut touched_ids: Vec<String> = Vec::new();
 
     for (i, candidate) in candidates.iter().enumerate() {
         // Check for duplicates
-        if let Some((existing_id, existing_title)) = find_duplicate(&candidate.title, &state).await
-        {
-            match request.dedup_action {
-                DeduplicationAction::Skip => {
-                    log::info!(
-                        "Skipping duplicate: '{}' matches '{}'",
-                        candidate.title,
-                        existing_title
-                    );
-                    skipped_duplicates += 1;
-                    continue;
-                }
-                DeduplicationAction::Merge => {
-                    // Append summary to existing note
-                    let summary_list: String = candidate
-                        .summary
-                        .iter()
-                        .map(|s| format!("- {}", s))
-                        .collect::<Vec<_>>()
-                        .join("\n");
-
-                    let merge_section =
-                        format!("\n\n## Merged from [[{}]]\n{}\n", note.title, summary_list);
-
-                    let existing_note = {
-                        let store = state.knowledge_store.read().await;
-                        store.get_note(&existing_id).ok()
-                    };
-
-                    if let Some(existing) = existing_note {
-                        let update = NoteUpdate {
-                            content: Some(format!("{}{}", existing.content, merge_section)),
-                            ..Default::default()
-                        };
-
-                        let updated = {
-                            let mut store = state.knowledge_store.write().await;
-                            store.update_note(&existing_id, update).ok()
-                        };
-
-                        if let Some(updated_note) = updated {
-                            touched_ids.push(updated_note.id);
-                        }
-                    }
-
-                    merged_into.push(existing_id);
-                    continue;
-                }
-                DeduplicationAction::Create => {
-                    // Fall through to create new note
-                }
-            }
+        if let Some(duplicate) = find_duplicate(candidate, &id, earlier_list, &existing_notes) {
+            log::info!(
+                "Skipping duplicate: '{}' matches '{}'",
+                candidate.title,
+                duplicate.title
+            );
+            skipped_duplicates += 1;
+            continue;
         }
 
         let mut tags = candidate.recommended_tags.clone();
@@ -910,7 +417,9 @@ pub async fn distill_note(
             - [[{}]]\n\n\
             ## Updates\n\
             <!-- Future updates appended here with date headers -->\n",
-            candidate.title, summary_list, note.title
+            candidate.title,
+            summary_list,
+            note.link_target(&existing_notes)
         );
 
         let note_create = NoteCreate {
@@ -922,8 +431,7 @@ pub async fn distill_note(
             tags,
             schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
             migration_source: None,
-            optimizer_managed: false,
-            properties: Default::default(),
+            properties: HashMap::from([(DISTILLED_FROM.to_string(), id.as_str().into())]),
         };
 
         // Create the note
@@ -933,38 +441,35 @@ pub async fn distill_note(
         };
 
         touched_ids.push(created.id.clone());
-        created_ids.push(created.id.clone());
+        created_links.push(format!("- [[{}]]", created.link_target(&existing_notes)));
+        created_ids.push(created.id);
     }
 
-    // 6. Update container note with extracted links
-    let container_updated = if !created_ids.is_empty() {
+    // 5. Update container note with extracted links, before those of earlier runs: the
+    // last of those can have a line of the user's under it
+    if !created_ids.is_empty() {
         let timestamp = chrono::Utc::now().format("%Y-%m-%d %H:%M").to_string();
-        let links: String = created_ids
-            .iter()
-            .map(|aid| format!("- [[{}]]", aid))
+        let earlier_links = earlier_list
+            .lines()
+            .filter(|line| line.starts_with("- [["))
+            .map(str::to_string);
+        let links = created_links
+            .into_iter()
+            .chain(earlier_links)
             .collect::<Vec<_>>()
             .join("\n");
 
-        let section_content = format!("\n*Last distilled: {}*\n\n{}\n", timestamp, links);
-        let section_header = "## Extracted Atomic Notes";
+        let section = format!(
+            "{}\n\n*Last distilled: {}*\n\n{}\n",
+            EXTRACTED_HEADER, timestamp, links
+        );
 
-        let new_content = if let Some(start) = note.content.find(section_header) {
-            let after_header = start + section_header.len();
-            let end = note.content[after_header..]
-                .find("\n## ")
-                .map(|pos| after_header + pos)
-                .unwrap_or(note.content.len());
-            format!(
-                "{}\n{}{}",
-                &note.content[..after_header],
-                section_content,
-                &note.content[end..]
-            )
+        let new_content = if let Some(range) = extracted {
+            let mut content = note.content.clone();
+            content.replace_range(range, &section);
+            content
         } else {
-            format!(
-                "{}\n\n{}\n{}",
-                note.content, section_header, section_content
-            )
+            format!("{}\n\n{}", note.content, section)
         };
 
         let update = NoteUpdate {
@@ -979,172 +484,54 @@ pub async fn distill_note(
 
         if let Some(updated_note) = updated {
             touched_ids.push(updated_note.id);
-            true
-        } else {
-            false
         }
-    } else {
-        false
-    };
+    }
 
-    let synced_notes = commit_note_writes(state.inner(), &touched_ids, "distill_note").await?;
-    let hub_updates = build_topic_hub_updates(&synced_notes, &created_ids, &existing_hub_ids);
+    commit_note_writes(state, &touched_ids, "distill_note").await;
 
-    // 7. Build response message
+    // 6. Build response message
     let count = created_ids.len();
     let mut parts = vec![format!(
-        "Created {} draft atomic notes using {}",
-        count, extraction_method_used
+        "Created {} draft atomic notes using algorithm",
+        count
     )];
     if skipped_duplicates > 0 {
         parts.push(format!("skipped {} duplicates", skipped_duplicates));
-    }
-    if !merged_into.is_empty() {
-        parts.push(format!("merged into {} existing notes", merged_into.len()));
-    }
-    if let Some(fallback) = llm_fallback_msg {
-        parts.push(fallback);
     }
     let message = parts.join(", ");
 
     Ok(DistillResponse {
         created_note_ids: created_ids,
-        hub_updates,
-        container_updated,
         message,
-        extraction_method_used: extraction_method_used.to_string(),
-        status: "completed".to_string(),
         skipped_duplicates,
-        merged_into,
     })
-}
-
-/// Normalize tags for a note (merges inline #tags into YAML frontmatter)
-#[tauri::command]
-pub async fn normalize_tags(
-    id: String,
-    state: State<'_, AppState>,
-) -> Result<crate::models::note::Note, String> {
-    // Get the note
-    let note = {
-        let store = state.knowledge_store.read().await;
-        store.get_note(&id).map_err(|e| e.to_string())?
-    };
-
-    // Parse inline tags from content
-    let inline_tags = parse_inline_tags(&note.content);
-
-    // Merge with existing tags
-    let mut all_tags: std::collections::HashSet<String> =
-        note.tags.iter().map(|t| normalize_tag(t)).collect();
-    all_tags.extend(inline_tags);
-    all_tags.remove("");
-
-    let merged: Vec<String> = {
-        let mut v: Vec<String> = all_tags.into_iter().collect();
-        v.sort();
-        v
-    };
-
-    // Only update if tags changed
-    let existing_normalized: Vec<String> = normalize_all_tags(&note.tags);
-    if merged == existing_normalized {
-        return Ok(note);
-    }
-
-    let update = NoteUpdate {
-        tags: Some(merged),
-        ..Default::default()
-    };
-
-    {
-        let mut store = state.knowledge_store.write().await;
-        store.update_note(&id, update).map_err(|e| e.to_string())?;
-    }
-
-    // Same reindex chokepoint as note create/update: a tag-only change is
-    // exactly the kind of edit `sync_topic_hubs` alone would previously miss
-    // (it only reindexes notes whose *hub* metadata changed), so this needs
-    // the full `commit_note_write` sequence too, not just `sync_topic_hubs`.
-    let synced_notes = commit_note_write(state.inner(), &id, "tags_normalized").await?;
-    synced_notes
-        .into_iter()
-        .find(|updated| updated.id == id)
-        .ok_or_else(|| "Updated note not found after topic sync".to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::note::HubCreatePolicy;
-
-    #[test]
-    fn test_extract_json_from_response_plain() {
-        let response = r#"{"candidates": [{"title": "Test", "summary": ["a"], "tags": [], "suggested_hub": null}]}"#;
-        let json = extract_json_from_response(response);
-        let parsed: LlmExtractionResponse = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed.candidates.len(), 1);
-        assert_eq!(parsed.candidates[0].title, "Test");
-    }
-
-    #[test]
-    fn test_extract_json_from_response_code_block() {
-        let response = "Here is the result:\n```json\n{\"candidates\": [{\"title\": \"Test\", \"summary\": [\"a\"], \"tags\": [], \"suggested_hub\": null}]}\n```";
-        let json = extract_json_from_response(response);
-        let parsed: LlmExtractionResponse = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed.candidates.len(), 1);
-    }
-
-    #[test]
-    fn test_extract_json_from_response_bare_code_block() {
-        let response = "```\n{\"candidates\": []}\n```";
-        let json = extract_json_from_response(response);
-        let parsed: LlmExtractionResponse = serde_json::from_str(&json).unwrap();
-        assert_eq!(parsed.candidates.len(), 0);
-    }
-
-    #[test]
-    fn test_hub_policy_never() {
-        let candidates = vec![AtomicCandidate {
-            title: "Test".into(),
-            summary: vec![],
-            recommended_tags: vec!["rust".into()],
-            suggested_hub: Some("Hub: Rust".into()),
-        }];
-        let result = apply_hub_policy(&candidates, &HubCreatePolicy::Never);
-        assert_eq!(result, vec![None]);
-    }
-
-    #[test]
-    fn test_hub_policy_always() {
-        let candidates = vec![AtomicCandidate {
-            title: "Test".into(),
-            summary: vec![],
-            recommended_tags: vec!["rust".into()],
-            suggested_hub: Some("Hub: Rust".into()),
-        }];
-        let result = apply_hub_policy(&candidates, &HubCreatePolicy::Always);
-        assert_eq!(result, vec![Some("Hub: Rust".into())]);
-    }
+    use crate::commands::commit_note_write_tests::build_test_state;
 
     #[test]
     fn test_hub_policy_auto_below_threshold() {
         // Only 2 candidates share the "rust" tag — below the 3+ threshold
         let candidates = vec![
             AtomicCandidate {
+                heading: "A".into(),
                 title: "A".into(),
                 summary: vec![],
                 recommended_tags: vec!["rust".into()],
                 suggested_hub: Some("Hub: Rust".into()),
             },
             AtomicCandidate {
+                heading: "B".into(),
                 title: "B".into(),
                 summary: vec![],
                 recommended_tags: vec!["rust".into()],
                 suggested_hub: Some("Hub: Rust".into()),
             },
         ];
-        let result = apply_hub_policy(&candidates, &HubCreatePolicy::Auto);
+        let result = apply_hub_policy(&candidates);
         assert_eq!(result, vec![None, None]);
     }
 
@@ -1153,25 +540,28 @@ mod tests {
         // 3 candidates share "rust" tag — meets the 3+ threshold
         let candidates = vec![
             AtomicCandidate {
+                heading: "A".into(),
                 title: "A".into(),
                 summary: vec![],
                 recommended_tags: vec!["rust".into()],
                 suggested_hub: Some("Hub: Rust".into()),
             },
             AtomicCandidate {
+                heading: "B".into(),
                 title: "B".into(),
                 summary: vec![],
                 recommended_tags: vec!["rust".into()],
                 suggested_hub: Some("Hub: Rust".into()),
             },
             AtomicCandidate {
+                heading: "C".into(),
                 title: "C".into(),
                 summary: vec![],
                 recommended_tags: vec!["rust".into(), "wasm".into()],
                 suggested_hub: Some("Hub: Rust".into()),
             },
         ];
-        let result = apply_hub_policy(&candidates, &HubCreatePolicy::Auto);
+        let result = apply_hub_policy(&candidates);
         assert_eq!(
             result,
             vec![
@@ -1187,31 +577,35 @@ mod tests {
         // "rust" appears 3 times, "python" only 1 time
         let candidates = vec![
             AtomicCandidate {
+                heading: "A".into(),
                 title: "A".into(),
                 summary: vec![],
                 recommended_tags: vec!["rust".into()],
                 suggested_hub: Some("Hub: Rust".into()),
             },
             AtomicCandidate {
+                heading: "B".into(),
                 title: "B".into(),
                 summary: vec![],
                 recommended_tags: vec!["rust".into()],
                 suggested_hub: Some("Hub: Rust".into()),
             },
             AtomicCandidate {
+                heading: "C".into(),
                 title: "C".into(),
                 summary: vec![],
                 recommended_tags: vec!["rust".into()],
                 suggested_hub: Some("Hub: Rust".into()),
             },
             AtomicCandidate {
+                heading: "D".into(),
                 title: "D".into(),
                 summary: vec![],
                 recommended_tags: vec!["python".into()],
                 suggested_hub: Some("Hub: Python".into()),
             },
         ];
-        let result = apply_hub_policy(&candidates, &HubCreatePolicy::Auto);
+        let result = apply_hub_policy(&candidates);
         // First 3 get hubs (rust is frequent), last one doesn't (python not frequent)
         assert_eq!(
             result,
@@ -1230,8 +624,8 @@ mod tests {
         let tags = vec!["test".to_string()];
         let candidates = extract_candidates_rules(content, &tags);
         assert_eq!(candidates.len(), 2);
-        assert_eq!(candidates[0].title, "Atomic: First Section");
-        assert_eq!(candidates[1].title, "Atomic: Second Section");
+        assert_eq!(candidates[0].title, "First Section");
+        assert_eq!(candidates[1].title, "Second Section");
     }
 
     #[test]
@@ -1240,7 +634,7 @@ mod tests {
         let tags = vec![];
         let candidates = extract_candidates_rules(content, &tags);
         assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].title, "Atomic: Real Section");
+        assert_eq!(candidates[0].title, "Real Section");
     }
 
     #[test]
@@ -1249,6 +643,274 @@ mod tests {
         let tags = vec![];
         let candidates = extract_candidates_rules(content, &tags);
         assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].title, "Atomic: Long Enough");
+        assert_eq!(candidates[0].title, "Long Enough");
+    }
+
+    #[test]
+    fn rules_extraction_cuts_summaries_on_character_boundaries() {
+        let body = format!("{}—{}", "a".repeat(199), "b".repeat(60));
+        let content = format!("Intro\n\n## Plain\n\n{body}\n\n## Nested\n\n### Child\n\n{body}");
+        let candidates = extract_candidates_rules(&content, &[]);
+        let expected = vec![format!("{}—...", "a".repeat(199))];
+        assert_eq!(candidates.len(), 2);
+        assert!(candidates.iter().all(|c| c.summary == expected));
+    }
+
+    #[test]
+    fn rules_extraction_keeps_the_first_h2_the_first_h3_and_the_text_before_it() {
+        let content = format!(
+            "## Alone\n\n{0}\n\n## Conversation History\n\n### Message 1\n\n{0}\n\n## Mixed\n\nLead text: {0}\n\n### Child\n\n{0}",
+            PARAGRAPH
+        );
+        let candidates = extract_candidates_rules(&content, &[]);
+        let titles: Vec<&str> = candidates.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles, ["Alone", "Message 1", "Mixed", "Child"]);
+        assert!(candidates[2].summary[0].starts_with("Lead text"));
+    }
+
+    const PARAGRAPH: &str =
+        "Robot arms need careful calibration before every shift, or the gripper misses the tray.";
+
+    async fn add_container(state: &AppState, title: &str, content: &str) -> String {
+        let mut store = state.knowledge_store.write().await;
+        let create: NoteCreate =
+            serde_json::from_value(serde_json::json!({"title": title, "content": content}))
+                .unwrap();
+        store.create_note(create).unwrap().id
+    }
+
+    async fn run(state: &AppState, id: &str) -> DistillResponse {
+        distill(state, id.to_string()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn containers_that_share_headings_are_both_distilled() {
+        let (state, _vault, _data) = build_test_state();
+        let content = format!("Intro\n\n## Summary\n\n{0}\n\n## Next\n\n{0}", PARAGRAPH);
+        for title in ["First Chat", "Second Chat"] {
+            let id = add_container(&state, title, &content).await;
+            let response = run(&state, &id).await;
+            assert_eq!(response.created_note_ids.len(), 2, "{}", response.message);
+            assert_eq!(response.skipped_duplicates, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_dates_of_canvas_answers_do_not_become_tags() {
+        let (state, _vault, _data) = build_test_state();
+        let mut created = Vec::new();
+        for (title, date) in [("Dated", "*2026-12-22 14:06*\n\n"), ("Plain", "")] {
+            let answer = format!("### Model (m1)\n\n{date}{PARAGRAPH}");
+            let content =
+                format!("# Trip\n\n## One\n\nWhy?\n\n{answer}\n\n## Two\n\nHow?\n\n{answer}");
+            let id = add_container(&state, title, &content).await;
+            created.push(run(&state, &id).await.created_note_ids);
+        }
+        assert_eq!(created[0].len(), 2);
+
+        let store = state.knowledge_store.read().await;
+        for (dated, plain) in created[0].iter().zip(&created[1]) {
+            let tags = |id: &str| store.get_note(id).unwrap().tags;
+            assert_eq!(tags(dated), tags(plain));
+        }
+    }
+
+    async fn linked_ids(state: &AppState, id: &str) -> std::collections::HashSet<String> {
+        let graph = state.graph_index.read().await;
+        graph.get_outgoing(id).into_iter().map(|n| n.id).collect()
+    }
+
+    #[tokio::test]
+    async fn containers_with_the_same_title_are_both_distilled() {
+        let (state, _vault, _data) = build_test_state();
+        for topic in ["Boats need a dry dock", "Bread needs a warm oven"] {
+            let content = format!("Chat\n\n## Summary\n\n{topic}. {PARAGRAPH}\n\n## Next\n\n{topic} soon. {PARAGRAPH}");
+            let id = add_container(&state, "New chat", &content).await;
+            let created = run(&state, &id).await.created_note_ids;
+            assert_eq!(created.len(), 2, "{topic}");
+
+            let expected = created.iter().cloned().collect();
+            assert_eq!(linked_ids(&state, &id).await, expected, "{topic}");
+            let sources = linked_ids(&state, &created[0]).await;
+            assert!(sources.contains(&id), "{topic}: {sources:?}");
+            assert_eq!(run(&state, &id).await.skipped_duplicates, 2);
+        }
+    }
+
+    /// Earlier versions did not store which container an atomic note came from.
+    #[tokio::test]
+    async fn an_older_atomic_note_counts_only_when_this_container_lists_it() {
+        let (state, _vault, _data) = build_test_state();
+        for title in ["Atomic: Lab - Arms", "Atomic: Lab - Trays"] {
+            add_container(&state, title, "old").await;
+        }
+        let content = format!(
+            "Intro\n\n## Arms\n\n{PARAGRAPH}\n\n## Trays\n\n{PARAGRAPH}\n\n{EXTRACTED_HEADER}\n\n- [[Atomic: Lab - Arms]]\n"
+        );
+        let id = add_container(&state, "Lab", &content).await;
+        let response = run(&state, &id).await;
+        assert_eq!(response.skipped_duplicates, 1, "{}", response.message);
+        assert_eq!(response.created_note_ids.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn text_below_the_list_is_not_distilled() {
+        let (state, _vault, _data) = build_test_state();
+        let rules = format!("Intro\n\n## Arms\n\n{PARAGRAPH}\n\n## Open questions\n\nNone.");
+        let tiling = format!("Intro\n\n## Arms\n\n{}", [PARAGRAPH; 3].join(" "));
+        for (title, content) in [("Rules", rules), ("Tiling", tiling)] {
+            let id = add_container(&state, title, &content).await;
+            assert_eq!(run(&state, &id).await.created_note_ids.len(), 1, "{title}");
+
+            let distilled = state.knowledge_store.read().await.get_note(&id).unwrap();
+            let remark = "Private remark: I will leave this lab in June and tell nobody.";
+            let update = NoteUpdate {
+                content: Some(format!("{}\n{remark}\n", distilled.content)),
+                ..Default::default()
+            };
+            state
+                .knowledge_store
+                .write()
+                .await
+                .update_note(&id, update)
+                .unwrap();
+            let second = run(&state, &id).await;
+            assert!(
+                second.created_note_ids.is_empty(),
+                "{title}: {}",
+                second.message
+            );
+            assert_eq!(second.skipped_duplicates, 1, "{title}");
+        }
+    }
+
+    #[tokio::test]
+    async fn distilling_one_chat_twice_creates_nothing_the_second_time() {
+        let (state, _vault, _data) = build_test_state();
+        let messages = format!(
+            "## Conversation History\n\n### Message 1: User\n\n{0}\n\n### Message 2: Assistant (gpt-4)\n\n{0} {0}",
+            PARAGRAPH
+        );
+        // Two sections under one heading take the rules path, a single H2 takes TextTiling.
+        let repeated = format!(
+            "{messages}\n\n## Summary\n\n{0}\n\n## Summary\n\n{0}",
+            PARAGRAPH
+        );
+        for (title, content, count) in [("Rules", &repeated, 4), ("Tiling", &messages, 1)] {
+            let id = add_container(&state, title, &format!("Imported chat\n\n{content}")).await;
+            let first = run(&state, &id).await;
+            assert_eq!(
+                first.created_note_ids.len(),
+                count,
+                "{title}: {}",
+                first.message
+            );
+            let second = run(&state, &id).await;
+            assert!(
+                second.created_note_ids.is_empty(),
+                "{title}: {}",
+                second.message
+            );
+            assert_eq!(second.skipped_duplicates, count);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_container_distilled_by_an_earlier_version_is_not_distilled_again() {
+        let (state, _vault, _data) = build_test_state();
+        // Titled by heading alone, and listed by id.
+        let arms = add_container(&state, "Atomic: Arms", "old").await;
+        add_container(&state, "Atomic: Trays", "from another container").await;
+        let content = format!(
+            "Intro [[Atomic: Trays]]\n\n## Arms\n\n{0}\n\n## Trays\n\n{0}\n\n## Extracted Atomic Notes\n\n*Last distilled: 2026-01-01 10:00*\n\n- [[{arms}]]\n",
+            PARAGRAPH
+        );
+        let id = add_container(&state, "Lab", &content).await;
+
+        let response = run(&state, &id).await;
+        assert_eq!(response.skipped_duplicates, 1, "{}", response.message);
+        assert_eq!(response.created_note_ids.len(), 1);
+        let store = state.knowledge_store.read().await;
+        let created = store.get_note(&response.created_note_ids[0]).unwrap();
+        assert_eq!(created.title, "Atomic: Lab - Trays");
+    }
+
+    #[tokio::test]
+    async fn container_links_to_the_atomic_notes_of_every_run() {
+        let (state, _vault, _data) = build_test_state();
+        let section = |heading: &str| format!("\n\n## {heading}\n\n{PARAGRAPH}");
+        let content = format!("Intro{}{}", section("Robot Arms"), section("Grippers"));
+        let id = add_container(&state, "Lab Notes", &content).await;
+        let mut created = run(&state, &id).await.created_note_ids;
+
+        let distilled = state.knowledge_store.read().await.get_note(&id).unwrap();
+        let update = NoteUpdate {
+            content: Some(format!(
+                "{}{}",
+                distilled.content,
+                section("Trays: Loading")
+            )),
+            ..Default::default()
+        };
+        state
+            .knowledge_store
+            .write()
+            .await
+            .update_note(&id, update)
+            .unwrap();
+        created.extend(run(&state, &id).await.created_note_ids);
+        assert_eq!(created.len(), 3);
+
+        let graph = state.graph_index.read().await;
+        let linked: std::collections::HashSet<String> =
+            graph.get_outgoing(&id).into_iter().map(|n| n.id).collect();
+        assert_eq!(linked, created.into_iter().collect());
+    }
+
+    #[tokio::test]
+    async fn distilling_again_keeps_what_the_user_wrote_in_and_below_the_list() {
+        let (state, _vault, _data) = build_test_state();
+        let section = |heading: &str| format!("\n\n## {heading}\n\n{PARAGRAPH}");
+        let content = format!("Intro{}{}", section("Robot Arms"), section("Grippers"));
+        let id = add_container(&state, "Lab", &content).await;
+        assert_eq!(run(&state, &id).await.created_note_ids.len(), 2);
+
+        let first = "- [[Atomic: Lab - Robot Arms]]\n";
+        let distilled = state.knowledge_store.read().await.get_note(&id).unwrap();
+        assert!(distilled.content.contains(first), "{}", distilled.content);
+        let annotated = distilled.content.replace(
+            first,
+            &format!("- [[My Own Note]] by hand\n{first}  - wrong arm\n"),
+        );
+        let update = NoteUpdate {
+            content: Some(format!(
+                "{}\n\nMY OWN CONCLUSION.\n\n### My H3\n\nmore of mine{}",
+                annotated.trim_end(),
+                section("Trays")
+            )),
+            ..Default::default()
+        };
+        state
+            .knowledge_store
+            .write()
+            .await
+            .update_note(&id, update)
+            .unwrap();
+        assert_eq!(run(&state, &id).await.created_note_ids.len(), 1);
+
+        let after = state.knowledge_store.read().await.get_note(&id).unwrap();
+        for kept in [
+            "- [[My Own Note]] by hand\n",
+            &format!("{first}  - wrong arm\n- [[Atomic: Lab - Grippers]]\n"),
+            "- [[Atomic: Lab - Trays]]\n",
+            "\n\nMY OWN CONCLUSION.\n\n### My H3\n\nmore of mine\n\n## Trays\n",
+        ] {
+            assert!(
+                after.content.contains(kept),
+                "lost {kept:?}:\n{}",
+                after.content
+            );
+        }
+        assert_eq!(after.content.matches("*Last distilled: ").count(), 1);
     }
 }

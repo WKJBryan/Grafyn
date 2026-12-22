@@ -1,25 +1,17 @@
 use crate::models::note::{
     Note, NoteCreate, NoteStatus, NoteUpdate, PROP_IS_TOPIC_HUB, PROP_TOPIC_ALIASES, PROP_TOPIC_KEY,
 };
+use crate::services::canvas_block;
 use crate::services::knowledge_store::KnowledgeStore;
 use anyhow::Result;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 #[derive(Debug, Clone, Default)]
 pub struct TopicHubSyncResult {
     pub all_notes: Vec<Note>,
     pub changed_note_ids: Vec<String>,
     pub removed_note_ids: Vec<String>,
-}
-
-#[allow(dead_code)]
-#[derive(Debug, Clone, Default)]
-pub struct TopicHubMembership {
-    pub hub_id: String,
-    pub hub_title: String,
-    pub topic_key: String,
-    pub membership_source: String,
 }
 
 #[derive(Debug, Clone)]
@@ -31,7 +23,7 @@ struct HubRecord {
 
 #[derive(Debug, Clone, Default)]
 struct HubRegistry {
-    by_id: HashMap<String, HubRecord>,
+    by_id: BTreeMap<String, HubRecord>,
     by_alias: HashMap<String, String>,
 }
 
@@ -71,11 +63,11 @@ impl HubRegistry {
         self.by_id.get(hub_id)
     }
 
-    fn resolve(&self, seed: &str) -> Option<(String, String)> {
+    fn resolve(&self, seed: &str) -> Option<String> {
         let normalized = canonical_topic_key(seed)?;
 
         if let Some(hub_id) = self.by_alias.get(&normalized) {
-            return Some((hub_id.clone(), "exact".to_string()));
+            return Some(hub_id.clone());
         }
 
         let mut best_match: Option<(&HubRecord, f64)> = None;
@@ -95,21 +87,37 @@ impl HubRegistry {
             }
         }
 
-        best_match.map(|(hub, _)| (hub.hub_id.clone(), "fuzzy".to_string()))
+        best_match.map(|(hub, _)| hub.hub_id.clone())
     }
 }
 
-pub fn sync_topic_hubs(store: &mut KnowledgeStore) -> Result<TopicHubSyncResult> {
+/// Hub upkeep is derived data, so a file that cannot be written is logged and skipped.
+pub fn sync_topic_hubs(store: &mut KnowledgeStore) -> TopicHubSyncResult {
+    let mut changed_note_ids = BTreeSet::new();
+    let mut removed_note_ids = BTreeSet::new();
+    update_topic_hubs(store, &mut changed_note_ids, &mut removed_note_ids);
+
+    TopicHubSyncResult {
+        all_notes: store.cached_full_notes(),
+        changed_note_ids: changed_note_ids.into_iter().collect(),
+        removed_note_ids: removed_note_ids.into_iter().collect(),
+    }
+}
+
+fn update_topic_hubs(
+    store: &mut KnowledgeStore,
+    changed_note_ids: &mut BTreeSet<String>,
+    removed_note_ids: &mut BTreeSet<String>,
+) {
     // One stamp walk picks up external edits; every later read is from the store's
-    // cache, which each store write below refreshes itself.
+    // cache, which each store write below refreshes itself. Maps are ordered by id
+    // so ties resolve the same way on every sync.
     store.refresh_cache();
     let mut notes_by_id = store
         .cached_full_notes()
         .into_iter()
         .map(|note| (note.id.clone(), note))
-        .collect::<HashMap<_, _>>();
-    let mut changed_note_ids = BTreeSet::new();
-    let mut removed_note_ids = BTreeSet::new();
+        .collect::<BTreeMap<_, _>>();
 
     let existing_hub_ids = notes_by_id
         .values()
@@ -122,9 +130,9 @@ pub fn sync_topic_hubs(store: &mut KnowledgeStore) -> Result<TopicHubSyncResult>
             continue;
         };
         if should_remove_noisy_auto_hub(&current) {
-            store.delete_note(&current.id)?;
-            notes_by_id.remove(&current.id);
-            removed_note_ids.insert(current.id);
+            if delete_hub(store, &current.id, removed_note_ids) {
+                notes_by_id.remove(&current.id);
+            }
             continue;
         }
         // User-authored notes that merely look like hubs (tag `hub`, "Hub: " title) are never rewritten.
@@ -133,44 +141,53 @@ pub fn sync_topic_hubs(store: &mut KnowledgeStore) -> Result<TopicHubSyncResult>
         }
 
         let desired = standardize_existing_hub(&current);
-        if let Some(updated) = persist_if_changed(store, &current, desired)? {
+        if let Some(updated) = persist_or_log(store, &current, &desired) {
             changed_note_ids.insert(updated.id.clone());
             notes_by_id.insert(updated.id.clone(), updated);
         }
     }
 
-    for removed_id in remove_duplicate_auto_hubs(store, &mut notes_by_id)? {
-        removed_note_ids.insert(removed_id);
-    }
+    remove_duplicate_auto_hubs(store, &mut notes_by_id, removed_note_ids);
 
     let mut registry = build_hub_registry(notes_by_id.values());
     let graph_cluster_seeds = infer_graph_cluster_topic_seeds(&notes_by_id);
 
-    let regular_note_ids = notes_by_id
+    // A note whose frontmatter is not valid YAML is never edited here, so it gets no hub.
+    let note_seeds = notes_by_id
         .values()
-        .filter(|note| !note.is_topic_hub())
-        .map(|note| note.id.clone())
+        .filter(|note| !note.is_topic_hub() && !note.has_broken_frontmatter)
+        .map(|note| {
+            let seeds = candidate_topic_seeds(note, graph_cluster_seeds.get(&note.id));
+            (note.id.clone(), seeds)
+        })
         .collect::<Vec<_>>();
 
-    for note_id in regular_note_ids {
+    // Create every missing hub before assigning notes: a fuzzy match made against a
+    // half-built registry could change on the next sync.
+    for seed in note_seeds.iter().flat_map(|(_, seeds)| seeds) {
+        if registry.resolve(seed).is_none() {
+            match create_topic_hub_note(store, seed) {
+                Ok(created) => {
+                    changed_note_ids.insert(created.id.clone());
+                    registry.insert(&created);
+                }
+                Err(error) => log::error!("Failed to create topic hub '{seed}': {error:#}"),
+            }
+        }
+    }
+
+    let mut unsaved = Vec::new();
+    for (note_id, topic_seeds) in note_seeds {
         let Some(current) = notes_by_id.get(&note_id).cloned() else {
             continue;
         };
 
-        let topic_seeds = candidate_topic_seeds(&current, graph_cluster_seeds.get(&current.id));
         let mut resolved_hub_ids = Vec::new();
         let mut primary_topic_key = None;
 
         for seed in topic_seeds {
-            let (hub_id, _) = if let Some(resolved) = registry.resolve(&seed) {
-                resolved
-            } else {
-                let created = create_topic_hub_note(store, &seed)?;
-                let hub_id = created.id.clone();
-                changed_note_ids.insert(hub_id.clone());
-                notes_by_id.insert(hub_id.clone(), created.clone());
-                registry.insert(&created);
-                (hub_id, "created".to_string())
+            let Some(hub_id) = registry.resolve(&seed) else {
+                continue;
             };
 
             if resolved_hub_ids.contains(&hub_id) {
@@ -185,69 +202,70 @@ pub fn sync_topic_hubs(store: &mut KnowledgeStore) -> Result<TopicHubSyncResult>
 
         let mut desired = current.clone();
         desired.set_topic_hub_metadata(false, primary_topic_key, resolved_hub_ids, Vec::new());
-        if let Some(updated) = persist_if_changed(store, &current, desired)? {
-            changed_note_ids.insert(updated.id.clone());
-            notes_by_id.insert(updated.id.clone(), updated);
+        match persist_if_changed(store, &current, &desired) {
+            Ok(Some(updated)) => {
+                changed_note_ids.insert(updated.id);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                log::error!("Failed to store the topics of note '{note_id}': {error:#}");
+                unsaved.push(desired);
+            }
         }
     }
 
+    // An unsaved note still counts as a member: its hub would otherwise be created and
+    // deleted again on every sync.
     let refreshed_notes = store.cached_full_notes();
     notes_by_id = refreshed_notes
         .into_iter()
+        .chain(unsaved)
         .map(|note| (note.id.clone(), note))
-        .collect::<HashMap<_, _>>();
-    registry = build_hub_registry(notes_by_id.values());
+        .collect::<BTreeMap<_, _>>();
 
     let memberships = build_memberships(notes_by_id.values());
-    let related_hubs = build_related_hubs(&notes_by_id, &memberships);
+    let (current_hub_ids, empty_hub_ids): (Vec<_>, Vec<_>) = notes_by_id
+        .values()
+        .filter(|note| note.is_topic_hub() && is_auto_topic_hub(note))
+        .map(|note| note.id.clone())
+        .partition(|hub_id| memberships.contains_key(hub_id));
+    // Before the related hubs are built, so no page lists a hub that is gone.
+    for hub_id in empty_hub_ids {
+        if delete_hub(store, &hub_id, removed_note_ids) {
+            notes_by_id.remove(&hub_id);
+            changed_note_ids.remove(&hub_id);
+        }
+    }
+    // Rewriting a hub page below changes no title, path or alias, so one index serves all.
+    let ref_to_id = build_note_reference_index(notes_by_id.values());
+    let related_hubs = build_related_hubs(&notes_by_id, &memberships, &ref_to_id);
 
-    let current_hub_ids = registry.by_id.keys().cloned().collect::<Vec<_>>();
     for hub_id in current_hub_ids {
         let Some(current) = notes_by_id.get(&hub_id).cloned() else {
             continue;
         };
-        if !is_auto_topic_hub(&current) {
-            continue;
-        }
         let members = memberships.get(&hub_id).cloned().unwrap_or_default();
         let related = related_hubs.get(&hub_id).cloned().unwrap_or_default();
-        let desired = rewrite_hub_note(&current, &members, &related, &notes_by_id);
-        if let Some(updated) = persist_if_changed(store, &current, desired)? {
+        let desired = rewrite_hub_note(&current, &members, &related, &notes_by_id, &ref_to_id);
+        if let Some(updated) = persist_or_log(store, &current, &desired) {
             changed_note_ids.insert(updated.id.clone());
             notes_by_id.insert(updated.id.clone(), updated);
         }
     }
-
-    Ok(TopicHubSyncResult {
-        all_notes: store.cached_full_notes(),
-        changed_note_ids: changed_note_ids.into_iter().collect(),
-        removed_note_ids: removed_note_ids.into_iter().collect(),
-    })
 }
 
-pub fn collect_note_topic_hubs(notes: &[Note], note_id: &str) -> Vec<TopicHubMembership> {
-    let notes_by_id = notes
-        .iter()
-        .map(|note| (note.id.clone(), note))
-        .collect::<HashMap<_, _>>();
-    let Some(note) = notes_by_id.get(note_id) else {
-        return Vec::new();
-    };
-
-    note.topic_hub_ids()
-        .into_iter()
-        .filter_map(|hub_id| {
-            let hub = notes_by_id.get(&hub_id)?;
-            Some(TopicHubMembership {
-                hub_id: hub.id.clone(),
-                hub_title: hub.title.clone(),
-                topic_key: hub
-                    .topic_key()
-                    .unwrap_or_else(|| normalize_topic_key(&strip_hub_prefix(&hub.title))),
-                membership_source: "auto".to_string(),
-            })
-        })
-        .collect()
+fn delete_hub(
+    store: &mut KnowledgeStore,
+    hub_id: &str,
+    removed_note_ids: &mut BTreeSet<String>,
+) -> bool {
+    match store.delete_note(hub_id) {
+        Ok(()) => removed_note_ids.insert(hub_id.to_string()),
+        Err(error) => {
+            log::error!("Failed to delete topic hub '{hub_id}': {error:#}");
+            false
+        }
+    }
 }
 
 pub fn normalize_topic_key(value: &str) -> String {
@@ -301,13 +319,20 @@ fn standardize_existing_hub(note: &Note) -> Note {
     if !topic_key.is_empty() {
         ensure_tag(&mut tags, &topic_key);
     }
-    desired.tags = sorted_unique(tags);
+    desired.tags = tags;
     if is_auto_topic_hub(note) && !topic_key.is_empty() {
         desired.title = hub_title_from_key(&topic_key);
-        desired.aliases = sorted_unique(vec![
-            display_topic_name(&topic_key),
-            display_topic_name(&raw_topic_key),
-        ]);
+        // Added to, never replaced: reading the file adds aliases of its own, and dropping
+        // those would rewrite the hub on every sync.
+        for name in [&topic_key, &raw_topic_key].map(|key| display_topic_name(key)) {
+            if !desired
+                .aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(&name))
+            {
+                desired.aliases.push(name);
+            }
+        }
     }
     desired.set_topic_hub_metadata(
         true,
@@ -328,8 +353,9 @@ fn standardize_existing_hub(note: &Note) -> Note {
 
 fn remove_duplicate_auto_hubs(
     store: &mut KnowledgeStore,
-    notes_by_id: &mut HashMap<String, Note>,
-) -> Result<Vec<String>> {
+    notes_by_id: &mut BTreeMap<String, Note>,
+    removed_note_ids: &mut BTreeSet<String>,
+) {
     let mut by_topic_key: HashMap<String, Vec<String>> = HashMap::new();
     for note in notes_by_id.values().filter(|note| note.is_topic_hub()) {
         if let Some(topic_key) = note.topic_key() {
@@ -340,7 +366,6 @@ fn remove_duplicate_auto_hubs(
         }
     }
 
-    let mut removed = Vec::new();
     for (topic_key, mut hub_ids) in by_topic_key {
         if hub_ids.len() < 2 {
             continue;
@@ -362,13 +387,11 @@ fn remove_duplicate_auto_hubs(
                 continue;
             }
 
-            store.delete_note(&duplicate.id)?;
-            notes_by_id.remove(&duplicate.id);
-            removed.push(duplicate.id);
+            if delete_hub(store, &duplicate.id, removed_note_ids) {
+                notes_by_id.remove(&duplicate.id);
+            }
         }
     }
-
-    Ok(removed)
 }
 
 fn hub_keep_score(note: Option<&Note>, topic_key: &str) -> (u8, u8) {
@@ -382,7 +405,9 @@ fn hub_keep_score(note: Option<&Note>, topic_key: &str) -> (u8, u8) {
     )
 }
 
-fn infer_graph_cluster_topic_seeds(notes_by_id: &HashMap<String, Note>) -> HashMap<String, String> {
+fn infer_graph_cluster_topic_seeds(
+    notes_by_id: &BTreeMap<String, Note>,
+) -> HashMap<String, String> {
     let regular_notes = notes_by_id
         .values()
         .filter(|note| !note.is_topic_hub())
@@ -391,7 +416,7 @@ fn infer_graph_cluster_topic_seeds(notes_by_id: &HashMap<String, Note>) -> HashM
         return HashMap::new();
     }
 
-    let adjacency = build_graph_cluster_adjacency(notes_by_id, &regular_notes);
+    let adjacency = build_graph_cluster_adjacency(&regular_notes);
     if adjacency.is_empty() {
         return HashMap::new();
     }
@@ -414,19 +439,19 @@ fn infer_graph_cluster_topic_seeds(notes_by_id: &HashMap<String, Note>) -> HashM
 }
 
 fn build_graph_cluster_adjacency(
-    notes_by_id: &HashMap<String, Note>,
     regular_notes: &[&Note],
 ) -> HashMap<String, HashMap<String, usize>> {
     let regular_ids = regular_notes
         .iter()
         .map(|note| note.id.clone())
         .collect::<HashSet<_>>();
-    let ref_to_id = build_note_reference_index(notes_by_id);
+    // Regular notes only: a hub's alias must not capture a link and change the clusters.
+    let ref_to_id = build_note_reference_index(regular_notes.iter().copied());
     let mut adjacency = HashMap::<String, HashMap<String, usize>>::new();
 
     for note in regular_notes {
         for parsed_link in &note.parsed_links {
-            let Some(target_id) = resolve_link_target(notes_by_id, &ref_to_id, parsed_link) else {
+            let Some(target_id) = resolve_link_target(&ref_to_id, parsed_link) else {
                 continue;
             };
             if !regular_ids.contains(target_id) || target_id == &note.id {
@@ -523,7 +548,7 @@ fn label_propagation_communities(
 
 fn choose_cluster_topic_key(
     member_ids: &[String],
-    notes_by_id: &HashMap<String, Note>,
+    notes_by_id: &BTreeMap<String, Note>,
 ) -> Option<String> {
     let mut counts = HashMap::<String, usize>::new();
     for member_id in member_ids {
@@ -605,10 +630,10 @@ fn build_memberships<'a>(notes: impl Iterator<Item = &'a Note>) -> HashMap<Strin
 }
 
 fn build_related_hubs(
-    notes_by_id: &HashMap<String, Note>,
+    notes_by_id: &BTreeMap<String, Note>,
     memberships: &HashMap<String, Vec<String>>,
+    ref_to_id: &HashMap<String, String>,
 ) -> HashMap<String, Vec<String>> {
-    let ref_to_id = build_note_reference_index(notes_by_id);
     let mut pair_scores: HashMap<(String, String), usize> = HashMap::new();
 
     for note in notes_by_id.values().filter(|note| !note.is_topic_hub()) {
@@ -622,7 +647,7 @@ fn build_related_hubs(
         }
 
         for parsed_link in &note.parsed_links {
-            let Some(target_id) = resolve_link_target(notes_by_id, &ref_to_id, parsed_link) else {
+            let Some(target_id) = resolve_link_target(ref_to_id, parsed_link) else {
                 continue;
             };
             let Some(target_note) = notes_by_id.get(target_id) else {
@@ -670,7 +695,8 @@ fn rewrite_hub_note(
     note: &Note,
     member_ids: &[String],
     related_hub_ids: &[String],
-    notes_by_id: &HashMap<String, Note>,
+    notes_by_id: &BTreeMap<String, Note>,
+    ref_to_id: &HashMap<String, String>,
 ) -> Note {
     let mut desired = standardize_existing_hub(note);
     let topic_key = desired
@@ -684,7 +710,7 @@ fn rewrite_hub_note(
     let summary = build_topic_summary(&display_name, &topic_key, member_ids, notes_by_id);
     let subtopic_lines = build_subtopic_lines(&topic_key, member_ids, notes_by_id);
     let member_lines = build_member_lines(member_ids, notes_by_id);
-    let debate_lines = build_debate_lines(member_ids, notes_by_id);
+    let debate_lines = build_debate_lines(member_ids, notes_by_id, ref_to_id);
     let related_lines = build_related_lines(related_hub_ids, notes_by_id);
 
     let mut content = Vec::new();
@@ -713,7 +739,7 @@ fn build_topic_summary(
     display_name: &str,
     topic_key: &str,
     member_ids: &[String],
-    notes_by_id: &HashMap<String, Note>,
+    notes_by_id: &BTreeMap<String, Note>,
 ) -> String {
     let member_count = member_ids.len();
     let recurring_tags = member_ids
@@ -735,13 +761,6 @@ fn build_topic_summary(
         .map(|(tag, _)| tag)
         .collect::<Vec<_>>();
 
-    if member_count == 0 {
-        return format!(
-            "{} exists as a topic hub, but there are no notes assigned to it yet.",
-            display_name
-        );
-    }
-
     if tag_summary.is_empty() {
         format!(
             "{} currently summarizes {} linked note{} around this topic.",
@@ -760,11 +779,7 @@ fn build_topic_summary(
     }
 }
 
-fn build_member_lines(member_ids: &[String], notes_by_id: &HashMap<String, Note>) -> Vec<String> {
-    if member_ids.is_empty() {
-        return vec!["- No notes are assigned yet.".to_string()];
-    }
-
+fn build_member_lines(member_ids: &[String], notes_by_id: &BTreeMap<String, Note>) -> Vec<String> {
     let mut lines = member_ids
         .iter()
         .filter_map(|member_id| notes_by_id.get(member_id))
@@ -784,7 +799,7 @@ fn build_member_lines(member_ids: &[String], notes_by_id: &HashMap<String, Note>
 fn build_subtopic_lines(
     topic_key: &str,
     member_ids: &[String],
-    notes_by_id: &HashMap<String, Note>,
+    notes_by_id: &BTreeMap<String, Note>,
 ) -> Vec<String> {
     let mut counts = HashMap::<String, usize>::new();
     for member_id in member_ids {
@@ -816,9 +831,12 @@ fn build_subtopic_lines(
         .collect()
 }
 
-fn build_debate_lines(member_ids: &[String], notes_by_id: &HashMap<String, Note>) -> Vec<String> {
+fn build_debate_lines(
+    member_ids: &[String],
+    notes_by_id: &BTreeMap<String, Note>,
+    ref_to_id: &HashMap<String, String>,
+) -> Vec<String> {
     let members = member_ids.iter().cloned().collect::<HashSet<_>>();
-    let ref_to_id = build_note_reference_index(notes_by_id);
     let mut lines = Vec::new();
 
     for member_id in member_ids {
@@ -826,7 +844,7 @@ fn build_debate_lines(member_ids: &[String], notes_by_id: &HashMap<String, Note>
             continue;
         };
         for parsed_link in &note.parsed_links {
-            let Some(target_id) = resolve_link_target(notes_by_id, &ref_to_id, parsed_link) else {
+            let Some(target_id) = resolve_link_target(ref_to_id, parsed_link) else {
                 continue;
             };
             if !members.contains(target_id) {
@@ -873,7 +891,7 @@ fn build_debate_lines(member_ids: &[String], notes_by_id: &HashMap<String, Note>
 
 fn build_related_lines(
     related_hub_ids: &[String],
-    notes_by_id: &HashMap<String, Note>,
+    notes_by_id: &BTreeMap<String, Note>,
 ) -> Vec<String> {
     if related_hub_ids.is_empty() {
         return vec!["- No adjacent topics found yet.".to_string()];
@@ -915,22 +933,27 @@ fn create_topic_hub_note(store: &mut KnowledgeStore, topic_key: &str) -> Result<
         ],
         schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
         migration_source: Some("topic_hub".to_string()),
-        optimizer_managed: true,
         properties,
+    })
+}
+
+fn persist_or_log(store: &mut KnowledgeStore, current: &Note, desired: &Note) -> Option<Note> {
+    persist_if_changed(store, current, desired).unwrap_or_else(|error| {
+        log::error!("Failed to update topic hub '{}': {error:#}", current.id);
+        None
     })
 }
 
 fn persist_if_changed(
     store: &mut KnowledgeStore,
     current: &Note,
-    desired: Note,
+    desired: &Note,
 ) -> Result<Option<Note>> {
-    if notes_equal(current, &desired) {
+    if notes_equal(current, desired) {
         return Ok(None);
     }
-    // Unparsable original frontmatter is preserved verbatim; any metadata update would
-    // clear the fallback and destroy it (same guard as vault_optimizer/markdown_migration).
-    if current.frontmatter_raw_fallback.is_some() {
+    // Only the user edits frontmatter that is not valid YAML.
+    if current.has_broken_frontmatter {
         log::warn!(
             "Skipping topic hub sync for note '{}': original frontmatter is unparsable and preserved verbatim",
             current.id
@@ -955,8 +978,6 @@ fn persist_if_changed(
             } else {
                 None
             },
-            optimizer_managed: (current.optimizer_managed != desired.optimizer_managed)
-                .then_some(desired.optimizer_managed),
             properties: (current.properties != desired.properties)
                 .then_some(desired.properties.clone()),
         },
@@ -974,7 +995,6 @@ fn notes_equal(left: &Note, right: &Note) -> bool {
         && left.tags == right.tags
         && left.schema_version == right.schema_version
         && left.migration_source == right.migration_source
-        && left.optimizer_managed == right.optimizer_managed
         && left.properties == right.properties
 }
 
@@ -983,30 +1003,22 @@ fn candidate_topic_seeds(note: &Note, graph_cluster_seed: Option<&String>) -> Ve
         return vec![seed];
     }
 
-    let mut seeds = note
-        .tags
-        .iter()
-        .filter(|tag| !is_structural_tag(tag))
-        .filter_map(|tag| canonical_topic_key(tag))
-        .collect::<Vec<_>>();
-
-    if seeds.is_empty() {
-        if let Some(topic_key) = note.topic_key() {
-            if let Some(normalized) = canonical_topic_key(&topic_key) {
-                seeds.push(normalized);
-            }
-        }
-    }
-
-    sorted_unique(seeds)
+    sorted_unique(
+        note.tags
+            .iter()
+            .filter(|tag| !is_structural_tag(tag))
+            .filter_map(|tag| canonical_topic_key(tag))
+            .collect(),
+    )
 }
 
 fn note_context_line(note: &Note) -> String {
-    note.content
+    canvas_block::without_markers(&note.content)
         .lines()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with("- "))
-        .map(|line| truncate_text(line, 120))
+        // A copied link or tag would become an edge or a tag of the hub itself.
+        .map(|line| truncate_text(&line.replace(['[', ']', '#'], ""), 120))
         .next()
         .unwrap_or_default()
 }
@@ -1022,17 +1034,16 @@ fn truncate_text(value: &str, max_chars: usize) -> String {
 }
 
 fn fuzzy_topic_score(left: &str, right: &str) -> f64 {
-    if left == right {
-        return 1.0;
-    }
-    if left.contains(right) || right.contains(left) {
-        return 0.82;
-    }
-
     let left_tokens = topic_tokens(left);
     let right_tokens = topic_tokens(right);
     if left_tokens.is_empty() || right_tokens.is_empty() {
         return 0.0;
+    }
+    if left_tokens == right_tokens {
+        return 1.0;
+    }
+    if left_tokens.is_subset(&right_tokens) || right_tokens.is_subset(&left_tokens) {
+        return 0.82;
     }
 
     let overlap = left_tokens.intersection(&right_tokens).count() as f64;
@@ -1040,13 +1051,20 @@ fn fuzzy_topic_score(left: &str, right: &str) -> f64 {
     overlap / union
 }
 
-fn build_note_reference_index(notes_by_id: &HashMap<String, Note>) -> HashMap<String, String> {
+fn build_note_reference_index<'a>(
+    notes: impl Iterator<Item = &'a Note> + Clone,
+) -> HashMap<String, String> {
+    // Paths, then titles, then aliases: the same precedence as `GraphIndex`.
     let mut refs = HashMap::new();
-    for note in notes_by_id.values() {
-        refs.entry(note.title.to_lowercase())
-            .or_insert_with(|| note.id.clone());
+    for note in notes.clone() {
         refs.entry(note.relative_path.to_lowercase())
             .or_insert_with(|| note.id.clone());
+    }
+    for note in notes.clone() {
+        refs.entry(note.title.to_lowercase())
+            .or_insert_with(|| note.id.clone());
+    }
+    for note in notes {
         for alias in &note.aliases {
             refs.entry(alias.to_lowercase())
                 .or_insert_with(|| note.id.clone());
@@ -1056,32 +1074,20 @@ fn build_note_reference_index(notes_by_id: &HashMap<String, Note>) -> HashMap<St
 }
 
 fn resolve_link_target<'a>(
-    notes_by_id: &'a HashMap<String, Note>,
     ref_to_id: &'a HashMap<String, String>,
     parsed_link: &crate::models::note::ParsedLink,
 ) -> Option<&'a String> {
-    if let Some(target_path) = &parsed_link.target_path {
-        if let Some(target_id) = ref_to_id.get(&target_path.to_lowercase()) {
-            return Some(target_id);
-        }
-    }
-
-    if let Some(target_id) = ref_to_id.get(&parsed_link.target_title.to_lowercase()) {
-        return Some(target_id);
-    }
-
-    notes_by_id
-        .values()
-        .find(|note| note.title.eq_ignore_ascii_case(&parsed_link.target_title))
-        .map(|note| &note.id)
+    parsed_link
+        .lookup_keys()
+        .iter()
+        .find_map(|key| ref_to_id.get(key))
 }
 
+/// Without one trailing `s`, so `robot` and `robots` are the same topic.
 fn topic_tokens(value: &str) -> BTreeSet<String> {
-    value
-        .split(|character: char| !character.is_ascii_alphanumeric())
-        .map(str::trim)
-        .filter(|token| !token.is_empty())
-        .map(|token| token.to_ascii_lowercase())
+    ordered_topic_tokens(value)
+        .into_iter()
+        .map(|token| token.strip_suffix('s').unwrap_or(&token).to_string())
         .collect()
 }
 
@@ -1100,7 +1106,10 @@ fn bump_pair(
 }
 
 fn ensure_tag(tags: &mut Vec<String>, tag: &str) {
-    if !tags.iter().any(|existing| existing == tag) {
+    if !tags
+        .iter()
+        .any(|existing| existing.eq_ignore_ascii_case(tag))
+    {
         tags.push(tag.to_string());
     }
 }
@@ -1337,8 +1346,10 @@ fn is_generic_topic_token(token: &str) -> bool {
     )
 }
 
+/// A hub this app created, which it may rewrite and delete.
 fn is_auto_topic_hub(note: &Note) -> bool {
-    note.optimizer_managed || note.migration_source.as_deref() == Some("topic_hub")
+    note.migration_source.as_deref() == Some("topic_hub")
+        && note.relative_path.starts_with("_grafyn/hubs/")
 }
 
 fn should_remove_noisy_auto_hub(note: &Note) -> bool {
@@ -1375,6 +1386,7 @@ fn is_structural_tag(tag: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     use tempfile::tempdir;
 
     fn write_note(
@@ -1392,9 +1404,17 @@ mod tests {
             tags: tags.iter().map(|tag| tag.to_string()).collect(),
             schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
             migration_source: None,
-            optimizer_managed: false,
             properties: HashMap::new(),
         })
+    }
+
+    #[test]
+    fn a_saved_canvas_is_described_by_its_text_not_its_marker() {
+        let note = Note {
+            content: canvas_block::wrap("# Trip\n\nWhich harbor?"),
+            ..Note::default()
+        };
+        assert_eq!(note_context_line(&note), "Which harbor?");
     }
 
     #[test]
@@ -1411,9 +1431,28 @@ mod tests {
         let path = dir.path().join(&user_hub.relative_path);
         let before = std::fs::read(&path)?;
 
-        sync_topic_hubs(&mut store)?;
+        sync_topic_hubs(&mut store);
 
         assert_eq!(std::fs::read(&path)?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn a_hub_page_the_user_moved_elsewhere_is_left_alone() -> Result<()> {
+        let dir = tempdir()?;
+        let mut store = KnowledgeStore::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+        write_note(&mut store, "Beds", "Raised beds.", &["gardening"])?;
+        sync_topic_hubs(&mut store);
+        let moved = dir.path().join("Gardening.md");
+        std::fs::rename(dir.path().join("_grafyn/hubs/gardening/index.md"), &moved)?;
+        std::fs::write(&moved, std::fs::read_to_string(&moved)? + "\nMy own words.")?;
+        let before = std::fs::read_to_string(&moved)?;
+        store.refresh_cache();
+        write_note(&mut store, "Soil", "Compost.", &["gardening"])?;
+
+        sync_topic_hubs(&mut store);
+
+        assert_eq!(std::fs::read_to_string(&moved)?, before);
         Ok(())
     }
 
@@ -1424,13 +1463,15 @@ mod tests {
         let path = dir.path().join("broken.md");
         std::fs::write(&path, raw)?;
         let mut store = KnowledgeStore::new(dir.path().to_path_buf(), dir.path().to_path_buf());
-        assert!(store.get_note("broken")?.frontmatter_raw_fallback.is_some());
+        assert!(store.get_note("broken")?.has_broken_frontmatter);
 
-        sync_topic_hubs(&mut store)?;
+        sync_topic_hubs(&mut store);
 
         let after = std::fs::read_to_string(&path)?;
         assert!(
-            after.starts_with("---\ntitle: Original Title\ntags:\n\t- alpha\nstatus: canonical\n---"),
+            after.starts_with(
+                "---\ntitle: Original Title\ntags:\n\t- alpha\nstatus: canonical\n---"
+            ),
             "raw frontmatter must be preserved, got:\n{after}"
         );
         Ok(())
@@ -1485,12 +1526,11 @@ mod tests {
             tags: vec!["hub".to_string(), "grafyn".to_string()],
             schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
             migration_source: None,
-            optimizer_managed: true,
             properties: hub_props,
         })?;
         let note = write_note(&mut store, "Ownership", "Rust ownership rules.", &["rust"])?;
 
-        let result = sync_topic_hubs(&mut store)?;
+        let result = sync_topic_hubs(&mut store);
         let updated = store.get_note(&note.id)?;
         let hubs = updated.topic_hub_ids();
 
@@ -1517,7 +1557,7 @@ mod tests {
             &["rust"],
         )?;
 
-        let result = sync_topic_hubs(&mut store)?;
+        let result = sync_topic_hubs(&mut store);
         let updated = store.get_note(&note.id)?;
 
         assert_eq!(updated.topic_hub_ids().len(), 1);
@@ -1546,7 +1586,7 @@ mod tests {
             &["dai-asd"],
         )?;
 
-        let result = sync_topic_hubs(&mut store)?;
+        let result = sync_topic_hubs(&mut store);
         let hubs = result
             .all_notes
             .iter()
@@ -1570,7 +1610,7 @@ mod tests {
             &["claude"],
         )?;
 
-        let result = sync_topic_hubs(&mut store)?;
+        let result = sync_topic_hubs(&mut store);
         let updated = store.get_note(&note.id)?;
 
         assert!(updated.topic_hub_ids().is_empty());
@@ -1601,7 +1641,7 @@ mod tests {
             &["planning"],
         )?;
 
-        let result = sync_topic_hubs(&mut store)?;
+        let result = sync_topic_hubs(&mut store);
         let hubs = result
             .all_notes
             .iter()
@@ -1631,7 +1671,7 @@ mod tests {
             "Systems programming ideas.",
             &["rust"],
         )?;
-        sync_topic_hubs(&mut store)?;
+        sync_topic_hubs(&mut store);
 
         store.update_note(
             &note.id,
@@ -1641,7 +1681,7 @@ mod tests {
             },
         )?;
 
-        sync_topic_hubs(&mut store)?;
+        sync_topic_hubs(&mut store);
         let updated = store.get_note(&note.id)?;
         let hubs = updated.topic_hub_ids();
 
@@ -1663,9 +1703,9 @@ mod tests {
         )?;
         write_note(&mut store, "Claim B", "Claim B body.", &["research"])?;
 
-        sync_topic_hubs(&mut store)?;
+        sync_topic_hubs(&mut store);
         let hub = store
-            .list_full_notes()?
+            .cached_full_notes()
             .into_iter()
             .find(|note| note.is_topic_hub())
             .expect("hub should exist");
@@ -1675,6 +1715,346 @@ mod tests {
         assert!(hub.content.contains("## Notes In This Topic"));
         assert!(hub.content.contains("## Debates And Questions"));
         assert!(hub.content.contains("contradicts"));
+        Ok(())
+    }
+
+    #[test]
+    fn sync_keeps_a_users_unknown_status_and_dates() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("task.md");
+        std::fs::write(
+            &path,
+            "---\ntitle: Task\nstatus: in-progress\ntags: [rust]\n---\n\nBody",
+        )?;
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)?
+            .set_modified(old)?;
+        let mut store = KnowledgeStore::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+
+        sync_topic_hubs(&mut store);
+
+        let synced = std::fs::read_to_string(&path)?;
+        assert!(synced.contains("topic_hub_ids"), "{synced}");
+        assert!(synced.contains("status: in-progress"), "{synced}");
+        assert!(synced.contains("created_at: 2017-07-14"), "{synced}");
+        assert!(synced.contains("updated_at: 2017-07-14"), "{synced}");
+        Ok(())
+    }
+
+    fn vault_files(vault: &std::path::Path) -> Vec<(PathBuf, std::time::SystemTime, Vec<u8>)> {
+        let mut files = walkdir::WalkDir::new(vault)
+            .into_iter()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "md"))
+            .map(|entry| {
+                let path = entry.path().to_path_buf();
+                let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+                let bytes = std::fs::read(&path).unwrap();
+                (path, modified, bytes)
+            })
+            .collect::<Vec<_>>();
+        files.sort();
+        files
+    }
+
+    #[test]
+    fn second_sync_over_an_unchanged_vault_writes_nothing() -> Result<()> {
+        // Repeated because an answer that follows HashMap order only differs on some runs.
+        for _ in 0..4 {
+            let vault = tempdir()?;
+            let data = tempdir()?;
+            std::fs::create_dir_all(vault.path().join("_grafyn/hubs/zig"))?;
+            std::fs::write(
+                vault.path().join("_grafyn/hubs/zig/index.md"),
+                "---\ntitle: 'Hub: Zig'\ntags: [hub, grafyn, zig]\nmigration_source: topic_hub\noptimizer_managed: true\ntopic_key: zig\n---\n\nOld hub",
+            )?;
+            // The Ocean hub made by the first sync has this note's alias as its own.
+            std::fs::write(
+                vault.path().join("seas.md"),
+                "---\ntitle: Seas\naliases: [Ocean]\ntags: [coral]\n---\n\nReefs.",
+            )?;
+            let open =
+                || KnowledgeStore::new(vault.path().to_path_buf(), data.path().to_path_buf());
+            let mut store = open();
+            for (title, content, tags) in [
+                ("Zig Build", "Comptime.", vec!["zig"]),
+                ("Borrowing", "Loans.", vec!["rust-lang"]),
+                ("Lifetimes", "Scopes.", vec!["rust"]),
+                ("Polling", "Executors.", vec!["rust-async"]),
+                ("About #Python", "Part of: [[Doc]] #snakes", vec!["python"]),
+                ("Tides", "See [[Ocean]] and [[Hub: Zig]].", vec!["ocean"]),
+                ("Waves", "See [[Ocean]].", vec!["ocean"]),
+            ] {
+                write_note(&mut store, title, content, &tags)?;
+            }
+            assert!(!sync_topic_hubs(&mut store).changed_note_ids.is_empty());
+            let before = vault_files(vault.path());
+
+            for store in [&mut store, &mut open()] {
+                let second = sync_topic_hubs(store);
+
+                assert_eq!(second.changed_note_ids, Vec::<String>::new());
+                assert_eq!(second.removed_note_ids, Vec::<String>::new());
+                assert!(before == vault_files(vault.path()), "a file was rewritten");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn hub_page_does_not_copy_links_or_tags_from_members() -> Result<()> {
+        let dir = tempdir()?;
+        let mut store = KnowledgeStore::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+        write_note(&mut store, "Doc", "The whole document.", &[])?;
+        write_note(&mut store, "Section", "Part of: [[Doc]] #later", &["rust"])?;
+
+        let result = sync_topic_hubs(&mut store);
+
+        let hub = result
+            .all_notes
+            .iter()
+            .find(|note| note.topic_key().as_deref() == Some("rust") && note.is_topic_hub())
+            .expect("rust hub");
+        assert!(
+            hub.content.contains("Part of: Doc later"),
+            "{}",
+            hub.content
+        );
+        assert!(!hub
+            .parsed_links
+            .iter()
+            .any(|link| link.target_title == "Doc"));
+        assert!(!hub.tags.contains(&"later".to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_hub_is_deleted_when_its_last_member_leaves() -> Result<()> {
+        for new_tags in [vec!["python".to_string()], Vec::new()] {
+            let dir = tempdir()?;
+            let mut store = KnowledgeStore::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+            let note = write_note(&mut store, "Ownership", "Moves.", &["rust"])?;
+            sync_topic_hubs(&mut store);
+            let hub_id = store.get_note(&note.id)?.topic_hub_ids().remove(0);
+            let hub_path = dir.path().join(store.get_note(&hub_id)?.relative_path);
+            assert!(hub_path.exists());
+
+            store.update_note(
+                &note.id,
+                NoteUpdate {
+                    tags: Some(new_tags.clone()),
+                    ..Default::default()
+                },
+            )?;
+            let result = sync_topic_hubs(&mut store);
+
+            assert_eq!(result.removed_note_ids, vec![hub_id.clone()]);
+            assert!(!hub_path.exists());
+            let note = store.get_note(&note.id)?;
+            assert!(!note.topic_hub_ids().contains(&hub_id));
+            assert_eq!(note.topic_key(), new_tags.first().cloned());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn note_with_unparsable_frontmatter_creates_no_hub() -> Result<()> {
+        let dir = tempdir()?;
+        std::fs::write(
+            dir.path().join("broken.md"),
+            "---\ntitle: [unclosed\n---\n\nAbout #gardening",
+        )?;
+        let mut store = KnowledgeStore::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+
+        for _ in 0..2 {
+            let result = sync_topic_hubs(&mut store);
+
+            assert_eq!(result.changed_note_ids, Vec::<String>::new());
+            assert_eq!(result.removed_note_ids, Vec::<String>::new());
+            assert_eq!(vault_files(dir.path()).len(), 1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn topics_join_a_hub_by_whole_words_only() -> Result<()> {
+        for (first, second, joined) in [
+            ("ai", "training", false),
+            ("training", "ai", false),
+            ("robots", "robot", true),
+            ("robot", "robots", true),
+            ("rust", "rust-async", true),
+        ] {
+            let dir = tempdir()?;
+            let mut store = KnowledgeStore::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+            let old = write_note(&mut store, "First", "One.", &[first])?;
+            sync_topic_hubs(&mut store);
+            let new = write_note(&mut store, "Second", "Two.", &[second])?;
+            sync_topic_hubs(&mut store);
+
+            let old_hubs = store.get_note(&old.id)?.topic_hub_ids();
+            let new_hubs = store.get_note(&new.id)?.topic_hub_ids();
+            assert_eq!(old_hubs.len(), 1, "{first}");
+            assert_eq!(new_hubs.len(), 1, "{second}");
+            assert_eq!(old_hubs == new_hubs, joined, "{first} and {second}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn debate_lines_follow_links_to_the_same_notes_as_the_graph() -> Result<()> {
+        let dir = tempdir()?;
+        for (path, title, tag, body) in [
+            ("alpha.md", "zeta.md", "rust", "Titled like a path."),
+            ("zeta.md", "Zeta", "rust", "At that path."),
+            ("plan-1.md", "Plan", "rust", "Lowest id."),
+            ("plan-2.md", "Plan", "gardening", "Same title."),
+            (
+                "claim.md",
+                "Claim",
+                "rust",
+                "- [[zeta.md]] (contradicts)\n- [[Plan]] (contradicts)",
+            ),
+        ] {
+            std::fs::write(
+                dir.path().join(path),
+                format!("---\ntitle: {title}\ntags: [{tag}]\n---\n\n{body}"),
+            )?;
+        }
+        let mut store = KnowledgeStore::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+
+        let notes = sync_topic_hubs(&mut store).all_notes;
+
+        let mut graph = crate::services::graph_index::GraphIndex::new();
+        graph.build_from_notes(&notes);
+        let claim = notes.iter().find(|note| note.title == "Claim").unwrap();
+        let linked = graph.get_outgoing(&claim.id).into_iter();
+        assert_eq!(
+            linked.map(|note| note.relative_path).collect::<Vec<_>>(),
+            ["zeta.md", "plan-1.md"]
+        );
+        let hub = notes
+            .iter()
+            .find(|note| note.is_topic_hub() && note.topic_key().as_deref() == Some("rust"))
+            .expect("rust hub");
+        let debates = hub
+            .content
+            .lines()
+            .filter(|line| line.contains("]] contradicts [["));
+        assert_eq!(
+            debates.collect::<Vec<_>>(),
+            [
+                "- [[Claim]] contradicts [[Plan]]",
+                "- [[Claim]] contradicts [[Zeta]]"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_hub_write_keeps_the_notes_and_the_ids_already_changed() -> Result<()> {
+        let vault = tempdir()?;
+        let data = tempdir()?;
+        let mut store = KnowledgeStore::new(vault.path().to_path_buf(), data.path().to_path_buf());
+        // A file where the hub folder belongs makes its creation fail.
+        std::fs::create_dir_all(vault.path().join("_grafyn/hubs"))?;
+        std::fs::write(vault.path().join("_grafyn/hubs/rust"), "")?;
+        let noisy_hub = store.create_note(NoteCreate {
+            title: "Hub: Ddd".to_string(),
+            content: String::new(),
+            relative_path: Some("_grafyn/hubs/ddd/index.md".to_string()),
+            aliases: Vec::new(),
+            status: NoteStatus::Draft,
+            tags: vec!["hub".to_string(), "grafyn".to_string()],
+            schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
+            migration_source: Some("topic_hub".to_string()),
+            properties: HashMap::from([(PROP_IS_TOPIC_HUB.to_string(), Value::Bool(true))]),
+        })?;
+        let note = write_note(&mut store, "Ownership", "Rust ownership rules.", &["rust"])?;
+
+        let result = sync_topic_hubs(&mut store);
+
+        assert_eq!(
+            result.all_notes.iter().map(|n| &n.id).collect::<Vec<_>>(),
+            [&note.id]
+        );
+        assert_eq!(result.removed_note_ids, [noisy_hub.id]);
+        Ok(())
+    }
+
+    #[test]
+    fn hub_notes_of_the_user_flagged_by_older_releases_are_never_touched() -> Result<()> {
+        let dir = tempdir()?;
+        for (file, title) in [
+            ("moc.md", "My map of content"),
+            ("ddd.md", "Hub: Ddd"),
+            ("rust-a.md", "Hub: Rust"),
+            ("rust-b.md", "Hub: Rust"),
+        ] {
+            std::fs::write(
+                dir.path().join(file),
+                format!("---\ntitle: '{title}'\ntags: [hub]\nmigration_source: markdown_migration\noptimizer_managed: true\n---\n\nMY OWN WORDS [[Props]]"),
+            )?;
+        }
+        let before = vault_files(dir.path());
+        let mut store = KnowledgeStore::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+        write_note(&mut store, "Ownership", "Moves.", &["rust"])?;
+
+        let result = sync_topic_hubs(&mut store);
+
+        assert_eq!(result.removed_note_ids, Vec::<String>::new());
+        for (path, _, bytes) in before {
+            assert!(std::fs::read(&path)? == bytes, "{}", path.display());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_note_or_hub_that_cannot_be_written_does_not_stop_the_others() -> Result<()> {
+        let dir = tempdir()?;
+        // A file where the hub folder belongs: this one hub cannot be created.
+        std::fs::create_dir_all(dir.path().join("_grafyn/hubs"))?;
+        std::fs::write(dir.path().join("_grafyn/hubs/gardening"), "")?;
+        // Read-only file for Windows, read-only folder for Unix.
+        let locked_dir = dir.path().join("a");
+        let locked_file = locked_dir.join("locked.md");
+        std::fs::create_dir(&locked_dir)?;
+        std::fs::write(&locked_file, "Locked #astronomy")?;
+        std::fs::write(dir.path().join("b.md"), "Soil #gardening")?;
+        for file in ["n0.md", "n1.md"] {
+            std::fs::write(dir.path().join(file), "Stars #astronomy")?;
+        }
+        let writable = [&locked_file, &locked_dir].map(|path| {
+            let original = std::fs::metadata(path).unwrap().permissions();
+            let mut read_only = original.clone();
+            read_only.set_readonly(true);
+            std::fs::set_permissions(path, read_only).unwrap();
+            (path, original)
+        });
+        let mut store = KnowledgeStore::new(dir.path().to_path_buf(), dir.path().to_path_buf());
+
+        let first = sync_topic_hubs(&mut store);
+        let second = sync_topic_hubs(&mut store);
+        for (path, original) in writable.into_iter().rev() {
+            std::fs::set_permissions(path, original)?;
+        }
+
+        for file in ["n0.md", "n1.md"] {
+            let note = store.find_note_by_relative_path(file)?.unwrap();
+            assert_eq!(note.topic_key().as_deref(), Some("astronomy"), "{file}");
+        }
+        let hub = first
+            .all_notes
+            .iter()
+            .find(|note| note.is_topic_hub())
+            .expect("astronomy hub");
+        for member in ["n0", "n1", "locked"] {
+            assert!(hub.content.contains(member), "{}", hub.content);
+        }
+        assert_eq!(second.changed_note_ids, Vec::<String>::new());
+        assert_eq!(second.removed_note_ids, Vec::<String>::new());
         Ok(())
     }
 }

@@ -1,14 +1,13 @@
 import { defineStore } from 'pinia'
 import { computed, reactive, ref } from 'vue'
 import { twin as twinApi } from '@/api/client'
-import { defaultDecisionMirrorWeights, splitLines, constitutionRunSummary, statusLabel } from '@/utils/twinFormat'
+import { splitLines, constitutionRunSummary, statusLabel } from '@/utils/twinFormat'
 
 const TUTORIAL_STORAGE_KEY = 'grafyn.twinWorkspaceTutorial.dismissed'
 
 /**
  * Owns all Twin Workspace UI state and API calls (`TwinReviewView.vue` and its
- * per-tab components under `components/twin/`). Extracted from the view in
- * Task 4.3 — behavior-identical, state names preserved from the original refs.
+ * per-tab components under `components/twin/`).
  */
 export const useTwinStore = defineStore('twin', () => {
   // State
@@ -22,12 +21,11 @@ export const useTwinStore = defineStore('twin', () => {
   const selectedRecordId = ref(null)
   const selectedEvidence = ref([])
   const evidenceLoading = ref(false)
-  const runningTwinInference = ref(false)
   const runningConstitutionInference = ref(false)
   const savingSetup = ref(false)
-  const savingConfig = ref(false)
   const exportingBenchmark = ref(false)
   const message = ref(null)
+  const setupLoaded = ref(false)
   const showTutorialIntro = ref(localStorage.getItem(TUTORIAL_STORAGE_KEY) !== 'true')
   const setupDraft = reactive({
     twin_name: '',
@@ -38,11 +36,6 @@ export const useTwinStore = defineStore('twin', () => {
     constraints: '',
     somatic_cues: '',
     action_tendencies: ''
-  })
-  const configDraft = reactive({
-    preset: 'balanced',
-    advanced_enabled: false,
-    weights: defaultDecisionMirrorWeights()
   })
 
   // Getters
@@ -86,40 +79,32 @@ export const useTwinStore = defineStore('twin', () => {
         digest,
         constitution,
         gaps,
-        decisionRows,
-        setup,
-        mirrorConfig
+        decisionRows
       ] = await Promise.all([
         twinApi.getReview(),
         twinApi.listMemoryDigest(),
         twinApi.listConstitutionItems(),
         twinApi.listActionGaps(),
-        twinApi.listDecisionEpisodes(),
-        twinApi.getConstitutionSetup(),
-        twinApi.getDecisionMirrorConfig()
+        twinApi.listDecisionEpisodes()
       ])
       reviewRecords.value = review
       memoryDigestItems.value = digest
       constitutionItems.value = constitution
       actionGaps.value = gaps
       decisions.value = decisionRows
-      loadSetupDraft(setup)
-      loadConfigDraft(mirrorConfig)
     } catch (err) {
       showMessage('error', err.message || 'Failed to load twin workspace')
     }
   }
 
-  async function runTwinInference() {
-    runningTwinInference.value = true
+  // Not part of loadWorkspace: that runs after every action and would replace typed text
+  async function loadDrafts() {
+    setupLoaded.value = false
     try {
-      const summary = await twinApi.runInference()
-      await loadWorkspace()
-      showMessage('success', `Records: ${summary.created_records} created, ${summary.updated_records} updated`, 3500)
+      loadSetupDraft(await twinApi.getConstitutionSetup())
+      setupLoaded.value = true
     } catch (err) {
-      showMessage('error', err.message || 'Failed to run record inference')
-    } finally {
-      runningTwinInference.value = false
+      showMessage('error', err.message || 'Failed to load setup')
     }
   }
 
@@ -181,11 +166,12 @@ export const useTwinStore = defineStore('twin', () => {
     selectedEvidence.value = []
     evidenceLoading.value = true
     try {
-      selectedEvidence.value = await twinApi.resolveEvidence(recordId)
+      const evidence = await twinApi.resolveEvidence(recordId)
+      if (selectedRecordId.value === recordId) selectedEvidence.value = evidence
     } catch (err) {
       showMessage('error', err.message || 'Failed to load evidence')
     } finally {
-      evidenceLoading.value = false
+      if (selectedRecordId.value === recordId) evidenceLoading.value = false
     }
   }
 
@@ -204,7 +190,7 @@ export const useTwinStore = defineStore('twin', () => {
   async function saveSetup() {
     savingSetup.value = true
     try {
-      await twinApi.saveConstitutionSetup({
+      const saved = await twinApi.saveConstitutionSetup({
         twin_name: setupDraft.twin_name.trim(),
         twin_role: setupDraft.twin_role.trim(),
         source_boundaries: splitLines(setupDraft.source_boundaries),
@@ -214,6 +200,7 @@ export const useTwinStore = defineStore('twin', () => {
         somatic_cues: splitLines(setupDraft.somatic_cues),
         action_tendencies: splitLines(setupDraft.action_tendencies)
       })
+      loadSetupDraft(saved)
       await loadWorkspace()
       showMessage('success', 'Saved setup', 2000)
     } catch (err) {
@@ -223,47 +210,14 @@ export const useTwinStore = defineStore('twin', () => {
     }
   }
 
-  async function saveDecisionMirrorConfig() {
-    savingConfig.value = true
-    try {
-      const update = {
-        preset: configDraft.preset,
-        advanced_enabled: configDraft.advanced_enabled
-      }
-      if (configDraft.advanced_enabled) {
-        update.weights = { ...configDraft.weights }
-      }
-      const config = await twinApi.updateDecisionMirrorConfig(update)
-      loadConfigDraft(config)
-      showMessage('success', 'Saved Decision Mirror config', 2000)
-    } catch (err) {
-      showMessage('error', err.message || 'Failed to save Decision Mirror config')
-    } finally {
-      savingConfig.value = false
-    }
-  }
-
-  async function resetDecisionMirrorConfig() {
-    savingConfig.value = true
-    try {
-      const config = await twinApi.resetDecisionMirrorConfig()
-      loadConfigDraft(config)
-      showMessage('success', 'Reset Decision Mirror config', 2000)
-    } catch (err) {
-      showMessage('error', err.message || 'Failed to reset Decision Mirror config')
-    } finally {
-      savingConfig.value = false
-    }
-  }
-
   async function exportDecisionBenchmark() {
     exportingBenchmark.value = true
     try {
       const bundle = await twinApi.exportData({ bundle_name: 'decision-mirror-benchmark' })
       showMessage(
         'success',
-        `Exported benchmark: ${bundle.decision_mirror_benchmark?.count || 0} decisions`,
-        3500
+        `Exported benchmark: ${bundle.decision_mirror_benchmark?.count || 0} decisions to ${bundle.output_dir}`,
+        15000
       )
     } catch (err) {
       showMessage('error', err.message || 'Failed to export benchmark')
@@ -288,15 +242,6 @@ export const useTwinStore = defineStore('twin', () => {
     setupDraft.action_tendencies = (setup?.action_tendencies || []).join('\n')
   }
 
-  function loadConfigDraft(config) {
-    configDraft.preset = config?.preset || 'balanced'
-    configDraft.advanced_enabled = Boolean(config?.advanced_enabled)
-    configDraft.weights = {
-      ...defaultDecisionMirrorWeights(),
-      ...(config?.weights || {})
-    }
-  }
-
   function showMessage(type, text, duration = 3500) {
     message.value = { type, text }
     setTimeout(() => {
@@ -316,15 +261,13 @@ export const useTwinStore = defineStore('twin', () => {
     selectedRecordId,
     selectedEvidence,
     evidenceLoading,
-    runningTwinInference,
     runningConstitutionInference,
     savingSetup,
-    savingConfig,
     exportingBenchmark,
     message,
     showTutorialIntro,
+    setupLoaded,
     setupDraft,
-    configDraft,
     // Getters
     activeConstitutionCount,
     activeActionGapCount,
@@ -337,7 +280,7 @@ export const useTwinStore = defineStore('twin', () => {
     groupedConstitution,
     // Actions
     loadWorkspace,
-    runTwinInference,
+    loadDrafts,
     runConstitutionInference,
     reviewConstitutionItem,
     reviewActionGap,
@@ -346,8 +289,6 @@ export const useTwinStore = defineStore('twin', () => {
     openEvidence,
     updateDecisionOutcome,
     saveSetup,
-    saveDecisionMirrorConfig,
-    resetDecisionMirrorConfig,
     exportDecisionBenchmark,
     dismissTutorial,
     showMessage

@@ -1,8 +1,8 @@
-use super::shared::ModelProviderRoute;
+use super::shared::{ModelClient, ModelProviderRoute};
 use super::working_memory::{
-    build_canvas_messages_after_compact, compact_branch_memory_live, compose_system_prompt,
-    format_working_memory_for_prompt, memory_for_follow_up, rewrite_retrieval_query,
-    sends_full_parent_chain, should_fetch_vault,
+    build_canvas_messages_after_compact, compact_branch_memory_live, compile_dream_with_llm,
+    compose_system_prompt, format_working_memory_for_prompt, memory_for_follow_up,
+    rewrite_retrieval_query, sends_full_parent_chain, should_fetch_vault,
 };
 #[cfg(test)]
 use super::working_memory::build_canvas_messages;
@@ -11,31 +11,50 @@ use crate::models::canvas::{
     CanvasSession, ContextMode, DecisionPromptMetadata, PromptRequest, PromptType, TileContextNote,
     TwinAnswerMode,
 };
-use crate::models::note::ChunkResult;
 use crate::models::twin::{
     ActionGap, ConstitutionItem, ConstitutionSetup, DecisionEpisode, TwinContextRecord,
 };
-use crate::services::ollama::OllamaService;
-use crate::services::openrouter::{ChatMessage, OpenRouterChatRequest, OpenRouterService};
-use crate::services::retrieval::{retain_resolvable_chunks, RetrievalResult};
+use crate::services::canvas_block;
+use crate::services::knowledge_store::KnowledgeStore;
+use crate::services::openrouter::{ChatMessage, OpenRouterChatRequest};
+use crate::services::retrieval::retain_resolvable_chunks;
+use crate::services::texttiling::estimate_tokens;
 use crate::services::twin::{parse_twin_prediction, TwinStore};
+use crate::services::words::{distinct_words, is_cjk, is_filler, lone_characters, pieces};
+use crate::services::yake::STOPWORDS;
 use crate::AppState;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
-const MIN_RETRIEVAL_SCORE_FOR_NOTES: f32 = 5.0;
 const MIN_CANVAS_QUERY_TOKEN_LEN: usize = 3;
+/// Question words that `STOPWORDS` does not have.
 const CANVAS_RETRIEVAL_STOPWORDS: &[&str] = &[
-    "a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "do", "for", "from", "how", "i",
-    "if", "in", "into", "is", "it", "its", "like", "make", "more", "my", "not", "of", "on", "or",
-    "our", "real", "so", "that", "the", "their", "them", "there", "these", "they", "this", "to",
-    "up", "use", "want", "was", "we", "what", "when", "where", "which", "who", "why", "with",
-    "works", "would", "you", "your",
+    "difference",
+    "example",
+    "explain",
+    "give",
+    "know",
+    "please",
+    "real",
+    "say",
+    "summarize",
+    "tell",
+    "think",
+    "use",
+    "want",
+    "works",
+    "write",
 ];
+/// Part of the best relevant passage's score that lets a passage with one shared word through.
+/// Useful passages measured 0.28 and up.
+const FAIR_SCORE_SHARE: f32 = 0.25;
+/// For the openings of all pinned notes together: more pins means less of each, never fewer pins.
+/// Passages of pinned notes that match the query are on the budget of the found passages.
+const PINNED_NOTES_TOKEN_BUDGET: usize = 4000;
 
 // Twin context assembly
-pub(super) const TWIN_CONTEXT_VERSION: &str = "ctx-v2-cases-lexical";
+pub(super) const TWIN_CONTEXT_VERSION: &str = "ctx-v3-no-leaning";
 const TWIN_CONTEXT_TOKEN_BUDGET: usize = 4000;
 const MAX_TWIN_CASE_CONTEXT: usize = 5;
 const TWIN_CASE_FIELD_MAX_CHARS: usize = 800;
@@ -50,22 +69,15 @@ pub(super) struct ResolvedPromptContext {
     pub(super) constitution_items: Vec<ConstitutionItem>,
     pub(super) action_gaps: Vec<ActionGap>,
     pub(super) system_prompt: Option<String>,
-    /// Raw twin system prompt before any user system prompt is merged in;
-    /// reused verbatim by the sealed-prediction call.
-    pub(super) twin_context_prompt: Option<String>,
+    /// Raw twin system prompt before the branch memory, the user's leaning or system prompt is
+    /// merged in, with the ids of what it holds; reused verbatim by the sealed-prediction call.
+    pub(super) twin_context_prompt: Option<(String, Vec<String>)>,
     pub(super) context_version: Option<String>,
     pub(super) decision_case_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RetrievalDecisionReason {
-    NoResults,
-    WeakTopScore,
-    NoKeywordMatch,
-    NoSnippet,
-    NoLexicalOverlap,
-    UseRetrievedNotes,
-}
+/// A note's id, its title and the text of it that the model is sent.
+type PromptNote = (String, String, String);
 
 fn truncate_note_context_content(content: &str, max_chars: usize) -> String {
     let mut truncated = String::new();
@@ -84,86 +96,107 @@ fn truncate_note_context_content(content: &str, max_chars: usize) -> String {
     truncated
 }
 
-fn normalize_canvas_query_tokens(text: &str) -> Vec<String> {
-    let normalized: String = text
-        .chars()
-        .map(|ch| {
-            if ch.is_alphanumeric() {
-                ch.to_ascii_lowercase()
-            } else {
-                ' '
-            }
+fn canvas_query_token(word: &str) -> Option<String> {
+    let token = word.to_ascii_lowercase();
+    let is_stopword = STOPWORDS.contains(&token.as_str())
+        || CANVAS_RETRIEVAL_STOPWORDS.contains(&token.as_str())
+        || is_filler(&token);
+    (token.len() >= MIN_CANVAS_QUERY_TOKEN_LEN && !is_stopword).then_some(token)
+}
+
+fn normalize_canvas_query_tokens(text: &str) -> HashSet<String> {
+    pieces(text).filter_map(canvas_query_token).collect()
+}
+
+/// Whether the text writes this word with a capital, and if so whether it does inside a
+/// sentence, where a capital marks a name.
+fn capital(text: &str, word: &str) -> Option<bool> {
+    pieces(text)
+        .filter(|part| part.starts_with(char::is_uppercase) && part.eq_ignore_ascii_case(word))
+        .map(|part| {
+            let before = &text[..part.as_ptr() as usize - text.as_ptr() as usize];
+            let before = before.trim_end_matches(|ch: char| {
+                ch != '\n' && !ch.is_alphanumeric() && !".!?:".contains(ch)
+            });
+            !before.is_empty() && !before.ends_with(['\n', '.', '!', '?', ':'])
         })
-        .collect();
-
-    normalized
-        .split_whitespace()
-        .filter(|token| token.len() >= MIN_CANVAS_QUERY_TOKEN_LEN)
-        .filter(|token| !CANVAS_RETRIEVAL_STOPWORDS.contains(token))
-        .map(str::to_string)
-        .collect()
+        .reduce(|a, b| a || b)
 }
 
-fn matching_canvas_query_tokens(
-    query_tokens: &[String],
-    title: &str,
-    snippet: &str,
-) -> HashSet<String> {
-    let candidate_tokens: HashSet<String> =
-        normalize_canvas_query_tokens(&format!("{} {}", title, snippet))
-            .into_iter()
-            .collect();
-
-    query_tokens
-        .iter()
-        .filter(|token| candidate_tokens.contains(token.as_str()))
-        .cloned()
-        .collect()
-}
-
-fn should_use_retrieved_notes(
-    prompt: &str,
-    retrieval_results: &[RetrievalResult],
-) -> RetrievalDecisionReason {
-    let Some(top_result) = retrieval_results.first() else {
-        return RetrievalDecisionReason::NoResults;
+/// Keeps passages that share two query words, or half of a shorter query, and passages that
+/// share one and score a fair part of the best of those. When there are none, one shared word
+/// is enough if it is in the note's title, or is a name that at most two of the notes have. In a
+/// small vault common words are rare too, so a low count alone does not make a word specific.
+/// Chinese, Japanese and Korean have no capitals, so there one shared word is enough then. Half
+/// of their one-character words (`猫`) is always enough.
+/// shortcut: German capitalizes every noun, so there this lets common nouns through.
+fn retain_relevant(query: &str, passages: &mut Vec<(f32, PromptNote)>) {
+    let query_words = distinct_words(query, canvas_query_token).len();
+    let enough = query_words.div_ceil(2).clamp(1, 2);
+    let shared = |(_, title, text): &PromptNote| -> HashSet<String> {
+        let text_tokens = normalize_canvas_query_tokens(&format!("{title} {text}"));
+        distinct_words(query, |word| {
+            canvas_query_token(word).filter(|token| text_tokens.contains(token))
+        })
     };
-
-    if top_result.score < MIN_RETRIEVAL_SCORE_FOR_NOTES {
-        return RetrievalDecisionReason::WeakTopScore;
-    }
-
-    if !top_result
-        .relevance_reasons
+    let alone = lone_characters(query);
+    let has_half_alone = |(_, title, text): &PromptNote| {
+        let found = alone.iter().filter(|c| title.contains(**c) || text.contains(**c));
+        found.count() >= (alone.len() / 2).max(1)
+    };
+    let best = passages
         .iter()
-        .any(|reason| reason == "keyword match")
-    {
-        return RetrievalDecisionReason::NoKeywordMatch;
-    }
+        .filter(|(_, note)| shared(note).len() >= enough)
+        .map(|(score, _)| *score)
+        .reduce(f32::max);
+    let Some(best) = best else {
+        let uses: HashSet<(String, String)> = passages
+            .iter()
+            .flat_map(|(_, note)| shared(note).into_iter().map(|word| (word, note.0.clone())))
+            .collect();
+        let small_words: HashSet<String> = passages
+            .iter()
+            .flat_map(|(_, note)| pieces(&note.2))
+            .chain(pieces(query))
+            .map(str::to_string)
+            .collect();
+        // At the start of a sentence every word has a capital; a name is never written small.
+        let is_name = |word: &str, text: &str| {
+            let capitals = [capital(query, word), capital(text, word)];
+            capitals.iter().all(Option::is_some)
+                && (capitals.contains(&Some(true)) || !small_words.contains(word))
+        };
+        passages.retain(|(_, note)| {
+            has_half_alone(note) || shared(note).iter().any(|word| {
+                word.contains(is_cjk)
+                    || normalize_canvas_query_tokens(&note.1).contains(word)
+                    || uses.iter().filter(|(used, _)| used == word).count() <= 2
+                        && is_name(word, &note.2)
+            })
+        });
+        return;
+    };
+    // A score alone proves little: in a small vault stopwords and recency score nearly as high.
+    passages.retain(|(score, note)| {
+        let shared = shared(note).len();
+        shared >= enough
+            || shared > 0 && *score >= best * FAIR_SCORE_SHARE
+            || has_half_alone(note)
+    });
+}
 
-    let query_tokens = normalize_canvas_query_tokens(prompt);
-
-    let mut saw_snippet = false;
-    for result in retrieval_results {
-        if result.snippet.trim().is_empty() {
-            continue;
+/// The longest any text may be so that texts of these lengths fit `total` together.
+fn even_share(mut lengths: Vec<usize>, total: usize) -> usize {
+    lengths.sort_unstable();
+    let mut left = total;
+    for (index, length) in lengths.iter().enumerate() {
+        let share = left / (lengths.len() - index);
+        if *length > share {
+            return share;
         }
-
-        saw_snippet = true;
-        let matched_tokens =
-            matching_canvas_query_tokens(&query_tokens, &result.note.title, &result.snippet);
-        let has_long_match = matched_tokens.iter().any(|token| token.len() >= 6);
-
-        if matched_tokens.len() >= 2 || (has_long_match && !matched_tokens.is_empty()) {
-            return RetrievalDecisionReason::UseRetrievedNotes;
-        }
+        left -= length;
     }
-
-    if !saw_snippet {
-        RetrievalDecisionReason::NoSnippet
-    } else {
-        RetrievalDecisionReason::NoLexicalOverlap
-    }
+    usize::MAX
 }
 
 pub(super) async fn resolve_prompt_context(
@@ -172,16 +205,15 @@ pub(super) async fn resolve_prompt_context(
     request: &PromptRequest,
     window: Option<&tauri::Window>,
 ) -> Result<ResolvedPromptContext, String> {
-    let compact_token_threshold = {
-        let settings = state.settings_service.read().await;
-        compact_token_threshold(settings.get())
-    };
+    let settings = state.settings_service.read().await.get().clone();
+    let compact_token_threshold = compact_token_threshold(&settings);
     let compact_action = compact_branch_memory_live(
         state,
         session,
         request,
         compact_token_threshold,
         window,
+        |prompt| compile_dream_with_llm(state, &settings, request, prompt),
     )
     .await;
     let messages = build_canvas_messages_after_compact(
@@ -193,158 +225,46 @@ pub(super) async fn resolve_prompt_context(
     let include_memory = !sends_full_parent_chain(session, request, compact_token_threshold);
 
     if request.context_mode == ContextMode::Twin {
-        return resolve_twin_prompt_context(state, messages, session, request, include_memory)
-            .await;
+        return resolve_twin_prompt_context(
+            state,
+            messages,
+            session,
+            request,
+            include_memory,
+        )
+        .await;
     }
 
+    let mut note_prompt = None;
+    let mut context_notes = Vec::new();
     if matches!(
         request.context_mode,
-        ContextMode::KnowledgeSearch | ContextMode::Semantic
+        ContextMode::KnowledgeSearch
     ) {
-        let pinned_ids = session.pinned_note_ids.clone();
         let parent_memory = memory_for_follow_up(session, request);
-        if !should_fetch_vault(&request.prompt, &parent_memory) {
-            return resolve_pinned_only_context(state, session, request, messages, include_memory)
-                .await;
-        }
-        let retrieval_query = rewrite_retrieval_query(&request.prompt, &parent_memory);
-
-        // Quality gate: note-level retrieval to check if vault has relevant content
-        let retrieval_results = run_retrieval(state, &retrieval_query, 5, &pinned_ids)
-            .await
-            .unwrap_or_default();
-
-        let retrieval_decision = should_use_retrieved_notes(&retrieval_query, &retrieval_results);
-        if retrieval_decision != RetrievalDecisionReason::UseRetrievedNotes {
-            log::info!(
-                "Canvas knowledge search fallback for prompt {:?}: {:?}",
-                request.prompt,
-                retrieval_decision
-            );
-            return resolve_pinned_only_context(state, session, request, messages, include_memory)
-                .await;
-        }
-
-        // Check if chunk-level retrieval is enabled
-        let chunk_enabled = {
-            let retrieval = state.retrieval_service.read().await;
-            retrieval.get_config().chunk_retrieval_enabled
-        };
-
-        if chunk_enabled {
-            // Chunk-level context: retrieve relevant paragraphs within token budget
-            let mut chunks = {
-                let retrieval = state.retrieval_service.read().await;
-                let chunk_index = state.chunk_index.read().await;
-                let graph = state.graph_index.read().await;
-                let token_budget = retrieval.get_config().default_token_budget;
-                retrieval
-                    .retrieve_chunks(
-                        &chunk_index,
-                        &graph,
-                        &retrieval_query,
-                        token_budget,
-                        &pinned_ids,
-                    )
-                    .unwrap_or_default()
-            };
-            // Chunks can outlive notes deleted by grafyn-mcp; drop orphans.
-            retain_resolvable_chunks(&mut chunks, &*state.knowledge_store.read().await);
-
-            if chunks.is_empty() {
-                log::info!("Chunk retrieval returned no results, falling back to note-level");
-                return resolve_note_level_context(
-                    state,
-                    session,
-                    request,
-                    messages,
-                    &retrieval_results,
-                    &pinned_ids,
-                    include_memory,
-                )
-                .await;
-            }
-
-            let total_tokens: usize = chunks.iter().map(|c| c.token_estimate).sum();
-            let parent_count = chunks
-                .iter()
-                .map(|c| &c.parent_note_id)
-                .collect::<HashSet<_>>()
-                .len();
-            log::info!(
-                "Canvas using chunk retrieval: {} chunks from {} notes (~{} tokens)",
-                chunks.len(),
-                parent_count,
-                total_tokens
-            );
-
-            // Build context notes from chunk parent notes (deduped)
-            let mut seen_notes: HashSet<String> = HashSet::new();
-            let context_notes: Vec<TileContextNote> = chunks
-                .iter()
-                .filter_map(|c| {
-                    if seen_notes.insert(c.parent_note_id.clone()) {
-                        Some(TileContextNote {
-                            id: c.parent_note_id.clone(),
-                            title: c.parent_title.clone(),
-                            snippet: truncate_note_context_content(&c.text, 200),
-                            score: c.search_score,
-                            pinned: pinned_ids.contains(&c.parent_note_id),
-                        })
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-
-            let note_prompt = build_chunk_context_prompt(&chunks);
-            let context_notes =
-                merge_pinned_context_notes(state, context_notes, &pinned_ids).await;
-
-            Ok(ResolvedPromptContext {
-                messages,
-                context_notes,
-                approved_twin_records: Vec::new(),
-                candidate_twin_records: Vec::new(),
-                constitution_items: Vec::new(),
-                action_gaps: Vec::new(),
-                system_prompt: compose_system_prompt(
-                    session,
-                    request,
-                    Some(note_prompt),
-                    include_memory,
-                ),
-                twin_context_prompt: None,
-                context_version: None,
-                decision_case_ids: Vec::new(),
-            })
-        } else {
-            log::info!("Canvas using note-level context (chunk retrieval disabled)");
-            resolve_note_level_context(
-                state,
-                session,
-                request,
-                messages,
-                &retrieval_results,
-                &pinned_ids,
-                include_memory,
-            )
-            .await
-        }
-    } else {
-        Ok(ResolvedPromptContext {
-            messages,
-            context_notes: Vec::new(),
-            approved_twin_records: Vec::new(),
-            candidate_twin_records: Vec::new(),
-            constitution_items: Vec::new(),
-            action_gaps: Vec::new(),
-            system_prompt: compose_system_prompt(session, request, None, include_memory),
-            twin_context_prompt: None,
-            context_version: None,
-            decision_case_ids: Vec::new(),
-        })
+        let (notes, tile_notes) = resolve_note_context(
+            state,
+            &rewrite_retrieval_query(&request.prompt, &parent_memory),
+            should_fetch_vault(&request.prompt, &parent_memory),
+            &session.pinned_note_ids,
+        )
+        .await;
+        note_prompt = (!notes.is_empty()).then(|| build_note_context_prompt(&notes));
+        context_notes = tile_notes;
     }
+
+    Ok(ResolvedPromptContext {
+        messages,
+        context_notes,
+        approved_twin_records: Vec::new(),
+        candidate_twin_records: Vec::new(),
+        constitution_items: Vec::new(),
+        action_gaps: Vec::new(),
+        system_prompt: compose_system_prompt(session, request, note_prompt, include_memory),
+        twin_context_prompt: None,
+        context_version: None,
+        decision_case_ids: Vec::new(),
+    })
 }
 
 async fn resolve_twin_prompt_context(
@@ -354,101 +274,16 @@ async fn resolve_twin_prompt_context(
     request: &PromptRequest,
     include_memory: bool,
 ) -> Result<ResolvedPromptContext, String> {
-    let pinned_ids = session.pinned_note_ids.clone();
+    let exclude_episode_id = request.decision_episode_id.as_deref();
     let parent_memory = memory_for_follow_up(session, request);
     let retrieval_query = rewrite_retrieval_query(&request.prompt, &parent_memory);
-    let fetch_vault = should_fetch_vault(&request.prompt, &parent_memory);
-    let retrieval_results = if fetch_vault {
-        run_retrieval(state, &retrieval_query, 5, &pinned_ids)
-            .await
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-
-    let should_use_notes = fetch_vault
-        && should_use_retrieved_notes(&retrieval_query, &retrieval_results)
-            == RetrievalDecisionReason::UseRetrievedNotes;
-    let mut context_notes = Vec::new();
-    let mut note_contexts = Vec::new();
-
-    if should_use_notes {
-        let chunk_enabled = {
-            let retrieval = state.retrieval_service.read().await;
-            retrieval.get_config().chunk_retrieval_enabled
-        };
-
-        if chunk_enabled {
-            let mut chunks = {
-                let retrieval = state.retrieval_service.read().await;
-                let chunk_index = state.chunk_index.read().await;
-                let graph = state.graph_index.read().await;
-                let token_budget = retrieval.get_config().default_token_budget;
-                retrieval
-                    .retrieve_chunks(
-                        &chunk_index,
-                        &graph,
-                        &retrieval_query,
-                        token_budget,
-                        &pinned_ids,
-                    )
-                    .unwrap_or_default()
-            };
-            // Chunks can outlive notes deleted by grafyn-mcp; drop orphans.
-            retain_resolvable_chunks(&mut chunks, &*state.knowledge_store.read().await);
-
-            if !chunks.is_empty() {
-                let mut seen_notes: HashSet<String> = HashSet::new();
-                for chunk in &chunks {
-                    note_contexts.push((
-                        chunk.parent_note_id.clone(),
-                        chunk.parent_title.clone(),
-                        chunk.text.clone(),
-                    ));
-                    if seen_notes.insert(chunk.parent_note_id.clone()) {
-                        context_notes.push(TileContextNote {
-                            id: chunk.parent_note_id.clone(),
-                            title: chunk.parent_title.clone(),
-                            snippet: truncate_note_context_content(&chunk.text, 200),
-                            score: chunk.search_score,
-                            pinned: pinned_ids.contains(&chunk.parent_note_id),
-                        });
-                    }
-                }
-            }
-        }
-
-        if note_contexts.is_empty() {
-            note_contexts = fetch_note_contexts(state, &retrieval_results).await;
-            let found_ids: HashSet<&str> =
-                note_contexts.iter().map(|(id, _, _)| id.as_str()).collect();
-            for r in &retrieval_results {
-                if found_ids.contains(r.note.id.as_str()) {
-                    context_notes.push(TileContextNote {
-                        id: r.note.id.clone(),
-                        title: r.note.title.clone(),
-                        snippet: r.snippet.clone(),
-                        score: r.score,
-                        pinned: pinned_ids.contains(&r.note.id),
-                    });
-                }
-            }
-        }
-    }
-
-    let pinned_notes = fetch_notes_by_ids(state, &pinned_ids).await;
-    for (id, title, content) in pinned_notes {
-        if !note_contexts.iter().any(|(existing, _, _)| existing == &id) {
-            note_contexts.push((id.clone(), title.clone(), content.clone()));
-            context_notes.push(TileContextNote {
-                id,
-                title,
-                snippet: truncate_note_context_content(&content, 200),
-                score: 0.0,
-                pinned: true,
-            });
-        }
-    }
+    let (notes, mut context_notes) = resolve_note_context(
+        state,
+        &retrieval_query,
+        should_fetch_vault(&request.prompt, &parent_memory),
+        &session.pinned_note_ids,
+    )
+    .await;
 
     let constitution_query =
         decision_context_query(&retrieval_query, request.decision_metadata.as_ref());
@@ -465,14 +300,13 @@ async fn resolve_twin_prompt_context(
             .get_constitution_setup()
             .map_err(|error| error.to_string())?;
         validate_twin_identity_for_answer_mode(&setup, &request.twin_answer_mode)?;
-        let (approved, candidate) = twin_store
-            .select_context_records(&retrieval_query)
-            .map_err(|error| error.to_string())?;
-        let (constitution_items, action_gaps) = twin_store
-            .select_constitution_context(&constitution_query)
-            .map_err(|error| error.to_string())?;
-        let decision_cases = twin_store
-            .select_decision_cases(&constitution_query, None, MAX_TWIN_CASE_CONTEXT)
+        let (approved, candidate, constitution_items, action_gaps, decision_cases) = twin_store
+            .select_twin_context(
+                &retrieval_query,
+                &constitution_query,
+                exclude_episode_id,
+                MAX_TWIN_CASE_CONTEXT,
+            )
             .map_err(|error| error.to_string())?;
         (
             setup,
@@ -490,36 +324,34 @@ async fn resolve_twin_prompt_context(
         approved_twin_records,
         candidate_twin_records,
         action_gaps,
-        note_contexts,
+        notes,
+        &session.pinned_note_ids,
         TWIN_CONTEXT_TOKEN_BUDGET,
     );
+    context_notes.retain(|note| selection.notes.iter().any(|(id, _, _)| id == &note.id));
     let decision_case_ids = selection
         .cases
         .iter()
         .map(|episode| episode.id.clone())
         .collect::<Vec<_>>();
+    let context_refs = selection.ids();
 
-    let twin_prompt = prefix_twin_prompt_with_memory(
-        session,
-        request,
-        build_twin_context_prompt(
-            &setup,
-            &selection.cases,
-            &selection.notes,
-            &selection.approved,
-            &selection.candidates,
-            &selection.constitution_items,
-            &selection.action_gaps,
-            &request.twin_answer_mode,
-            &request.prompt_type,
-            request.decision_metadata.as_ref(),
-        ),
-        include_memory,
+    let twin_prompt = build_twin_context_prompt(
+        &setup,
+        &selection.cases,
+        &selection.notes,
+        &selection.approved,
+        &selection.candidates,
+        &selection.constitution_items,
+        &selection.action_gaps,
+        &request.twin_answer_mode,
+        &request.prompt_type,
+        request.decision_metadata.as_ref(),
     );
-    let system_prompt = match &request.system_prompt {
-        Some(user_sp) if !user_sp.trim().is_empty() => format!("{twin_prompt}\n\n{user_sp}"),
-        _ => twin_prompt.clone(),
-    };
+    let system_prompt = visible_twin_system_prompt(
+        &prefix_twin_prompt_with_memory(session, request, twin_prompt.clone(), include_memory),
+        request,
+    );
 
     Ok(ResolvedPromptContext {
         messages,
@@ -529,194 +361,157 @@ async fn resolve_twin_prompt_context(
         constitution_items: selection.constitution_items,
         action_gaps: selection.action_gaps,
         system_prompt: Some(system_prompt),
-        twin_context_prompt: Some(twin_prompt),
+        twin_context_prompt: Some((twin_prompt, context_refs)),
         context_version: Some(TWIN_CONTEXT_VERSION.to_string()),
         decision_case_ids,
     })
 }
 
-/// Fetch full note content for retrieval results, returning (id, title, truncated_content) tuples.
-/// Skips notes that can't be read from the store. Called by both the semantic and twin note-level paths.
-async fn fetch_note_contexts(
-    state: &AppState,
-    results: &[RetrievalResult],
-) -> Vec<(String, String, String)> {
-    let store = state.knowledge_store.read().await;
-    results
-        .iter()
-        .filter_map(|r| {
-            store.get_note(&r.note.id).ok().map(|note| {
-                let truncated = truncate_note_context_content(&note.content, 1500);
-                (note.id.clone(), note.title.clone(), truncated)
-            })
-        })
-        .collect()
+/// The initial leaning goes only here, and the branch memory only into the prompt passed in:
+/// inside the twin prompt they would give the sealed prediction part of the answer.
+fn visible_twin_system_prompt(twin_prompt: &str, request: &PromptRequest) -> String {
+    let mut prompt = twin_prompt.to_string();
+    if request.prompt_type == PromptType::Decision {
+        if let Some(leaning) = request
+            .decision_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.initial_leaning.as_deref())
+            .filter(|value| !value.is_empty())
+        {
+            prompt.push_str(&format!("Initial leaning: {leaning}\n"));
+        }
+    }
+    match &request.system_prompt {
+        Some(user_sp) if !user_sp.trim().is_empty() => format!("{prompt}\n\n{user_sp}"),
+        _ => prompt,
+    }
 }
 
-/// Fall back to note-level context when chunk retrieval is disabled or returns nothing.
-async fn resolve_note_level_context(
+/// The notes the model is sent and the same notes as the tile lists them, pinned notes first.
+/// Pinned notes are always included; other notes must share words with the query.
+async fn resolve_note_context(
     state: &AppState,
-    session: &CanvasSession,
-    request: &PromptRequest,
-    messages: Vec<ChatMessage>,
-    retrieval_results: &[RetrievalResult],
+    query: &str,
+    fetch_vault: bool,
     pinned_ids: &[String],
-    include_memory: bool,
-) -> Result<ResolvedPromptContext, String> {
-    let note_contexts = fetch_note_contexts(state, retrieval_results).await;
+) -> (Vec<PromptNote>, Vec<TileContextNote>) {
+    let mut found: Vec<(f32, PromptNote)> = Vec::new();
 
-    let mut context_notes: Vec<TileContextNote> = retrieval_results
-        .iter()
-        .map(|r| TileContextNote {
-            id: r.note.id.clone(),
-            title: r.note.title.clone(),
-            snippet: r.snippet.clone(),
-            score: r.score,
-            pinned: pinned_ids.contains(&r.note.id),
-        })
-        .collect();
-    context_notes = merge_pinned_context_notes(state, context_notes, pinned_ids).await;
+    if fetch_vault {
+        let mut chunks = {
+            let retrieval = state.retrieval_service.read().await;
+            let config = retrieval.get_config();
+            if config.chunk_retrieval_enabled {
+                let chunk_index = state.chunk_index.read().await;
+                let graph = state.graph_index.read().await;
+                retrieval
+                    .retrieve_chunks(
+                        &chunk_index,
+                        &graph,
+                        query,
+                        config.default_token_budget,
+                        pinned_ids,
+                    )
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        };
+        // Chunks can outlive notes deleted by grafyn-mcp; drop orphans.
+        retain_resolvable_chunks(&mut chunks, &*state.knowledge_store.read().await);
+        found.extend(chunks.into_iter().map(|chunk| {
+            let note = (chunk.parent_note_id, chunk.parent_title, chunk.text);
+            (chunk.search_score, note)
+        }));
+        retain_relevant(query, &mut found);
 
-    let mut prompt_notes = note_contexts;
-    for note in &context_notes {
-        if note.pinned && !prompt_notes.iter().any(|(id, _, _)| id == &note.id) {
-            prompt_notes.push((note.id.clone(), note.title.clone(), note.snippet.clone()));
+        if found.is_empty() {
+            let results = run_retrieval(state, query, 5, pinned_ids)
+                .await
+                .unwrap_or_default();
+            let store = state.knowledge_store.read().await;
+            found.extend(
+                results
+                    .iter()
+                    .filter_map(|result| Some((result.score, read_note(&store, &result.note.id)?))),
+            );
+            retain_relevant(query, &mut found);
         }
     }
 
-    let note_prompt = build_note_context_prompt(&prompt_notes);
-
-    Ok(ResolvedPromptContext {
-        messages,
-        context_notes,
-        approved_twin_records: Vec::new(),
-        candidate_twin_records: Vec::new(),
-        constitution_items: Vec::new(),
-        action_gaps: Vec::new(),
-        system_prompt: compose_system_prompt(session, request, Some(note_prompt), include_memory),
-        twin_context_prompt: None,
-        context_version: None,
-        decision_case_ids: Vec::new(),
-    })
-}
-
-async fn resolve_pinned_only_context(
-    state: &AppState,
-    session: &CanvasSession,
-    request: &PromptRequest,
-    messages: Vec<ChatMessage>,
-    include_memory: bool,
-) -> Result<ResolvedPromptContext, String> {
-    let pinned = fetch_notes_by_ids(state, &session.pinned_note_ids).await;
-    let context_notes: Vec<TileContextNote> = pinned
-        .iter()
-        .map(|(id, title, content)| TileContextNote {
-            id: id.clone(),
-            title: title.clone(),
-            snippet: truncate_note_context_content(content, 200),
-            score: 0.0,
-            pinned: true,
-        })
-        .collect();
-    let inner = if pinned.is_empty() {
-        None
-    } else {
-        Some(build_note_context_prompt(&pinned))
-    };
-
-    Ok(ResolvedPromptContext {
-        messages,
-        context_notes,
-        approved_twin_records: Vec::new(),
-        candidate_twin_records: Vec::new(),
-        constitution_items: Vec::new(),
-        action_gaps: Vec::new(),
-        system_prompt: compose_system_prompt(session, request, inner, include_memory),
-        twin_context_prompt: None,
-        context_version: None,
-        decision_case_ids: Vec::new(),
-    })
-}
-
-async fn fetch_notes_by_ids(
-    state: &AppState,
-    ids: &[String],
-) -> Vec<(String, String, String)> {
-    if ids.is_empty() {
-        return Vec::new();
-    }
-    let store = state.knowledge_store.read().await;
-    ids.iter()
-        .filter_map(|id| {
-            store.get_note(id).ok().map(|note| {
-                let truncated = truncate_note_context_content(&note.content, 1500);
-                (note.id.clone(), note.title.clone(), truncated)
-            })
-        })
-        .collect()
-}
-
-async fn merge_pinned_context_notes(
-    state: &AppState,
-    mut context_notes: Vec<TileContextNote>,
-    pinned_ids: &[String],
-) -> Vec<TileContextNote> {
-    let missing: Vec<String> = pinned_ids
-        .iter()
-        .filter(|id| !context_notes.iter().any(|note| &note.id == *id))
-        .cloned()
-        .collect();
-    for (id, title, content) in fetch_notes_by_ids(state, &missing).await {
-        context_notes.push(TileContextNote {
-            id,
-            title,
-            snippet: truncate_note_context_content(&content, 200),
-            score: 0.0,
-            pinned: true,
-        });
-    }
-    for note in &mut context_notes {
-        if pinned_ids.contains(&note.id) {
-            note.pinned = true;
+    let mut pins: Vec<(f32, PromptNote)> = Vec::new();
+    {
+        let store = state.knowledge_store.read().await;
+        for pinned_id in pinned_ids {
+            if !pins.iter().any(|(_, (id, _, _))| id == pinned_id) {
+                pins.extend(read_note(&store, pinned_id).map(|note| (0.0, note)));
+            }
         }
     }
-    context_notes
+    let pin_tokens = |(_, (_, _, text)): &(f32, PromptNote)| estimate_tokens(text);
+    let share = even_share(pins.iter().map(pin_tokens).collect(), PINNED_NOTES_TOKEN_BUDGET);
+    for pin in &mut pins {
+        let tokens = pin_tokens(pin);
+        if tokens > share {
+            let text = &mut pin.1 .2;
+            *text = truncate_note_context_content(text, text.chars().count() * share / tokens);
+        }
+    }
+    found.retain(|(score, (id, _, passage))| {
+        let Some((pin_score, (_, _, text))) = pins.iter_mut().find(|(_, pin)| &pin.0 == id) else {
+            return true;
+        };
+        *pin_score = score.max(*pin_score);
+        !text.contains(passage.trim())
+    });
+    found.splice(0..0, pins);
+
+    let mut tile_notes: Vec<TileContextNote> = Vec::new();
+    for (score, (id, title, text)) in &found {
+        if !tile_notes.iter().any(|note| &note.id == id) {
+            tile_notes.push(TileContextNote {
+                id: id.clone(),
+                title: title.clone(),
+                snippet: truncate_note_context_content(text, 200),
+                score: *score,
+                pinned: pinned_ids.contains(id),
+            });
+        }
+    }
+    log::info!(
+        "Canvas context: {} passages from {} notes",
+        found.len(),
+        tile_notes.len()
+    );
+
+    (
+        found.into_iter().map(|(_, note)| note).collect(),
+        tile_notes,
+    )
 }
 
-/// Build a system prompt that includes retrieved note context.
-/// Used by send_prompt when context_mode is Semantic.
-fn build_chunk_context_prompt(chunks: &[ChunkResult]) -> String {
+/// The start of a note, or `None` when it no longer exists.
+fn read_note(store: &KnowledgeStore, id: &str) -> Option<PromptNote> {
+    let note = store.get_note(id).ok()?;
+    let text = truncate_note_context_content(&canvas_block::without_markers(&note.content), 1500);
+    Some((id.to_string(), note.title, text))
+}
+
+/// Build a system prompt from notes. Several passages of one note share its heading.
+fn build_note_context_prompt(notes: &[PromptNote]) -> String {
     let mut prompt = String::from(
         "You are a helpful knowledge assistant for the user's personal note-taking system (Grafyn). \
          Answer questions using the context from the user's notes below. \
          Reference specific notes by title when citing information. \
-         If the notes don't contain relevant information, say so honestly.\n\n",
+         If the notes don't contain relevant information, say so honestly.\n\n\
+         ## Relevant Notes\n\n",
     );
 
-    if chunks.is_empty() {
-        prompt.push_str("No relevant notes were found for this query.\n");
-        return prompt;
-    }
-
-    // Group chunks by parent note, preserving insertion order
-    let mut note_order: Vec<String> = Vec::new();
-    let mut note_map: HashMap<String, (String, Vec<&str>)> = HashMap::new();
-
-    for chunk in chunks {
-        let entry = note_map
-            .entry(chunk.parent_note_id.clone())
-            .or_insert_with(|| {
-                note_order.push(chunk.parent_note_id.clone());
-                (chunk.parent_title.clone(), Vec::new())
-            });
-        entry.1.push(&chunk.text);
-    }
-
-    prompt.push_str("## Relevant Notes\n\n");
-    for note_id in &note_order {
-        if let Some((title, texts)) = note_map.get(note_id) {
-            prompt.push_str(&format!("### {} (id: {})\n", title, note_id));
-            for text in texts {
+    let mut seen = HashSet::new();
+    for (id, title, _) in notes {
+        if seen.insert(id) {
+            prompt.push_str(&format!("### {} (id: {})\n", title, id));
+            for (_, _, text) in notes.iter().filter(|(note_id, _, _)| note_id == id) {
                 prompt.push_str(text);
                 prompt.push_str("\n\n");
             }
@@ -724,31 +519,6 @@ fn build_chunk_context_prompt(chunks: &[ChunkResult]) -> String {
     }
 
     prompt
-}
-
-fn build_note_context_prompt(notes: &[(String, String, String)]) -> String {
-    let mut prompt = String::from(
-        "You are a helpful knowledge assistant for the user's personal note-taking system (Grafyn). \
-         Answer questions using the context from the user's notes below. \
-         Reference specific notes by title when citing information. \
-         If the notes don't contain relevant information, say so honestly.\n\n",
-    );
-
-    if notes.is_empty() {
-        prompt.push_str("No relevant notes were found for this query.\n");
-    } else {
-        prompt.push_str("## Relevant Notes\n\n");
-        for (id, title, content) in notes {
-            prompt.push_str(&format!("### {} (id: {})\n{}\n\n", title, id, content));
-        }
-    }
-
-    prompt
-}
-
-/// Rough token estimate matching the chunk-index convention (words * 4/3).
-fn estimate_tokens(text: &str) -> usize {
-    text.split_whitespace().count() * 4 / 3 + 1
 }
 
 /// Render one past decision episode as a verbatim behavioral case.
@@ -799,14 +569,30 @@ struct TwinContextSelection {
     approved: Vec<TwinContextRecord>,
     candidates: Vec<TwinContextRecord>,
     action_gaps: Vec<ActionGap>,
-    notes: Vec<(String, String, String)>,
+    notes: Vec<PromptNote>,
+}
+
+impl TwinContextSelection {
+    /// Ids of everything selected, stored on the sealed prediction. Several chunks can share a note.
+    fn ids(&self) -> Vec<String> {
+        let mut ids = Vec::new();
+        ids.extend(self.cases.iter().map(|episode| episode.id.clone()));
+        ids.extend(self.constitution_items.iter().map(|item| item.id.clone()));
+        ids.extend(self.approved.iter().map(|record| record.id.clone()));
+        ids.extend(self.candidates.iter().map(|record| record.id.clone()));
+        ids.extend(self.action_gaps.iter().map(|gap| gap.id.clone()));
+        ids.extend(self.notes.iter().map(|(id, _, _)| id.clone()));
+        let mut seen = HashSet::new();
+        ids.retain(|id| seen.insert(id.clone()));
+        ids
+    }
 }
 
 /// Greedy-fill the variable twin context sections into a hard token budget,
 /// in priority order: cases > constitution > approved records > candidate
-/// records > action gaps > evidence notes. Fixed scaffolding (operating
-/// contract, identity, answer instructions, decision metadata) sits outside
-/// the budget.
+/// records > action gaps > evidence notes. Pinned notes are charged to the
+/// budget but never dropped. Fixed scaffolding (operating contract, identity,
+/// answer instructions, decision metadata) sits outside the budget.
 #[allow(clippy::too_many_arguments)]
 fn apply_twin_context_budget(
     cases: Vec<DecisionEpisode>,
@@ -814,7 +600,8 @@ fn apply_twin_context_budget(
     approved: Vec<TwinContextRecord>,
     candidates: Vec<TwinContextRecord>,
     action_gaps: Vec<ActionGap>,
-    notes: Vec<(String, String, String)>,
+    notes: Vec<PromptNote>,
+    pinned_ids: &[String],
     budget: usize,
 ) -> TwinContextSelection {
     let mut remaining = budget as isize;
@@ -849,8 +636,9 @@ fn apply_twin_context_budget(
         .collect();
     let notes = notes
         .into_iter()
-        .filter(|(_, title, content)| {
+        .filter(|(id, title, content)| {
             take_within_budget(estimate_tokens(title) + estimate_tokens(content))
+                || pinned_ids.contains(id)
         })
         .collect();
 
@@ -866,6 +654,7 @@ fn apply_twin_context_budget(
 
 /// Temperature sent on the hidden sealed-prediction call (recorded at seal).
 pub(super) const SEALED_PREDICTION_TEMPERATURE: f64 = 0.2;
+pub(super) const SEALED_PREDICTION_MAX_TOKENS: u32 = 600;
 
 /// User message for the hidden sealed-prediction call. With a configured
 /// Twin Identity the framing is immersed first person; the fallback is a
@@ -933,16 +722,14 @@ fn build_twin_prediction_user_message(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_sealed_twin_prediction(
     twin_store: Arc<RwLock<TwinStore>>,
-    openrouter: Arc<RwLock<OpenRouterService>>,
-    ollama: Arc<RwLock<OllamaService>>,
-    provider_route: ModelProviderRoute,
+    client: ModelClient,
     prediction_model: String,
     episode_id: String,
     prompt: String,
     decision: String,
     options: Vec<String>,
     stakes: Option<String>,
-    twin_context_prompt: Option<String>,
+    twin_context_prompt: Option<(String, Vec<String>)>,
     context_version: String,
     decision_metadata: Option<DecisionPromptMetadata>,
     shadow_predictions_enabled: bool,
@@ -958,26 +745,19 @@ pub(super) async fn run_sealed_twin_prediction(
             }
         };
 
-        let system_prompt = if let Some(prompt) = twin_context_prompt {
-            prompt
+        let (system_prompt, context_refs) = if let Some(context) = twin_context_prompt {
+            context
         } else {
             // Non-Twin-context decision tile: build a twin-only context on
             // the spot so predictions cover every decision, not just
             // Twin-mode ones (skipping them would bias the eval sample).
             let query = decision_context_query(&prompt, decision_metadata.as_ref());
-            let selections =
-                store
-                    .select_context_records(&prompt)
-                    .and_then(|(approved, candidates)| {
-                        let (constitution_items, action_gaps) =
-                            store.select_constitution_context(&query)?;
-                        let cases = store.select_decision_cases(
-                            &query,
-                            Some(&episode_id),
-                            MAX_TWIN_CASE_CONTEXT,
-                        )?;
-                        Ok((approved, candidates, constitution_items, action_gaps, cases))
-                    });
+            let selections = store.select_twin_context(
+                &prompt,
+                &query,
+                Some(&episode_id),
+                MAX_TWIN_CASE_CONTEXT,
+            );
             match selections {
                 Ok((approved, candidates, constitution_items, action_gaps, cases)) => {
                     let selection = apply_twin_context_budget(
@@ -987,6 +767,7 @@ pub(super) async fn run_sealed_twin_prediction(
                         candidates,
                         action_gaps,
                         Vec::new(),
+                        &[],
                         TWIN_CONTEXT_TOKEN_BUDGET,
                     );
                     let answer_mode = if has_twin_identity(&setup) {
@@ -994,7 +775,7 @@ pub(super) async fn run_sealed_twin_prediction(
                     } else {
                         TwinAnswerMode::Advisor
                     };
-                    build_twin_context_prompt(
+                    let prompt = build_twin_context_prompt(
                         &setup,
                         &selection.cases,
                         &selection.notes,
@@ -1005,7 +786,8 @@ pub(super) async fn run_sealed_twin_prediction(
                         &answer_mode,
                         &PromptType::Decision,
                         decision_metadata.as_ref(),
-                    )
+                    );
+                    (prompt, selection.ids())
                 }
                 Err(error) => {
                     log::warn!("Sealed prediction context build failed for {episode_id}: {error}");
@@ -1017,57 +799,45 @@ pub(super) async fn run_sealed_twin_prediction(
 
         let user_message =
             build_twin_prediction_user_message(&setup, &decision, &options, stakes.as_deref());
-        (system_prompt, user_message)
+        (system_prompt, context_refs, user_message)
     };
-    let (system_prompt, user_message) = built;
+    let (system_prompt, context_refs, user_message) = built;
 
     // OpenRouter gets reasoning effort "none"; Ollama has no such setting.
-    let reasoning_effort = (provider_route == ModelProviderRoute::OpenRouter).then_some("none");
-    let messages = vec![ChatMessage {
-        role: "user".to_string(),
-        content: user_message.clone(),
-    }];
-    let result = match provider_route {
-        ModelProviderRoute::Ollama => {
-            let ollama = ollama.read().await;
-            ollama
-                .chat(
-                    &prediction_model,
-                    messages,
-                    Some(&system_prompt),
-                    Some(SEALED_PREDICTION_TEMPERATURE),
-                )
-                .await
-        }
-        ModelProviderRoute::OpenRouter => {
-            let openrouter = openrouter.read().await;
-            openrouter
-                .chat(OpenRouterChatRequest {
-                    model: &prediction_model,
-                    messages,
-                    system_prompt: Some(&system_prompt),
-                    temperature: Some(SEALED_PREDICTION_TEMPERATURE),
-                    max_tokens: Some(600),
-                    reasoning_effort,
-                    web_search: false,
-                    web_search_max_results: 0,
-                })
-                .await
-        }
-    };
+    let mut reasoning_effort =
+        (client.provider == ModelProviderRoute::OpenRouter).then(|| "none".to_string());
+    let result = client
+        .complete(OpenRouterChatRequest {
+            model: &prediction_model,
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: user_message.clone(),
+            }],
+            system_prompt: Some(&system_prompt),
+            temperature: Some(SEALED_PREDICTION_TEMPERATURE),
+            max_tokens: Some(SEALED_PREDICTION_MAX_TOKENS),
+            reasoning_effort: reasoning_effort.as_deref(),
+            web_search: false,
+            web_search_max_results: 0,
+        })
+        .await;
 
     match result {
-        Ok(raw) => {
-            let draft = parse_twin_prediction(&raw, &options);
+        Ok(completion) => {
+            // The comparators must run with the effort this model accepted.
+            reasoning_effort = completion.reasoning_effort;
+            let draft = parse_twin_prediction(&completion.content, &options);
             let mut store = twin_store.write().await;
-            if let Err(error) = store.attach_twin_prediction(
+            if let Err(error) = store.attach_prediction(
                 &episode_id,
+                None,
                 draft,
                 &prediction_model,
                 &context_version,
                 Some(&user_message),
                 Some(SEALED_PREDICTION_TEMPERATURE as f32),
-                reasoning_effort,
+                reasoning_effort.as_deref(),
+                &context_refs,
             ) {
                 log::warn!("Failed to seal twin prediction for {episode_id}: {error}");
             }
@@ -1083,16 +853,14 @@ pub(super) async fn run_sealed_twin_prediction(
     if shadow_predictions_enabled {
         super::shadow_predictions::run_shadow_predictions(
             &twin_store,
-            &openrouter,
-            &ollama,
-            &provider_route,
+            &client,
             &prediction_model,
             &episode_id,
             &options,
             &context_version,
             &system_prompt,
             &user_message,
-            reasoning_effort,
+            reasoning_effort.as_deref(),
         )
         .await;
     }
@@ -1208,7 +976,7 @@ fn build_twin_context_prompt(
 
     prompt.push_str("## Approved User Records\n\n");
     if approved_records.is_empty() {
-        prompt.push_str("No endorsed or auto-promoted user records were selected.\n\n");
+        prompt.push_str("No endorsed user records were selected.\n\n");
     } else {
         for record in approved_records {
             prompt.push_str(&format_twin_record(record));
@@ -1287,13 +1055,6 @@ fn build_twin_context_prompt(
             }
             if let Some(stakes) = metadata.stakes.as_deref().filter(|value| !value.is_empty()) {
                 prompt.push_str(&format!("Stakes: {}\n", stakes));
-            }
-            if let Some(leaning) = metadata
-                .initial_leaning
-                .as_deref()
-                .filter(|value| !value.is_empty())
-            {
-                prompt.push_str(&format!("Initial leaning: {}\n", leaning));
             }
             if let Some(review_date) = metadata
                 .review_date
@@ -1454,9 +1215,6 @@ fn decision_context_query(
         if let Some(stakes) = &metadata.stakes {
             parts.push(stakes.clone());
         }
-        if let Some(leaning) = &metadata.initial_leaning {
-            parts.push(leaning.clone());
-        }
     }
     parts.join("\n")
 }
@@ -1464,106 +1222,17 @@ fn decision_context_query(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::canvas::test_support::build_tile;
-    use crate::models::canvas::{CanvasViewport, PromptTile};
-    use crate::models::note::NoteStatus;
+    use crate::commands::canvas::test_support::{build_request, build_session, build_tile};
+    use crate::commands::{commit_note_write_tests::build_test_state, commit_note_writes};
     use crate::models::twin::{ConstitutionSetup, PrimitiveDecisionAssessment};
+    use crate::services::retrieval::{RetrievalConfig, RetrievalService};
     use chrono::Utc;
-
-    fn build_session(tiles: Vec<PromptTile>) -> CanvasSession {
-        CanvasSession {
-            id: "session-1".to_string(),
-            title: "Canvas".to_string(),
-            description: None,
-            prompt_tiles: tiles,
-            debates: Vec::new(),
-            viewport: CanvasViewport::default(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            tags: Vec::new(),
-            status: "draft".to_string(),
-            pinned_note_ids: Vec::new(),
-            working_memory: crate::models::canvas::CanvasWorkingMemory::default(),
-            branch_memories: std::collections::HashMap::new(),
-        }
-    }
-
-    #[allow(dead_code)]
-    fn build_request(
-        prompt: &str,
-        parent_tile_id: &str,
-        parent_model_id: &str,
-        context_mode: ContextMode,
-    ) -> PromptRequest {
-        PromptRequest {
-            prompt: prompt.to_string(),
-            prompt_type: PromptType::Standard,
-            system_prompt: None,
-            models: vec!["openai/gpt-4".to_string()],
-            position: None,
-            context_mode,
-            twin_answer_mode: TwinAnswerMode::default(),
-            twin_context_policy: None,
-            twin_llm_provider: None,
-            decision_metadata: None,
-            parent_tile_id: Some(parent_tile_id.to_string()),
-            parent_model_id: Some(parent_model_id.to_string()),
-            parent_debate_id: None,
-            temperature: 0.7,
-            max_tokens: None,
-            web_search: false,
-            web_search_max_results: 5,
-            reasoning_effort: "none".to_string(),
-        }
-    }
 
     fn build_root_request(prompt: &str, context_mode: ContextMode) -> PromptRequest {
         PromptRequest {
-            prompt: prompt.to_string(),
-            prompt_type: PromptType::Standard,
-            system_prompt: None,
-            models: vec!["openai/gpt-4".to_string()],
-            position: None,
-            context_mode,
-            twin_answer_mode: TwinAnswerMode::default(),
-            twin_context_policy: None,
-            twin_llm_provider: None,
-            decision_metadata: None,
             parent_tile_id: None,
             parent_model_id: None,
-            parent_debate_id: None,
-            temperature: 0.7,
-            max_tokens: None,
-            web_search: false,
-            web_search_max_results: 5,
-            reasoning_effort: "none".to_string(),
-        }
-    }
-
-    fn build_retrieval_result(
-        id: &str,
-        title: &str,
-        snippet: &str,
-        score: f32,
-        reasons: &[&str],
-    ) -> RetrievalResult {
-        RetrievalResult {
-            note: crate::models::note::NoteMeta {
-                id: id.to_string(),
-                title: title.to_string(),
-                relative_path: format!("{}.md", id),
-                aliases: Vec::new(),
-                status: NoteStatus::default(),
-                tags: Vec::new(),
-                created_at: Utc::now(),
-                updated_at: Utc::now(),
-                schema_version: crate::models::note::CURRENT_NOTE_SCHEMA_VERSION,
-                migration_source: None,
-                optimizer_managed: false,
-            },
-            score,
-            snippet: snippet.to_string(),
-            relevance_reasons: reasons.iter().map(|reason| reason.to_string()).collect(),
+            ..build_request(prompt, "", "", context_mode)
         }
     }
 
@@ -1643,69 +1312,19 @@ mod tests {
     }
 
     #[test]
-    fn test_build_note_context_prompt_empty() {
-        let notes: Vec<(String, String, String)> = vec![];
+    fn test_build_note_context_prompt_groups_passages_by_note() {
+        let notes = [
+            ("note-a", "Note A", "First paragraph of A"),
+            ("note-b", "Note B", "Content of B"),
+            ("note-a", "Note A", "Second paragraph of A"),
+        ]
+        .map(|(id, title, text)| (id.to_string(), title.to_string(), text.to_string()));
         let prompt = build_note_context_prompt(&notes);
 
-        assert!(prompt.contains("No relevant notes were found"));
-    }
-
-    #[test]
-    fn test_build_chunk_context_prompt_groups_by_parent() {
-        let chunks = vec![
-            ChunkResult {
-                chunk_id: "c1".into(),
-                parent_note_id: "note-a".into(),
-                parent_title: "Note A".into(),
-                text: "First paragraph of A".into(),
-                start_char: 0,
-                end_char: 20,
-                depth_score: 1.0,
-                search_score: 5.0,
-                token_estimate: 10,
-            },
-            ChunkResult {
-                chunk_id: "c2".into(),
-                parent_note_id: "note-b".into(),
-                parent_title: "Note B".into(),
-                text: "Content of B".into(),
-                start_char: 0,
-                end_char: 12,
-                depth_score: 1.0,
-                search_score: 4.0,
-                token_estimate: 8,
-            },
-            ChunkResult {
-                chunk_id: "c3".into(),
-                parent_note_id: "note-a".into(),
-                parent_title: "Note A".into(),
-                text: "Second paragraph of A".into(),
-                start_char: 21,
-                end_char: 42,
-                depth_score: 0.5,
-                search_score: 3.5,
-                token_estimate: 10,
-            },
-        ];
-        let prompt = build_chunk_context_prompt(&chunks);
-
-        // Both chunks from Note A should be under the same heading
-        assert!(prompt.contains("### Note A (id: note-a)"));
-        assert!(prompt.contains("First paragraph of A"));
-        assert!(prompt.contains("Second paragraph of A"));
-        assert!(prompt.contains("### Note B (id: note-b)"));
-        assert!(prompt.contains("Content of B"));
-        // Note A should appear before Note B (insertion order from chunks)
-        let a_pos = prompt.find("Note A").unwrap();
-        let b_pos = prompt.find("Note B").unwrap();
-        assert!(a_pos < b_pos);
-    }
-
-    #[test]
-    fn test_build_chunk_context_prompt_empty() {
-        let chunks: Vec<ChunkResult> = vec![];
-        let prompt = build_chunk_context_prompt(&chunks);
-        assert!(prompt.contains("No relevant notes were found"));
+        assert!(prompt.ends_with(
+            "### Note A (id: note-a)\nFirst paragraph of A\n\nSecond paragraph of A\n\n\
+             ### Note B (id: note-b)\nContent of B\n\n"
+        ));
     }
 
     #[test]
@@ -1870,6 +1489,62 @@ mod tests {
         assert!(prompt.contains("Recommendation must be derived after the Constitution Check and Evidence From Grafyn sections"));
         assert!(prompt.contains("Decision: Should Grafyn build Decision Mirror first?"));
         assert!(prompt.contains("Topology layer"));
+        assert!(!prompt.contains("Initial leaning"));
+        assert_eq!(
+            decision_context_query("prompt", Some(&metadata)),
+            "prompt\nShould Grafyn build Decision Mirror first?\nDecision Mirror\nTopology layer\nProduct direction"
+        );
+    }
+
+    #[test]
+    fn initial_leaning_reaches_only_the_visible_decision_prompt() {
+        let mut request = build_root_request("prompt", ContextMode::Twin);
+        request.decision_metadata = Some(DecisionPromptMetadata {
+            initial_leaning: Some("Decision Mirror first".into()),
+            ..Default::default()
+        });
+        let twin_prompt = build_twin_context_prompt(
+            &ConstitutionSetup::default(),
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &[],
+            &TwinAnswerMode::Advisor,
+            &PromptType::Decision,
+            request.decision_metadata.as_ref(),
+        );
+        assert!(!twin_prompt.contains("Decision Mirror first"));
+        assert_eq!(visible_twin_system_prompt("twin\n", &request), "twin\n");
+
+        request.prompt_type = PromptType::Decision;
+        assert_eq!(
+            visible_twin_system_prompt("twin\n", &request),
+            "twin\nInitial leaning: Decision Mirror first\n"
+        );
+        request.system_prompt = Some("Be brief".into());
+        assert_eq!(
+            visible_twin_system_prompt("twin\n", &request),
+            "twin\nInitial leaning: Decision Mirror first\n\n\nBe brief"
+        );
+    }
+
+    #[test]
+    fn selection_ids_name_each_source_once() {
+        let note = |text: &str| ("note-1".to_string(), "Note".to_string(), text.to_string());
+        let selection = apply_twin_context_budget(
+            vec![test_decision_case("case-1", "Ship?", None, None)],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![note("first chunk"), note("second chunk")],
+            &[],
+            TWIN_CONTEXT_TOKEN_BUDGET,
+        );
+        assert_eq!(selection.notes.len(), 2);
+        assert_eq!(selection.ids(), ["case-1", "note-1"]);
     }
 
     #[test]
@@ -1906,6 +1581,7 @@ mod tests {
         assert!(prompt.contains("do not append questions unless the user's request asks for them"));
         assert!(!prompt.contains("not the user's actual view"));
         assert!(prompt.contains("Decision: Should Grafyn build Decision Mirror first?"));
+        assert!(!prompt.contains("Initial leaning"));
     }
 
     fn test_decision_case(
@@ -1979,13 +1655,15 @@ mod tests {
     }
 
     #[test]
-    fn twin_context_budget_keeps_cases_and_drops_notes_when_tight() {
+    fn twin_context_budget_keeps_cases_and_pins_and_drops_notes_when_tight() {
         let case = test_decision_case("case-1", "Ship the importer before polish?", None, None);
-        let big_note = (
-            "note-1".to_string(),
-            "Big note".to_string(),
-            "evidence ".repeat(400),
-        );
+        let big_note = |id: &str| {
+            (
+                id.to_string(),
+                "Big note".to_string(),
+                "evidence ".repeat(400),
+            )
+        };
 
         let selection = apply_twin_context_budget(
             vec![case],
@@ -1993,12 +1671,13 @@ mod tests {
             Vec::new(),
             Vec::new(),
             Vec::new(),
-            vec![big_note],
+            vec![big_note("pinned"), big_note("found")],
+            &["pinned".to_string()],
             60,
         );
 
         assert_eq!(selection.cases.len(), 1);
-        assert!(selection.notes.is_empty());
+        assert_eq!(selection.notes, [big_note("pinned")]);
     }
 
     #[test]
@@ -2095,61 +1774,77 @@ mod tests {
     }
 
     #[test]
-    fn test_should_use_retrieved_notes_accepts_relevant_matches() {
-        let results = vec![build_retrieval_result(
-            "note-1",
-            "Mirofish architecture ideas",
-            "A note about robust social media posting architecture.",
-            12.0,
-            &["keyword match"],
-        )];
+    fn retain_relevant_wants_shared_words_or_a_fair_share_of_the_best_score() {
+        let kept = |question: &str, passages: &[(f32, &str)]| -> Vec<String> {
+            let mut passages = passages
+                .iter()
+                .enumerate()
+                .map(|(id, (score, text))| (*score, (id.to_string(), String::new(), text.to_string())))
+                .collect();
+            retain_relevant(question, &mut passages);
+            passages.into_iter().map(|(_, (_, _, text))| text).collect()
+        };
+        let question = "How can I make the Mirofish social media architecture more robust?";
+        let posting = "A note about robust social media posting.";
+        let design = "Mirofish runs on two servers.";
+        let other = "How can I make more of it?";
+        let club = "The social club met twice.";
 
-        let decision = should_use_retrieved_notes(
-            "How can I make the Mirofish social media architecture more robust?",
-            &results,
-        );
+        assert_eq!(kept(question, &[(9.0, posting), (4.0, design)]), [posting, design]);
+        assert_eq!(kept(question, &[(9.0, posting), (1.0, design)]), [posting]);
+        assert_eq!(kept(question, &[(9.0, posting), (8.0, other)]), [posting]);
+        assert_eq!(kept(question, &[(4.0, design), (8.0, club)]), [design]);
+        assert!(kept(&question.to_lowercase(), &[(4.0, design)]).is_empty());
+        let three = [(4.0, design), (4.0, design), (4.0, design)];
+        assert!(kept(question, &three).is_empty());
+        assert!(kept("What about it?", &[(4.0, "What about it?")]).is_empty());
+    }
 
-        assert_eq!(decision, RetrievalDecisionReason::UseRetrievedNotes);
+    /// Each question goes through the real search, among all notes of its language.
+    #[test]
+    fn cjk_questions_keep_their_note_and_few_others() {
+        let mut missing = Vec::new();
+        let mut extra = Vec::new();
+        for case in crate::services::words::tests::CJK_CASES {
+            let dir = tempfile::tempdir().unwrap();
+            let mut search = crate::services::search::SearchService::new(dir.path().to_path_buf()).unwrap();
+            let notes: Vec<_> = case
+                .notes()
+                .map(|(title, text)| crate::models::note::Note {
+                    id: title.to_string(),
+                    title: title.to_string(),
+                    content: text.to_string(),
+                    ..Default::default()
+                })
+                .collect();
+            search.reindex_all(&notes).unwrap();
+            for (question, title, _) in case.related {
+                let mut passages: Vec<(f32, PromptNote)> = search
+                    .search(question, 20)
+                    .unwrap()
+                    .into_iter()
+                    .map(|hit| {
+                        let note = notes.iter().find(|note| note.id == hit.note.id).unwrap();
+                        (hit.score, (note.id.clone(), note.title.clone(), note.content.clone()))
+                    })
+                    .collect();
+                retain_relevant(question, &mut passages);
+                let (right, others): (Vec<_>, Vec<_>) =
+                    passages.into_iter().map(|(_, note)| note.0).partition(|id| id == title);
+                if right.is_empty() {
+                    missing.push(*question);
+                }
+                extra.extend(others.into_iter().map(|other| format!("{question} {other}")));
+            }
+        }
+        // "Toothache" and "dentist" share one character, not a word.
+        assert_eq!(missing, ["牙疼怎么处理？"], "{extra:#?}");
+        // One note too many costs little, but most of the 100 questions should bring none.
+        assert!(extra.len() <= 74, "{extra:#?}");
     }
 
     #[test]
-    fn test_should_use_retrieved_notes_rejects_off_topic_matches() {
-        let results = vec![build_retrieval_result(
-            "note-1",
-            "Claude skills overview",
-            "General AI skills and coding workflow tips.",
-            72.0,
-            &["keyword match", "hub (5 backlinks)"],
-        )];
-
-        let decision = should_use_retrieved_notes(
-            "How can I make the Mirofish social media architecture more robust?",
-            &results,
-        );
-
-        assert_eq!(decision, RetrievalDecisionReason::NoLexicalOverlap);
-    }
-
-    #[test]
-    fn test_should_use_retrieved_notes_rejects_graph_only_results() {
-        let results = vec![build_retrieval_result(
-            "note-1",
-            "Mirofish architecture",
-            "A note about robust social media posting architecture.",
-            20.0,
-            &["graph neighbor (1 hop)", "hub (4 backlinks)"],
-        )];
-
-        let decision = should_use_retrieved_notes(
-            "How can I make the Mirofish social media architecture more robust?",
-            &results,
-        );
-
-        assert_eq!(decision, RetrievalDecisionReason::NoKeywordMatch);
-    }
-
-    #[test]
-    fn twin_prefix_uses_parent_branch_memory_not_session_working_memory() {
+    fn twin_prefix_uses_parent_branch_memory() {
         let mut session = build_session(vec![build_tile(
             "tile-1",
             "Root prompt",
@@ -2158,7 +1853,6 @@ mod tests {
             None,
             None,
         )]);
-        session.working_memory = crate::models::canvas::CanvasWorkingMemory::default();
         session.branch_memories.insert(
             "tile-1::openai/gpt-4".to_string(),
             crate::models::canvas::CanvasWorkingMemory {
@@ -2199,5 +1893,466 @@ mod tests {
         assert_eq!(compact_token_threshold(&settings), 150_000);
         settings.canvas_compact_token_threshold = 32_000;
         assert_eq!(compact_token_threshold(&settings), 32_000);
+    }
+
+    async fn add_notes(state: &AppState, notes: &[(&str, &str)]) -> Vec<String> {
+        let mut ids = Vec::new();
+        for (title, content) in notes {
+            let create = serde_json::json!({ "title": title, "content": content });
+            let create = serde_json::from_value(create).unwrap();
+            ids.push(
+                state
+                    .knowledge_store
+                    .write()
+                    .await
+                    .create_note(create)
+                    .unwrap()
+                    .id,
+            );
+        }
+        commit_note_writes(state, &ids, "test").await;
+        ids
+    }
+
+    fn note_request(prompt: &str, context_mode: ContextMode) -> PromptRequest {
+        PromptRequest {
+            twin_answer_mode: TwinAnswerMode::Advisor,
+            ..build_root_request(prompt, context_mode)
+        }
+    }
+
+    async fn resolve(
+        state: &AppState,
+        pinned: &[String],
+        request: &PromptRequest,
+    ) -> ResolvedPromptContext {
+        let mut session = build_session(Vec::new());
+        session.pinned_note_ids = pinned.to_vec();
+        resolve_prompt_context(state, &mut session, request, None)
+            .await
+            .unwrap()
+    }
+
+    /// Ids of the notes in the prompt, checked against the notes shown on the tile.
+    fn note_ids(context: &ResolvedPromptContext) -> Vec<String> {
+        let mut in_prompt = Vec::new();
+        for line in context.system_prompt.as_deref().unwrap_or_default().lines() {
+            let heading = line
+                .strip_prefix("### ")
+                .and_then(|line| line.strip_suffix(')'));
+            if let Some((_, id)) = heading.and_then(|heading| heading.rsplit_once("(id: ")) {
+                if !in_prompt.iter().any(|seen| seen == id) {
+                    in_prompt.push(id.to_string());
+                }
+            }
+        }
+        let on_tile: Vec<String> = context.context_notes.iter().map(|n| n.id.clone()).collect();
+        assert_eq!(
+            on_tile, in_prompt,
+            "the tile must list the notes the model was sent"
+        );
+        in_prompt
+    }
+
+    #[tokio::test]
+    async fn a_pinned_note_is_sent_next_to_the_notes_that_match() {
+        let (state, _vault, _data) = build_test_state();
+        // Enough other notes that the matching one scores well.
+        let mut notes = vec![
+            ("House rules", "Always answer in haiku."),
+            ("Vendors", "The supplier contract renewal is in May."),
+        ];
+        notes.extend(["Ash", "Birch", "Cedar", "Elm", "Fir", "Oak"].map(|tree| (tree, "A tree.")));
+        let ids = add_notes(&state, &notes).await;
+
+        for chunks in [true, false] {
+            set_chunk_retrieval(&state, chunks).await;
+            for mode in [ContextMode::KnowledgeSearch, ContextMode::Twin] {
+                let request = note_request("When is the supplier contract renewal?", mode);
+                let context = resolve(&state, &ids[..1], &request).await;
+
+                assert_eq!(note_ids(&context), ids[..2]);
+                let prompt = context.system_prompt.unwrap();
+                assert!(prompt.contains("Always answer in haiku."));
+                assert!(prompt.contains("The supplier contract renewal is in May."));
+                assert!(context.context_notes[0].pinned && !context.context_notes[1].pinned);
+            }
+        }
+    }
+
+    async fn set_chunk_retrieval(state: &AppState, enabled: bool) {
+        let config = RetrievalConfig {
+            chunk_retrieval_enabled: enabled,
+            ..Default::default()
+        };
+        let data = tempfile::tempdir().unwrap();
+        let config = serde_json::to_string(&config).unwrap();
+        std::fs::write(data.path().join("retrieval_config.json"), config).unwrap();
+        *state.retrieval_service.write().await = RetrievalService::new(data.path().to_path_buf());
+    }
+
+    const THREE_NOTES: &[(&str, &str)] = &[
+        (
+            "Tuesday",
+            "Lunch was late and the train was full, so we walked back along the river and talked \
+             about the summer.\n\nI decided the supplier contract renewal should wait until the \
+             audit is done.",
+        ),
+        (
+            "Bread",
+            "I should have let the dough rest because it did not rise.",
+        ),
+        (
+            "Running",
+            "What did I learn about pace? Start slower than I think.",
+        ),
+    ];
+
+    #[tokio::test]
+    async fn a_question_gets_the_paragraph_that_answers_it_from_a_small_vault() {
+        let (state, _vault, _data) = build_test_state();
+        let ids = add_notes(&state, THREE_NOTES).await;
+
+        for question in [
+            "What did I conclude about the supplier contract renewal?",
+            "What are my notes about the audit?",
+        ] {
+            for chunks in [true, false] {
+                set_chunk_retrieval(&state, chunks).await;
+                let request = note_request(question, ContextMode::KnowledgeSearch);
+                let context = resolve(&state, &[], &request).await;
+
+                assert_eq!(note_ids(&context), ids[..1], "{question} chunks={chunks}");
+                assert!(context
+                    .system_prompt
+                    .unwrap()
+                    .contains("wait until the audit is done"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unrelated_question_gets_no_notes() {
+        let (state, _vault, _data) = build_test_state();
+        add_notes(&state, THREE_NOTES).await;
+
+        for chunks in [true, false] {
+            set_chunk_retrieval(&state, chunks).await;
+            let question = "What should I think about because I did not sleep?";
+            let request = note_request(question, ContextMode::KnowledgeSearch);
+            let context = resolve(&state, &[], &request).await;
+
+            assert!(note_ids(&context).is_empty());
+            assert_eq!(context.system_prompt, None);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_question_gets_the_notes_that_answer_it_and_no_others() {
+        type Note = (&'static str, &'static str);
+        const FLAT: Note = ("Flat", "The rent is 900 euros per month.");
+        const BILLS: Note = ("Bills", "We pay the rent from the joint account.");
+        const NAMES: &[Note] = &[
+            ("Northwind interview notes", "The office is close to home."),
+            ("Salary talk", "If Northwind makes an offer, wait a day."),
+            ("1:1 with Priya", "The release slipped by a week."),
+            ("Conflict with Tom", "We argued about the deadline."),
+        ];
+        const STARTS: &[Note] = &[
+            ("Board meeting", "Budget was cut. Nobody liked the smaller budget."),
+            ("Flatbread", "Water, flour and salt. Add water slowly."),
+            ("Journal", "- Energy was low in winter. No energy to cook."),
+            ("Garage", "The old Volvo needs a new belt."),
+            ("Physio", "Saw Dr. Miller today. Rest and ice for two weeks."),
+            ("Presents", "Priya loves ceramics and hates wine."),
+        ];
+        const OTHERS: &[Note] = &[
+            ("Garden log", "My watering history is patchy, so the ferns died."),
+            ("Snakes", "Saw a python at the zoo. It was asleep under a lamp."),
+            ("Sourdough", "To explain the difference in rise: the flour was cold."),
+            ("Payroll", "For example, March was paid late."),
+            ("Car", "Bought new in 2016."),
+            ("Repairs", "Montgomery said the roof needs new tiles before winter."),
+            ("Swimming", "We did ten lengths. I know Ana will tell me it was cold."),
+        ];
+        let cases: &[(&[Note], &str, &[&str])] = &[
+            (&[FLAT, BILLS], "How much rent do we pay?", &["Bills", "Flat"]),
+            (&[FLAT], "How much rent do we pay?", &["Flat"]),
+            (&[], "How old is the car?", &["Car"]),
+            (&[], "Summarize the history of the Roman empire", &[]),
+            (&[], "Write python code to reverse a string", &[]),
+            (&[], "Please explain the difference between TCP and UDP", &[]),
+            (&[], "Give me an example of a haiku about volcanoes", &[]),
+            (&[], "Tell me what I know about Berlin", &[]),
+            (&[], "What did Montgomery say about the roof?", &["Repairs"]),
+            (
+                NAMES,
+                "Is Northwind a good fit for me?",
+                &["Northwind interview notes", "Salary talk"],
+            ),
+            (NAMES, "What should I ask Priya tomorrow?", &["1:1 with Priya"]),
+            (NAMES, "How do I resolve the disagreement with Tom?", &["Conflict with Tom"]),
+            (NAMES, "Write Python code that reverses a string", &[]),
+            (NAMES, "How cold does winter get in Siberia?", &[]),
+            (NAMES, "Should Bob push the release to Friday?", &[]),
+            // The first word of a sentence always has a capital, so a word that the notes also
+            // write small is no name there.
+            (STARTS, "Budget airlines in Asia?", &[]),
+            (STARTS, "Water boils at what temperature?", &[]),
+            (STARTS, "Energy drinks: are they bad?", &[]),
+            (STARTS, "Volvo or Saab, which lasts longer?", &["Garage"]),
+            (STARTS, "What did Dr. Miller recommend for my back pain?", &["Physio"]),
+            (STARTS, "Priya gift ideas for Christmas?", &["Presents"]),
+        ];
+        let fillers: Vec<String> = (0..60).map(|index| format!("Walk {index}")).collect();
+
+        for filler_count in [0, fillers.len()] {
+            for same_vault in cases.chunk_by(|a, b| a.0 == b.0) {
+                let (state, _vault, _data) = build_test_state();
+                let mut notes = [same_vault[0].0, OTHERS].concat();
+                let filler = "A walk by the river with the dog, and we did not get wet.";
+                notes.extend(fillers[..filler_count].iter().map(|t| (t.as_str(), filler)));
+                add_notes(&state, &notes).await;
+
+                for chunks in [true, false] {
+                    set_chunk_retrieval(&state, chunks).await;
+                    for (_, question, expected) in same_vault {
+                        let request = note_request(question, ContextMode::KnowledgeSearch);
+                        let context = resolve(&state, &[], &request).await;
+                        let mut sent: Vec<&str> = context
+                            .context_notes
+                            .iter()
+                            .map(|note| note.title.as_str())
+                            .collect();
+                        sent.sort_unstable();
+                        assert_eq!(
+                            &sent, expected,
+                            "{question} fillers={filler_count} chunks={chunks}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_note_deleted_by_another_process_is_not_sent() {
+        let (state, _vault, _data) = build_test_state();
+        let ids = add_notes(&state, THREE_NOTES).await;
+        // Only the file goes: the chunk index still has the note.
+        state
+            .knowledge_store
+            .write()
+            .await
+            .delete_note(&ids[0])
+            .unwrap();
+
+        let question = "What did I conclude about the supplier contract renewal?";
+        let request = note_request(question, ContextMode::KnowledgeSearch);
+        assert!(note_ids(&resolve(&state, &[], &request).await).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pinned_note_keeps_its_opening_when_a_later_part_matches() {
+        let (state, _vault, _data) = build_test_state();
+        let filler = "The kitchen is cleaned on Fridays and the bins go out at night. ".repeat(40);
+        let reef = "Coral reefs shelter tropical fish between their branches. ".repeat(12);
+        let rules = format!("Always answer in haiku.\n\n{filler}\n\n{reef}");
+        let notes = [("House rules", rules.as_str()), ("Tea", "Steep for three minutes.")];
+        let ids = add_notes(&state, &notes).await;
+
+        for mode in [ContextMode::KnowledgeSearch, ContextMode::Twin] {
+            for (question, pinned, reef_sent) in [
+                ("Say hello", &ids[..1], false),
+                ("Where do coral reefs shelter tropical fish?", &ids[..1], true),
+                ("Where do coral reefs shelter tropical fish?", &ids[..], true),
+            ] {
+                let context = resolve(&state, pinned, &note_request(question, mode.clone())).await;
+                assert_eq!(note_ids(&context), pinned);
+                let prompt = context.system_prompt.unwrap();
+                assert_eq!(prompt.matches("Always answer in haiku.").count(), 1);
+                assert_eq!(prompt.contains("Coral reefs shelter"), reef_sent, "{question}");
+                assert_eq!(prompt.contains("Steep for three"), pinned.len() == 2);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn many_pinned_notes_are_shortened_to_one_cap_and_none_is_dropped() {
+        let (state, _vault, _data) = build_test_state();
+        let long = "The kitchen is cleaned on Fridays and the bins go out. ".repeat(40);
+        let titles: Vec<String> = (0..60).map(|index| format!("Pin {index}")).collect();
+        let mut notes: Vec<(&str, &str)> = titles.iter().map(|t| (t.as_str(), &*long)).collect();
+        notes.push(("Short", "Always answer in haiku."));
+        let ids = add_notes(&state, &notes).await;
+
+        for mode in [ContextMode::KnowledgeSearch, ContextMode::Twin] {
+            let context = resolve(&state, &ids, &note_request("Say hello", mode)).await;
+            assert_eq!(note_ids(&context), ids);
+            let prompt = context.system_prompt.unwrap();
+            assert!(prompt.contains("Always answer in haiku."));
+            assert_eq!(prompt.matches(")\nThe kitchen is cleaned").count(), 60);
+            // The cap, plus the headings and the fixed instructions around the notes.
+            let tokens = estimate_tokens(&prompt);
+            assert!((4000..7500).contains(&tokens), "{tokens}");
+        }
+    }
+
+    #[tokio::test]
+    async fn many_long_pins_do_not_cut_off_the_passage_that_answers() {
+        let (state, _vault, _data) = build_test_state();
+        let filler = "The kitchen is cleaned on Fridays and the bins go out at night. ".repeat(40);
+        let reef = "Coral reefs shelter tropical fish between their branches. ".repeat(12);
+        let answer = format!("House rules apply.\n\n{filler}\n\n{reef}");
+        let titles: Vec<String> = (0..12).map(|index| format!("Pin {index}")).collect();
+        let mut notes = vec![("House", answer.as_str())];
+        notes.extend(titles.iter().map(|title| (title.as_str(), filler.as_str())));
+        let ids = add_notes(&state, &notes).await;
+
+        for mode in [ContextMode::KnowledgeSearch, ContextMode::Twin] {
+            let request = note_request("Where do coral reefs shelter tropical fish?", mode);
+            let context = resolve(&state, &ids, &request).await;
+            assert_eq!(note_ids(&context), ids);
+            let prompt = context.system_prompt.unwrap();
+            assert_eq!(prompt.matches("House rules apply.").count(), 1);
+            assert!(prompt.contains("Coral reefs shelter tropical fish"));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_sealed_prompt_has_no_leaning_from_the_request_or_the_branch_memory() {
+        let (state, _vault, _data) = build_test_state();
+        let mut session = build_session(vec![build_tile(
+            "tile-1",
+            "Which city?",
+            "openai/gpt-4",
+            &"word ".repeat(40_000),
+            None,
+            None,
+        )]);
+        session.branch_memories.insert(
+            "tile-1::openai/gpt-4".to_string(),
+            crate::models::canvas::CanvasWorkingMemory {
+                goal: "The user is leaning towards Lisbon".to_string(),
+                ..Default::default()
+            },
+        );
+        let mut request =
+            build_request("Oslo or Lisbon?", "tile-1", "openai/gpt-4", ContextMode::Twin);
+        request.twin_answer_mode = TwinAnswerMode::Advisor;
+        request.prompt_type = PromptType::Decision;
+        request.decision_metadata = Some(DecisionPromptMetadata {
+            initial_leaning: Some("Lisbon for the weather".into()),
+            ..Default::default()
+        });
+
+        let context = resolve_prompt_context(&state, &mut session, &request, None)
+            .await
+            .unwrap();
+
+        let visible = context.system_prompt.unwrap();
+        assert!(visible.contains("The user is leaning towards Lisbon"));
+        assert!(visible.contains("Initial leaning: Lisbon for the weather"));
+        let (sealed, _) = context.twin_context_prompt.unwrap();
+        assert!(sealed.contains("## Twin Operating Contract"));
+        assert!(!sealed.contains("Lisbon"), "{sealed}");
+    }
+
+    #[tokio::test]
+    async fn the_twin_budget_cuts_found_notes_before_pins_and_the_tile_shows_the_cut() {
+        let (state, _vault, _data) = build_test_state();
+        let rules = "Speak plainly to me. ".repeat(60);
+        let clauses = "The supplier contract renewal has a clause. ".repeat(35);
+        let titles: Vec<String> = (0..12).map(|index| format!("Vendor {index}")).collect();
+        let mut notes = vec![("House rules", rules.as_str())];
+        notes.extend(
+            titles
+                .iter()
+                .map(|title| (title.as_str(), clauses.as_str())),
+        );
+        let trees = ["Ash", "Birch", "Cedar", "Elm", "Fir", "Oak"].repeat(4);
+        let trees: Vec<String> = trees
+            .iter()
+            .enumerate()
+            .map(|(index, tree)| format!("{tree} {index}"))
+            .collect();
+        notes.extend(trees.iter().map(|title| (title.as_str(), "A tree.")));
+        let ids = add_notes(&state, &notes).await;
+        {
+            let mut twin = state.twin_store.write().await;
+            for index in 0..4 {
+                decide(
+                    &mut twin,
+                    &format!("decision-{index}"),
+                    &"Because it was fair. ".repeat(35),
+                );
+            }
+        }
+
+        let request = note_request(
+            "What about the supplier contract renewal?",
+            ContextMode::Twin,
+        );
+        let context = resolve(&state, &ids[..1], &request).await;
+
+        let sent = note_ids(&context);
+        assert_eq!(sent[0], ids[0]);
+        assert!(
+            (2..13).contains(&sent.len()),
+            "some notes fit, some are cut: {}",
+            sent.len()
+        );
+        assert!(context
+            .system_prompt
+            .unwrap()
+            .contains("Speak plainly to me."));
+    }
+
+    fn decide(twin: &mut TwinStore, id: &str, lesson: &str) {
+        twin.record_decision_episode(crate::models::twin::DecisionEpisodeCreate {
+            id: id.to_string(),
+            session_id: "session-1".to_string(),
+            tile_id: format!("tile-{id}"),
+            decision: "Which supplier city?".to_string(),
+            options: vec!["Oslo".to_string(), "Lisbon".to_string()],
+            stakes: None,
+            initial_leaning: Some("Oslo".to_string()),
+            review_date: None,
+            primitive_assessment: PrimitiveDecisionAssessment::default(),
+            context_version: None,
+            repeat_of: None,
+        })
+        .unwrap();
+        twin.update_decision_outcome(
+            id,
+            crate::models::twin::DecisionOutcomeUpdate {
+                chosen_option: Some("Lisbon".to_string()),
+                lesson: Some(lesson.to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn answering_a_decided_decision_again_does_not_show_what_was_chosen() {
+        let (state, _vault, _data) = build_test_state();
+        {
+            let mut twin = state.twin_store.write().await;
+            decide(&mut twin, "decision-1", "Rent mattered most.");
+            twin.run_constitution_inference().unwrap();
+        }
+        let mut request = note_request("Which city, Oslo or Lisbon?", ContextMode::Twin);
+        request.prompt_type = PromptType::Decision;
+
+        request.decision_episode_id = Some("decision-2".to_string());
+        let other = resolve(&state, &[], &request).await;
+        let shown = other.system_prompt.unwrap();
+        assert!(shown.contains("- Chose: Lisbon") && shown.contains("Chosen option: Lisbon"));
+
+        request.decision_episode_id = Some("decision-1".to_string());
+        let own = resolve(&state, &[], &request).await;
+        assert!(own.decision_case_ids.is_empty());
+        assert!(!own.system_prompt.unwrap().contains("Lisbon"));
     }
 }

@@ -5,7 +5,6 @@ use crate::models::link_discovery::{
 use crate::models::note::{
     ApplyLinksRequest, ApplyLinksResponse, NoteUpdate, RelationType, ZettelLinkCandidate,
 };
-use crate::services::link_discovery::discover_for_note;
 use crate::AppState;
 use std::collections::{HashMap, HashSet};
 use tauri::State;
@@ -21,14 +20,14 @@ fn reverse_link_type(link_type: &str) -> String {
 
 /// Add a wikilink to a note's content in the appropriate section.
 /// Returns the new content if a link was added, or None if it already exists.
-fn add_wikilink_to_content(content: &str, target_title: &str, link_type: &str) -> Option<String> {
+fn add_wikilink_to_content(content: &str, target: &str, link_type: &str) -> Option<String> {
     // Check if link already exists
-    let link_marker = format!("[[{}]]", target_title);
+    let link_marker = format!("[[{}]]", target);
     if content.contains(&link_marker) {
         return None;
     }
 
-    let link_line = format!("- [[{}]] ({})", target_title, link_type);
+    let link_line = format!("- [[{}]] ({})", target, link_type);
 
     // Strategy: find existing section, or insert before ## Sources, or append
     let lines: Vec<&str> = content.lines().collect();
@@ -41,20 +40,7 @@ fn add_wikilink_to_content(content: &str, target_title: &str, link_type: &str) -
     let sources_idx = lines.iter().position(|l| l.trim() == "## Sources");
 
     if let Some(idx) = related_idx.or(see_also_idx) {
-        // Insert after the section header (and any existing list items)
-        for (i, line) in lines.iter().enumerate() {
-            result_lines.push(line.to_string());
-            if i == idx {
-                // Skip past existing list items under this heading
-                let mut insert_pos = i + 1;
-                while insert_pos < lines.len() && lines[insert_pos].starts_with("- ") {
-                    insert_pos += 1;
-                }
-                // We'll insert when we reach insert_pos
-            }
-        }
-        // Re-do: simpler approach — find end of list under the heading
-        result_lines.clear();
+        // Insert after the section header and any existing list items
         let mut insert_after = idx;
         for (j, line) in lines.iter().enumerate().skip(idx + 1) {
             if line.starts_with("- ") || line.trim().is_empty() {
@@ -110,35 +96,6 @@ fn deduplicate_links(links: Vec<ZettelLinkCandidate>) -> Vec<ZettelLinkCandidate
 
 // ── Tauri commands ───────────────────────────────────────────────────────
 
-#[cfg(test)]
-mod tests {
-    use crate::services::link_discovery::DiscoverMode;
-
-    #[test]
-    fn parses_discover_modes() {
-        assert_eq!(DiscoverMode::parse(None), DiscoverMode::Llm);
-        assert_eq!(DiscoverMode::parse(Some("suggested")), DiscoverMode::Llm);
-        assert_eq!(DiscoverMode::parse(Some("llm")), DiscoverMode::Llm);
-        assert_eq!(
-            DiscoverMode::parse(Some("algorithm")),
-            DiscoverMode::Algorithm
-        );
-        assert_eq!(DiscoverMode::parse(Some("manual")), DiscoverMode::Manual);
-    }
-
-    #[test]
-    fn unknown_modes_default_to_llm() {
-        assert_eq!(DiscoverMode::parse(Some("unexpected")), DiscoverMode::Llm);
-    }
-
-    #[test]
-    fn include_llm_only_for_llm_mode() {
-        assert!(DiscoverMode::Llm.include_llm());
-        assert!(!DiscoverMode::Algorithm.include_llm());
-        assert!(!DiscoverMode::Manual.include_llm());
-    }
-}
-
 /// Apply discovered links to a note (creates bidirectional wikilinks)
 #[tauri::command]
 pub async fn apply_links(
@@ -146,61 +103,45 @@ pub async fn apply_links(
     #[allow(non_snake_case)] noteId: String,
     request: ApplyLinksRequest,
 ) -> Result<ApplyLinksResponse, String> {
-    let requested_candidates = if !request.candidates.is_empty() {
-        deduplicate_links(request.candidates.clone())
-    } else {
-        // Backward-compatibility path for older callers that only send IDs.
-        let response = discover_for_note(
-            state.inner(),
-            &noteId,
-            crate::services::link_discovery::DiscoverMode::Llm,
-            20,
-            true,
-        )
-        .await?;
-        let candidates = deduplicate_links(
-            response
-                .links
-                .into_iter()
-                .chain(response.exploratory_links)
-                .collect(),
-        );
+    apply(state.inner(), noteId, request).await
+}
 
-        let requested: HashSet<String> = request.link_ids.iter().cloned().collect();
-        candidates
-            .into_iter()
-            .filter(|c| requested.contains(&c.target_id))
-            .collect()
-    };
+async fn apply(
+    state: &AppState,
+    note_id: String,
+    request: ApplyLinksRequest,
+) -> Result<ApplyLinksResponse, String> {
+    let requested_candidates = deduplicate_links(request.candidates);
     let links_attempted = requested_candidates.len();
 
     let mut links_created = 0;
     let mut dirty_note_ids: HashSet<String> = HashSet::new();
+    let notes = state.knowledge_store.read().await.cached_full_notes();
 
     for candidate in &requested_candidates {
-        let (target_title, target_content) = {
+        let (target_link, target_content) = {
             let store = state.knowledge_store.read().await;
             let target = match store.get_note(&candidate.target_id) {
                 Ok(t) => t,
                 Err(_) => continue,
             };
-            (target.title.clone(), target.content.clone())
+            (target.link_target(&notes).to_string(), target.content)
         };
         let mut target_updated = false;
 
         // Add forward link (source → target)
         let source_updated = {
             let store = state.knowledge_store.read().await;
-            let source = store.get_note(&noteId).map_err(|e| e.to_string())?;
+            let source = store.get_note(&note_id).map_err(|e| e.to_string())?;
 
             if let Some(new_content) =
-                add_wikilink_to_content(&source.content, &target_title, &candidate.link_type)
+                add_wikilink_to_content(&source.content, &target_link, &candidate.link_type)
             {
                 drop(store);
                 let mut store = state.knowledge_store.write().await;
                 store
                     .update_note(
-                        &noteId,
+                        &note_id,
                         NoteUpdate {
                             content: Some(new_content),
                             ..Default::default()
@@ -215,17 +156,17 @@ pub async fn apply_links(
 
         // Add reverse link (target → source)
         let reverse_type = reverse_link_type(&candidate.link_type);
-        let source_title = {
+        let source_link = {
             let store = state.knowledge_store.read().await;
             store
-                .get_note(&noteId)
-                .map(|n| n.title.clone())
+                .get_note(&note_id)
+                .map(|n| n.link_target(&notes).to_string())
                 .unwrap_or_default()
         };
 
         {
             if let Some(new_content) =
-                add_wikilink_to_content(&target_content, &source_title, &reverse_type)
+                add_wikilink_to_content(&target_content, &source_link, &reverse_type)
             {
                 let mut store = state.knowledge_store.write().await;
                 target_updated = store
@@ -242,7 +183,7 @@ pub async fn apply_links(
 
         if source_updated {
             links_created += 1;
-            dirty_note_ids.insert(noteId.clone());
+            dirty_note_ids.insert(note_id.clone());
         }
         if target_updated {
             dirty_note_ids.insert(candidate.target_id.clone());
@@ -251,11 +192,11 @@ pub async fn apply_links(
 
     if !dirty_note_ids.is_empty() {
         let dirty_ids: Vec<String> = dirty_note_ids.iter().cloned().collect();
-        commit_note_writes(state.inner(), &dirty_ids, "links_applied").await?;
+        commit_note_writes(state, &dirty_ids, "links_applied").await;
     }
 
     Ok(ApplyLinksResponse {
-        note_id: noteId,
+        note_id,
         links_created,
         links_attempted,
     })
@@ -272,7 +213,7 @@ pub async fn list_link_suggestion_queue(
     Ok(discovery.list_queue_entries(status.as_deref(), limit.unwrap_or(25)))
 }
 
-/// Dismiss a cached suggestion so it does not reappear until the note changes again.
+/// Dismiss a cached suggestion so it is never suggested for this note again.
 #[tauri::command]
 pub async fn dismiss_link_suggestion(
     state: State<'_, AppState>,
@@ -291,4 +232,50 @@ pub async fn get_link_discovery_status(
     let settings = state.settings_service.read().await;
     let discovery = state.link_discovery.read().await;
     Ok(discovery.status(settings.get()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::commit_note_write_tests::build_test_state;
+    use crate::models::note::NoteCreate;
+
+    #[tokio::test]
+    async fn accepted_links_reach_notes_whose_title_a_wikilink_cannot_hold() {
+        let (state, vault, _data) = build_test_state();
+        // An outside file, whose id is not its path: `outside-md`.
+        std::fs::write(vault.path().join("Outside.md"), "# Log [draft]\n\nBody").unwrap();
+        let mut ids = Vec::new();
+        {
+            let mut store = state.knowledge_store.write().await;
+            store.refresh_cache();
+            ids.extend(store.cached_full_notes().into_iter().map(|note| note.id));
+            for title in ["Plan [draft]", "A | B", "A", "Twin", "Twin", "Source [x]"] {
+                let create: NoteCreate =
+                    serde_json::from_value(serde_json::json!({"title": title, "content": "Body"}))
+                        .unwrap();
+                ids.push(store.create_note(create).unwrap().id);
+            }
+        }
+        let source = ids.pop().unwrap();
+        for target_id in &ids {
+            let link = serde_json::json!({
+                "target_id": target_id, "target_title": "", "link_type": "supports",
+                "confidence": 1.0, "reason": ""
+            });
+            let request = || {
+                serde_json::from_value(serde_json::json!({"candidates": [link.clone()]})).unwrap()
+            };
+            let first = apply(&state, source.clone(), request()).await.unwrap();
+            assert_eq!(first.links_created, 1, "{target_id}");
+            let second = apply(&state, source.clone(), request()).await.unwrap();
+            assert_eq!(second.links_created, 0, "{target_id}");
+
+            let graph = state.graph_index.read().await;
+            let reaches =
+                |from: &str, to: &str| graph.get_outgoing(from).iter().any(|n| n.id == to);
+            assert!(reaches(&source, target_id), "to {target_id}");
+            assert!(reaches(target_id, &source), "from {target_id}");
+        }
+    }
 }

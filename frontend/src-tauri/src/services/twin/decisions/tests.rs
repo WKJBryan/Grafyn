@@ -1,9 +1,11 @@
-use super::prediction::extract_json_slice;
 use super::*;
+use crate::models::twin::{ConstitutionReviewRequest, MemoryDigestAction};
+use crate::services::debate::extract_json_object;
+use std::collections::HashSet;
 use tempfile::tempdir;
 
 #[test]
-fn decision_episode_and_reflection_card_persist_with_scores() {
+fn decision_episode_and_reflection_card_persist() {
     let temp_dir = tempdir().expect("temp dir should be created");
     let mut store = TwinStore::new(temp_dir.path().to_path_buf());
 
@@ -59,17 +61,7 @@ fn decision_episode_and_reflection_card_persist_with_scores() {
         .expect("reflection card should persist");
 
     assert_eq!(card.decision_episode_id, "decision-1");
-    assert!(card.scores.unsupported_claim_count > 0);
-    assert!(card.scores.overall_score <= 1.0);
     assert_eq!(card.evidence_packet.selected_sources.len(), 0);
-    assert_eq!(
-        card.evidence_packet
-            .config_snapshot
-            .as_ref()
-            .expect("config snapshot should persist")
-            .preset,
-        DecisionMirrorPreset::Balanced
-    );
     store
         .append_trace_event(
             &episode.session_id,
@@ -102,54 +94,54 @@ fn decision_episode_and_reflection_card_persist_with_scores() {
         .expect("episodes should list");
     assert_eq!(episodes.len(), 1);
 
-    let legacy_card: ReflectionCard = serde_json::from_str(
-        r#"{
-                "id": "legacy-card",
-                "decision_episode_id": "decision-1",
-                "session_id": "session-1",
-                "tile_id": "tile-1",
-                "model_id": "openai/gpt-4",
-                "content": "legacy reflection",
-                "scores": { "overall_score": 0.5 },
-                "created_at": "2026-05-08T00:00:00Z"
-            }"#,
-    )
-    .expect("legacy reflection cards should deserialize");
-    assert!(legacy_card.evidence_packet.config_snapshot.is_none());
-}
-
-#[test]
-fn decision_mirror_config_presets_persist() {
-    let temp_dir = tempdir().expect("temp dir should be created");
-    let store = TwinStore::new(temp_dir.path().to_path_buf());
-
-    let default_config = store
-        .get_decision_mirror_config()
-        .expect("default config should load");
-    assert_eq!(default_config.preset, DecisionMirrorPreset::Balanced);
-
-    let updated = store
-        .update_decision_mirror_config(DecisionMirrorConfigUpdate {
-            preset: Some(DecisionMirrorPreset::EvidenceStrict),
-            weights: None,
-            advanced_enabled: Some(true),
-        })
-        .expect("config should update");
-    assert_eq!(updated.preset, DecisionMirrorPreset::EvidenceStrict);
-    assert!(
-        updated.weights.evidence_grounding_weight
-            > default_config.weights.evidence_grounding_weight
-    );
-
-    let persisted = store
-        .get_decision_mirror_config()
-        .expect("persisted config should load");
-    assert_eq!(persisted.preset, DecisionMirrorPreset::EvidenceStrict);
-
-    let reset = store
-        .reset_decision_mirror_config()
-        .expect("config should reset");
-    assert_eq!(reset.preset, DecisionMirrorPreset::Balanced);
+    // Older cards and their trace events hold scores, weights and the config.
+    let old_card = json!({
+        "id": "old-card",
+        "decision_episode_id": "decision-1",
+        "session_id": "session-1",
+        "tile_id": "tile-1",
+        "model_id": "openai/gpt-4",
+        "content": "old reflection",
+        "scores": {"overall_score": 0.5, "weighted_breakdown": {"breadth": 1.0}},
+        "evidence_packet": {
+            "selected_sources": [{
+                "source_type": "note",
+                "id": "note-1",
+                "label": "Note note-1",
+                "weight": 1.35,
+                "reason": "Selected by vault retrieval for this decision",
+            }],
+            "excluded_private_count": 2,
+            "config_snapshot": {"preset": "balanced", "weights": {"notes_weight": 1.0}},
+        },
+        "created_at": "2026-05-08T00:00:00Z",
+    });
+    store
+        .write_pretty_json(&store.reflections_path.join("old-card.json"), &old_card)
+        .expect("old card should write");
+    store
+        .append_trace_event(
+            "session-1",
+            TraceEventType::ReflectionCardRecorded,
+            old_card,
+        )
+        .expect("old event should append");
+    let mut store = TwinStore::new(temp_dir.path().to_path_buf());
+    let cards = &store
+        .list_decision_episodes_with_reflections()
+        .expect("decisions should list")[0]
+        .reflection_cards;
+    let loaded = cards
+        .iter()
+        .find(|card| card.id == "old-card")
+        .expect("old card should load");
+    assert_eq!(loaded.content, "old reflection");
+    assert_eq!(loaded.evidence_packet.selected_sources[0].id, "note-1");
+    assert_eq!(loaded.evidence_packet.excluded_private_count, 2);
+    let trace = store
+        .get_session_trace("session-1")
+        .expect("trace should load");
+    assert_eq!(trace.events.len(), 4);
 }
 
 #[test]
@@ -223,6 +215,8 @@ fn sealed_prediction_redacted_from_reflections_until_outcome() {
         sealed_payload_hash: None,
         variant: None,
         reasoning_effort: None,
+        context_refs: Vec::new(),
+        text_withheld: false,
     });
     let mut shadow = sealed.twin_prediction.clone().unwrap();
     shadow.variant = Some("no_context".to_string());
@@ -342,7 +336,12 @@ fn decision_cases_rank_relevance_above_correction_notes() {
         .expect("undecided episode should persist");
 
     let cases = store
-        .select_decision_cases("Denver relocation salary decision", None, 5)
+        .select_decision_cases(
+            "Denver relocation salary decision",
+            None,
+            5,
+            &HashSet::new(),
+        )
         .expect("cases should select");
     assert_eq!(cases.len(), 2);
     // The strongly relevant case outranks the weakly relevant one even
@@ -356,17 +355,85 @@ fn decision_cases_rank_relevance_above_correction_notes() {
             "Denver relocation salary decision",
             Some("case-relevant"),
             5,
+            &HashSet::new(),
         )
         .expect("exclusion should apply");
     assert!(excluded.iter().all(|case| case.id != "case-relevant"));
 
     // Zero overlap: most recent decided cases, capped at two.
     let recent = store
-        .select_decision_cases("zzz qqq xyzzy", None, 5)
+        .select_decision_cases("zzz qqq xyzzy", None, 5, &HashSet::new())
         .expect("fallback should select");
     assert!(!recent.is_empty());
     assert!(recent.len() <= 2);
     assert!(recent.iter().all(|case| case.chosen_option.is_some()));
+}
+
+#[test]
+fn a_private_action_gap_hides_the_decisions_it_quotes() {
+    let temp_dir = tempdir().expect("temp dir should be created");
+    let mut store = TwinStore::new(temp_dir.path().to_path_buf());
+    for id in ["case-1", "case-2", "case-other"] {
+        let mut episode = decided_episode(&mut store, id, "Relocation?", "Option B", None);
+        let leaning = if id == "case-other" {
+            "option b"
+        } else {
+            "Option A"
+        };
+        episode.initial_leaning = Some(leaning.to_string());
+        store
+            .write_decision_file(&episode)
+            .expect("episode should write");
+    }
+    store
+        .run_constitution_inference()
+        .expect("constitution inference should run");
+    let gaps = store.list_action_gaps().expect("gaps");
+    assert_eq!(gaps.len(), 1);
+    // Options this short fit many decisions, so another question makes it another decision.
+    let question = "Relocation of the office?";
+    let mut unrelated = decided_episode(&mut store, "case-unrelated", question, "Option B", None);
+    unrelated.initial_leaning = Some("Option A".to_string());
+    store
+        .write_decision_file(&unrelated)
+        .expect("episode should write");
+    // The gap still cites a decision whose choice was corrected later.
+    let cited = gaps[0].evidence_refs[0].source_id.as_deref().unwrap();
+    let mut corrected = decided_episode(&mut store, cited, "Relocation?", "Option A", None);
+    corrected.initial_leaning = Some("Option A".to_string());
+    store
+        .write_decision_file(&corrected)
+        .expect("episode should write");
+
+    for (action, expected) in [
+        (MemoryDigestAction::Private, 2),
+        (MemoryDigestAction::Keep, 4),
+        (MemoryDigestAction::NoTrain, 2),
+    ] {
+        let request = ConstitutionReviewRequest {
+            action,
+            rationale: None,
+        };
+        store
+            .review_action_gap(&gaps[0].id, request)
+            .expect("review should apply");
+        let (.., cases) = store
+            .select_twin_context("Relocation", "Relocation", None, 5)
+            .expect("context should select");
+        assert_eq!(cases.len(), expected);
+    }
+
+    // With the cited decision unreadable its question is unknown, so equal text is enough.
+    let cited_file = temp_dir.path().join(format!("decisions/{cited}.json"));
+    std::fs::write(cited_file, "{ not json").expect("file should write");
+    let (.., cases) = store
+        .select_twin_context("Relocation", "Relocation", None, 5)
+        .expect("context should select");
+    let ids = cases
+        .iter()
+        .map(|case| case.id.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, ["case-other"]);
 }
 
 fn prediction_options() -> Vec<String> {
@@ -447,7 +514,7 @@ fn parse_twin_prediction_reversed_braces_does_not_panic() {
     // The closing brace appears BEFORE the opening one, so `raw.find('{')` finds a
     // start index greater than `raw.rfind('}')`'s end index. Slicing `&raw[start..=end]`
     // without checking `start <= end` panics — which previously crashed the spawned
-    // sealed-prediction task, silently skipping both `attach_twin_prediction` and
+    // sealed-prediction task, silently skipping both `attach_prediction` and
     // `mark_twin_prediction_failed`.
     let raw = "Option A} — but {incomplete";
     let draft = parse_twin_prediction(raw, &prediction_options());
@@ -458,14 +525,14 @@ fn parse_twin_prediction_reversed_braces_does_not_panic() {
 }
 
 #[test]
-fn extract_json_slice_rejects_reversed_braces() {
-    assert_eq!(extract_json_slice("Option A} — but {incomplete"), None);
-    assert_eq!(extract_json_slice("no braces here"), None);
-    assert_eq!(extract_json_slice("only open {"), None);
-    assert_eq!(extract_json_slice("only close }"), None);
+fn extract_json_object_rejects_reversed_braces() {
+    assert_eq!(extract_json_object("Option A} — but {incomplete"), None);
+    assert_eq!(extract_json_object("no braces here"), None);
+    assert_eq!(extract_json_object("only open {"), None);
+    assert_eq!(extract_json_object("only close }"), None);
     assert_eq!(
-        extract_json_slice(r#"prefix {"a": 1} suffix"#),
-        Some(r#"{"a": 1}"#)
+        extract_json_object(r#"prefix {"a": 1} suffix"#),
+        Some(serde_json::json!({"a": 1}))
     );
 }
 
@@ -498,7 +565,7 @@ fn parse_twin_prediction_sanitizes_confidence() {
 }
 
 #[test]
-fn attach_twin_prediction_refuses_after_outcome_and_duplicates() {
+fn attach_prediction_refuses_after_outcome_and_duplicates() {
     let temp_dir = tempdir().expect("temp dir should be created");
     let mut store = TwinStore::new(temp_dir.path().to_path_buf());
 
@@ -520,14 +587,16 @@ fn attach_twin_prediction_refuses_after_outcome_and_duplicates() {
 
     let draft = parse_twin_prediction("Stay in Austin", &prediction_options());
     let sealed = store
-        .attach_twin_prediction(
+        .attach_prediction(
             &episode.id,
+            None,
             draft.clone(),
             "test/model",
             "ctx-test",
             None,
             None,
             None,
+            &[],
         )
         .expect("first attach should seal");
     assert_eq!(sealed.prediction_status.as_deref(), Some("sealed"));
@@ -535,14 +604,16 @@ fn attach_twin_prediction_refuses_after_outcome_and_duplicates() {
 
     // Duplicate attach is a no-op.
     let duplicate = store
-        .attach_twin_prediction(
+        .attach_prediction(
             &episode.id,
+            None,
             draft.clone(),
             "other/model",
             "ctx-test",
             None,
             None,
             None,
+            &[],
         )
         .expect("duplicate attach should not error");
     assert_eq!(
@@ -580,14 +651,16 @@ fn attach_twin_prediction_refuses_after_outcome_and_duplicates() {
         )
         .expect("outcome should record");
     let refused = store
-        .attach_twin_prediction(
+        .attach_prediction(
             &late_episode.id,
+            None,
             draft,
             "test/model",
             "ctx-test",
             None,
             None,
             None,
+            &[],
         )
         .expect("late attach should not error");
     assert!(refused.twin_prediction.is_none());
@@ -619,14 +692,16 @@ fn outcome_computes_agreement_and_canonicalizes_choice() {
         .expect("episode should persist");
     let draft = parse_twin_prediction("Stay in Austin", &prediction_options());
     store
-        .attach_twin_prediction(
+        .attach_prediction(
             &episode.id,
+            None,
             draft,
             "test/model",
             "ctx-test",
             None,
             None,
             None,
+            &[],
         )
         .expect("prediction should seal");
 
@@ -669,6 +744,79 @@ fn outcome_computes_agreement_and_canonicalizes_choice() {
 }
 
 #[test]
+fn prediction_sealed_before_context_refs_still_loads_and_scores() {
+    let temp_dir = tempdir().expect("temp dir should be created");
+    let mut store = TwinStore::new(temp_dir.path().to_path_buf());
+    store
+        .record_decision_episode(create_for("old-seal", "Which one?", prediction_options()))
+        .expect("episode should persist");
+    let mut episode = store
+        .attach_prediction(
+            "old-seal",
+            None,
+            parse_twin_prediction("Stay in Austin", &prediction_options()),
+            "test/model",
+            "ctx-test",
+            None,
+            None,
+            None,
+            &["case-1".to_string()],
+        )
+        .expect("prediction should seal");
+    assert_eq!(
+        episode.twin_prediction.as_ref().unwrap().context_refs,
+        ["case-1"]
+    );
+
+    let mut old = serde_json::to_value(&episode).expect("episode should serialize");
+    old["twin_prediction"]
+        .as_object_mut()
+        .unwrap()
+        .remove("context_refs");
+    std::fs::write(store.decision_file_path("old-seal"), old.to_string())
+        .expect("old file should write");
+    episode = store
+        .update_decision_outcome(
+            "old-seal",
+            DecisionOutcomeUpdate {
+                chosen_option: Some("Stay in Austin".to_string()),
+                ..DecisionOutcomeUpdate::default()
+            },
+        )
+        .expect("outcome should record");
+    assert_eq!(episode.prediction_status.as_deref(), Some("sealed"));
+    assert_eq!(episode.agreement, Some(true));
+}
+
+#[test]
+fn exact_option_text_beats_number_and_letter_labels() {
+    let temp_dir = tempdir().expect("temp dir should be created");
+    let mut store = TwinStore::new(temp_dir.path().to_path_buf());
+    for (id, options, chosen) in [
+        ("decision-numbers", ["2", "3", "4"], "2"),
+        ("decision-letters", ["B", "A", "C"], "B"),
+    ] {
+        store
+            .record_decision_episode(create_for(
+                id,
+                "Which one?",
+                options.map(String::from).to_vec(),
+            ))
+            .expect("episode should persist");
+        let updated = store
+            .update_decision_outcome(
+                id,
+                DecisionOutcomeUpdate {
+                    chosen_option: Some(chosen.to_string()),
+                    ..DecisionOutcomeUpdate::default()
+                },
+            )
+            .expect("outcome should record");
+        assert_eq!(updated.chosen_option.as_deref(), Some(chosen));
+    }
+}
+
+#[test]
 fn outcome_without_prediction_records_no_agreement_and_keeps_free_text() {
     let temp_dir = tempdir().expect("temp dir should be created");
     let mut store = TwinStore::new(temp_dir.path().to_path_buf());
@@ -704,6 +852,64 @@ fn outcome_without_prediction_records_no_agreement_and_keeps_free_text() {
         Some("Negotiated a remote arrangement instead")
     );
     assert!(updated.agreement.is_none());
+}
+
+#[test]
+fn blank_outcome_text_clears_the_saved_field() {
+    let temp_dir = tempdir().expect("temp dir should be created");
+    let mut store = TwinStore::new(temp_dir.path().to_path_buf());
+    decided_episode(&mut store, "decision-1", "Which city?", "Option A", None);
+    let mut update = |text: Option<&str>| {
+        let text = text.map(ToOwned::to_owned);
+        let episode = store
+            .update_decision_outcome(
+                "decision-1",
+                DecisionOutcomeUpdate {
+                    outcome: text.clone(),
+                    lesson: text.clone(),
+                    correction_note: text,
+                    ..DecisionOutcomeUpdate::default()
+                },
+            )
+            .expect("outcome should update");
+        [episode.outcome, episode.lesson, episode.correction_note]
+    };
+
+    let saved = [(); 3].map(|_| Some("noted".to_string()));
+    assert_eq!(update(Some("noted")), saved);
+    assert_eq!(update(None), saved, "a missing field means no change");
+    assert_eq!(update(Some(" ")), [None, None, None]);
+}
+
+#[test]
+fn decisions_in_one_session_list_only_their_own_feedback() {
+    let temp_dir = tempdir().expect("temp dir should be created");
+    let mut store = TwinStore::new(temp_dir.path().to_path_buf());
+    for (id, rationales) in [("a", ["first", "second"]), ("b", ["third", "fourth"])] {
+        decided_episode(&mut store, id, "Which city?", "Option A", None);
+        for rationale in rationales {
+            store
+                .append_trace_event(
+                    "session-1",
+                    TraceEventType::FeedbackRecorded,
+                    json!({"tile_id": format!("tile-{id}"), "rationale": rationale}),
+                )
+                .expect("feedback should append");
+        }
+    }
+
+    let rows = store
+        .list_decision_episodes_with_reflections()
+        .expect("decisions should list");
+    for (id, newest_first) in [("a", ["second", "first"]), ("b", ["fourth", "third"])] {
+        let row = rows.iter().find(|row| row.episode.id == id).expect("row");
+        let rationales = row
+            .feedback_events
+            .iter()
+            .map(|event| event.payload["rationale"].as_str().unwrap_or_default())
+            .collect::<Vec<_>>();
+        assert_eq!(rationales, newest_first);
+    }
 }
 
 fn create_for(id: &str, decision: &str, options: Vec<String>) -> DecisionEpisodeCreate {
@@ -773,14 +979,16 @@ fn sealing_stamps_payload_hash_prompt_temperature_and_probabilities() {
         &prediction_options(),
     );
     let sealed = store
-        .attach_twin_prediction(
+        .attach_prediction(
             "seal-1",
+            None,
             draft,
             "test/model",
             "ctx-test",
             Some("the prompt"),
             Some(0.2),
             None,
+            &[],
         )
         .expect("prediction should seal");
     let prediction = sealed.twin_prediction.expect("prediction stored");
@@ -816,14 +1024,16 @@ fn post_seal_edit_voids_prediction_and_skips_agreement() {
         ))
         .expect("episode should persist");
     store
-        .attach_twin_prediction(
+        .attach_prediction(
             "void-1",
+            None,
             draft(),
             "test/model",
             "ctx-test",
             None,
             None,
             None,
+            &[],
         )
         .expect("prediction should seal");
     let mut changed = prediction_options();
@@ -853,14 +1063,16 @@ fn post_seal_edit_voids_prediction_and_skips_agreement() {
         ))
         .expect("episode should persist");
     let mut edited = store
-        .attach_twin_prediction(
+        .attach_prediction(
             "void-2",
+            None,
             draft(),
             "test/model",
             "ctx-test",
             None,
             None,
             None,
+            &[],
         )
         .expect("prediction should seal");
     edited.decision = "Take the Boston job?".to_string();
@@ -902,14 +1114,16 @@ fn post_seal_edit_voids_prediction_and_skips_agreement() {
         ))
         .expect("episode should persist");
     store
-        .attach_twin_prediction(
+        .attach_prediction(
             "keep-1",
+            None,
             draft(),
             "test/model",
             "ctx-test",
             None,
             None,
             None,
+            &[],
         )
         .expect("prediction should seal");
     let decided = store
@@ -999,7 +1213,7 @@ fn repeat_of_must_reference_another_existing_episode() {
 }
 
 #[test]
-fn attach_shadow_prediction_seals_and_refuses_duplicates_and_late_arrivals() {
+fn attach_prediction_seals_shadows_and_refuses_duplicates_and_late_arrivals() {
     let temp_dir = tempdir().expect("temp dir should be created");
     let mut store = TwinStore::new(temp_dir.path().to_path_buf());
     store
@@ -1016,27 +1230,30 @@ fn attach_shadow_prediction_seals_and_refuses_duplicates_and_late_arrivals() {
         )
     };
     store
-        .attach_twin_prediction(
+        .attach_prediction(
             "shadow-1",
+            None,
             parse_twin_prediction("Stay in Austin", &prediction_options()),
             "test/model",
             "ctx-test",
             Some("the prompt"),
             Some(0.2),
             Some("none"),
+            &[],
         )
         .expect("primary should seal");
 
     let sealed = store
-        .attach_shadow_prediction(
+        .attach_prediction(
             "shadow-1",
-            "reasoning_on",
+            Some("reasoning_on"),
             draft(),
             "test/model",
             "ctx-test",
             Some("the prompt"),
             Some(0.2),
             Some("medium"),
+            &[],
         )
         .expect("shadow should seal");
     assert_eq!(sealed.shadow_predictions.len(), 1);
@@ -1060,15 +1277,16 @@ fn attach_shadow_prediction_seals_and_refuses_duplicates_and_late_arrivals() {
     assert_eq!(sealed.prediction_status.as_deref(), Some("sealed"));
 
     let duplicate = store
-        .attach_shadow_prediction(
+        .attach_prediction(
             "shadow-1",
-            "reasoning_on",
+            Some("reasoning_on"),
             draft(),
             "other/model",
             "ctx-test",
             None,
             None,
             None,
+            &[],
         )
         .expect("duplicate should not error");
     assert_eq!(duplicate.shadow_predictions.len(), 1);
@@ -1087,15 +1305,16 @@ fn attach_shadow_prediction_seals_and_refuses_duplicates_and_late_arrivals() {
     assert_eq!(decided.agreement, Some(true));
 
     let late = store
-        .attach_shadow_prediction(
+        .attach_prediction(
             "shadow-1",
-            "no_context",
+            Some("no_context"),
             draft(),
             "test/model",
             "ctx-test",
             None,
             None,
             None,
+            &[],
         )
         .expect("late shadow should not error");
     assert_eq!(late.shadow_predictions.len(), 1);

@@ -45,6 +45,19 @@ describe('DebateNode', () => {
     expect(wrapper.text()).not.toContain('This long last-round speech should not be the preview.')
   })
 
+  it('says so when the last round has no recap', () => {
+    const round = { round_number: 1, topic: 'Topic', created_at: '2026-01-01T10:00:00Z', responses: [] }
+    const showsNotice = debate =>
+      mountNode({ format: 'turns', status: 'completed', rounds: [round], ...debate })
+        .text().includes('did not finish a summary')
+
+    expect(showsNotice({ recap: null, recap_updated_at: null })).toBe(true)
+    expect(showsNotice({ recap: 'Old.', recap_updated_at: '2026-01-01T09:00:00Z' })).toBe(true)
+    expect(showsNotice({ recap: 'New.', recap_updated_at: '2026-01-01T10:01:00Z' })).toBe(false)
+    expect(showsNotice({ recap: null, status: 'active' })).toBe(false)
+    expect(showsNotice({ recap: null, format: '' })).toBe(false)
+  })
+
   it('emits reply when the recap is ready', async () => {
     const wrapper = mountNode({
       status: 'completed',
@@ -122,6 +135,12 @@ describe('DebateNode', () => {
     expect(text).toContain('Whether savings beat growth')
     expect(text).toContain('One side was left standing')
     expect(wrapper.find('.mode-badge').text()).toBe('moderated')
+  })
+
+  it('does not blame the models for a debate that was cut off', () => {
+    const wrapper = mountNode({ format: 'turns', status: 'completed', stop_reason: 'error', stances, rounds: [finishedRound] })
+
+    expect(wrapper.text()).toContain('Stopped before it finished')
   })
 
   it('shows moderator notes and stances in the expanded fight', () => {
@@ -218,8 +237,8 @@ describe('DebateNode', () => {
 
     await wrapper.find('.resize-handle').trigger('mousedown')
 
-    const moveCall = addSpy.mock.calls.find(([evt, fn]) => evt === 'mousemove' && fn.name === 'onResize')
-    const upCall = addSpy.mock.calls.find(([evt, fn]) => evt === 'mouseup' && fn.name === 'stopResize')
+    const moveCall = addSpy.mock.calls.find(([evt]) => evt === 'mousemove')
+    const upCall = addSpy.mock.calls.find(([evt]) => evt === 'mouseup')
     expect(moveCall).toBeTruthy()
     expect(upCall).toBeTruthy()
 

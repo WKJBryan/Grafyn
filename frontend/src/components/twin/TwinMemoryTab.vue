@@ -91,6 +91,6 @@ import { useTwinStore } from '@/stores/twin'
 import { statusLabel, kindLabel } from '@/utils/twinFormat'
 import ReviewActions from './ReviewActions.vue'
 
-const recordStates = ['candidate', 'auto_promoted', 'endorsed', 'private', 'no_train', 'rejected']
+const recordStates = ['candidate', 'endorsed', 'private', 'no_train', 'rejected']
 const twinStore = useTwinStore()
 </script>

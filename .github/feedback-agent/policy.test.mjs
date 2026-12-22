@@ -47,6 +47,15 @@ test('rust inline test modules count as tests; renames check both sides', () => 
   assert.match(checkPatch(rename).reason, /disallowed/);
 });
 
+test('an added #[test] in a Rust source file counts as a test', () => {
+  const path = 'frontend/src-tauri/src/services/search.rs';
+  assert.equal(checkPatch(diff(path, '+    #[test]\n+    fn finds_colons() {}')).ok, true);
+  assert.equal(checkPatch(diff(path, '+    #[tokio::test]\n+    async fn finds_colons() {}')).ok, true);
+  assert.equal(checkPatch(diff(path, '-    #[test]\n-    fn finds_colons() {}')).ok, false);
+  assert.equal(checkPatch(diff(path, '+// #[test]')).ok, false);
+  assert.equal(checkPatch(diff('frontend/src/a.js', '+#[test]')).ok, false);
+});
+
 test('binary, symlink and mode changes are rejected', () => {
   const spec = diff('frontend/src/__tests__/a.spec.js');
   assert.match(checkPatch(spec + 'diff --git a/frontend/src/x.png b/frontend/src/x.png\nGIT binary patch\n').reason, /binary/);

@@ -1,8 +1,8 @@
 //! Decision episodes: capture, freeze/void, outcomes, and storage.
 //!
 //! - `prediction` -- sealed-prediction parsing, sanitizing, and agreement
-//! - `mirror` -- Decision Mirror config/weights and past-case selection
-//! - `reflections` -- reflection cards, scoring, and evidence packets
+//! - `mirror` -- past-case selection
+//! - `reflections` -- reflection cards and evidence packets
 
 mod mirror;
 mod prediction;
@@ -23,10 +23,7 @@ use crate::models::twin::{
     SessionTrace, TraceEventType, TwinPrediction, TwinPredictionDraft,
 };
 #[cfg(test)]
-use crate::models::twin::{
-    DecisionMirrorConfigUpdate, DecisionMirrorPreset, PrimitiveDecisionAssessment,
-    ReflectionCardCreate,
-};
+use crate::models::twin::{PrimitiveDecisionAssessment, ReflectionCardCreate};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde_json::json;
@@ -248,14 +245,16 @@ impl TwinStore {
         if let Some(review_date) = update.review_date {
             episode.review_date = Some(review_date);
         }
+        // Blank text clears the field; a missing one means no change.
+        let blank_as_none = |text: String| (!text.trim().is_empty()).then_some(text);
         if let Some(outcome) = update.outcome {
-            episode.outcome = Some(outcome);
+            episode.outcome = blank_as_none(outcome);
         }
         if let Some(regret_score) = update.regret_score {
             episode.regret_score = Some(regret_score.min(10));
         }
         if let Some(lesson) = update.lesson {
-            episode.lesson = Some(lesson);
+            episode.lesson = blank_as_none(lesson);
         }
         if let Some(missed_something) = update.missed_something {
             episode.missed_something = Some(missed_something);
@@ -264,7 +263,7 @@ impl TwinStore {
             episode.primitive_assessment = primitive_assessment;
         }
         if let Some(correction_note) = update.correction_note {
-            episode.correction_note = Some(correction_note);
+            episode.correction_note = blank_as_none(correction_note);
         }
 
         if episode.outcome_recorded_at.is_none()
@@ -318,143 +317,87 @@ impl TwinStore {
         Ok(episode)
     }
 
-    /// Seal a twin prediction onto an episode. Refuses (as a logged no-op
-    /// returning the unchanged episode) when the outcome is already recorded
-    /// or a prediction already exists, so `sealed_at` always precedes the
-    /// outcome structurally. The trace payload never contains the predicted
-    /// option — the trace viewer must not leak a sealed prediction.
+    /// Seal a prediction onto an episode: the twin's own (no `variant`), or a
+    /// comparator ("shadow") under its variant name. Refuses (as a logged no-op
+    /// returning the unchanged episode) when the outcome is already recorded or
+    /// that prediction already exists, so `sealed_at` always precedes the
+    /// outcome structurally. A shadow never touches the primary,
+    /// `prediction_status`, or `agreement`. The trace payload never contains
+    /// the predicted option — the trace viewer must not leak a sealed prediction.
     #[allow(clippy::too_many_arguments)]
-    pub fn attach_twin_prediction(
+    pub fn attach_prediction(
         &mut self,
         episode_id: &str,
+        variant: Option<&str>,
         draft: TwinPredictionDraft,
         model_id: &str,
         context_version: &str,
         elicitation_prompt: Option<&str>,
         temperature: Option<f32>,
         reasoning_effort: Option<&str>,
+        context_refs: &[String],
     ) -> Result<DecisionEpisode> {
         Self::validate_file_id(episode_id)?;
         let path = self.decision_file_path(episode_id);
         let mut episode = self.read_decision_file(&path)?;
+        let name = variant.unwrap_or("twin");
 
         if episode.chosen_option.is_some() {
-            log::warn!(
-                "Twin prediction for episode {} arrived after the outcome was recorded; discarding",
-                episode_id
-            );
-            episode.prediction_status = Some("outcome_recorded_first".to_string());
-            episode.updated_at = Utc::now();
-            self.write_decision_file(&episode)?;
+            log::warn!("The {name} prediction for episode {episode_id} arrived after the outcome was recorded; discarding");
+            if variant.is_none() {
+                episode.prediction_status = Some("outcome_recorded_first".to_string());
+                episode.updated_at = Utc::now();
+                self.write_decision_file(&episode)?;
+            }
             return Ok(episode);
         }
-        if episode.twin_prediction.is_some() {
-            log::warn!(
-                "Episode {} already has a sealed twin prediction; ignoring duplicate",
-                episode_id
-            );
+        let mut sealed = episode.twin_prediction.iter().chain(&episode.shadow_predictions);
+        if sealed.any(|prediction| prediction.variant.as_deref() == variant) {
+            log::warn!("Episode {episode_id} already has a sealed {name} prediction; ignoring duplicate");
             return Ok(episode);
         }
 
-        let parse_mode = draft.parse_mode.clone();
-        let prediction = seal_prediction(
-            &episode,
-            draft,
-            model_id,
-            context_version,
-            elicitation_prompt,
+        let prediction = TwinPrediction {
+            predicted_option: draft.predicted_option,
+            matched_option_index: draft.matched_option_index,
+            confidence: draft.confidence,
+            rationale: draft.rationale,
+            parse_mode: draft.parse_mode,
+            model_id: model_id.to_string(),
+            context_version: context_version.to_string(),
+            sealed_at: Utc::now(),
+            option_probabilities: draft.option_probabilities,
+            elicitation_prompt: elicitation_prompt.map(str::to_string),
             temperature,
-            reasoning_effort,
-            None,
-        );
-        let sealed_at = prediction.sealed_at;
-        episode.twin_prediction = Some(prediction);
-        episode.prediction_status = Some("sealed".to_string());
+            // Freeze the question + options exactly as stored at seal time.
+            sealed_payload_hash: Some(sealed_payload_hash(&episode.decision, &episode.options)),
+            variant: variant.map(str::to_string),
+            reasoning_effort: reasoning_effort.map(str::to_string),
+            context_refs: context_refs.to_vec(),
+            text_withheld: false,
+        };
+        let mut trace = json!({
+            "decision_episode_id": episode.id,
+            "tile_id": episode.tile_id,
+            "model_id": model_id,
+            "context_version": context_version,
+            "parse_mode": prediction.parse_mode,
+            "sealed_at": prediction.sealed_at,
+        });
+        if let Some(variant) = variant {
+            trace["variant"] = json!(variant);
+            episode.shadow_predictions.push(prediction);
+        } else {
+            episode.twin_prediction = Some(prediction);
+            episode.prediction_status = Some("sealed".to_string());
+        }
         episode.updated_at = Utc::now();
         self.write_decision_file(&episode)?;
 
         self.append_trace_event(
             &episode.session_id,
             TraceEventType::TwinPredictionSealed,
-            json!({
-                "decision_episode_id": episode.id,
-                "tile_id": episode.tile_id,
-                "model_id": model_id,
-                "context_version": context_version,
-                "parse_mode": parse_mode,
-                "sealed_at": sealed_at,
-            }),
-        )?;
-
-        Ok(episode)
-    }
-
-    /// Seal a comparator ("shadow") prediction alongside the primary. Same
-    /// stamping as `attach_twin_prediction`, but appended to
-    /// `shadow_predictions` under `variant`. Refuses (logged no-op) after the
-    /// outcome is recorded or when the variant is already sealed. Never
-    /// touches the primary, `prediction_status`, or `agreement`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn attach_shadow_prediction(
-        &mut self,
-        episode_id: &str,
-        variant: &str,
-        draft: TwinPredictionDraft,
-        model_id: &str,
-        context_version: &str,
-        elicitation_prompt: Option<&str>,
-        temperature: Option<f32>,
-        reasoning_effort: Option<&str>,
-    ) -> Result<DecisionEpisode> {
-        Self::validate_file_id(episode_id)?;
-        let path = self.decision_file_path(episode_id);
-        let mut episode = self.read_decision_file(&path)?;
-
-        if episode.chosen_option.is_some() {
-            log::warn!(
-                "Shadow prediction {variant} for episode {episode_id} arrived after the outcome was recorded; discarding"
-            );
-            return Ok(episode);
-        }
-        if episode
-            .shadow_predictions
-            .iter()
-            .any(|shadow| shadow.variant.as_deref() == Some(variant))
-        {
-            log::warn!(
-                "Episode {episode_id} already has a sealed {variant} shadow prediction; ignoring duplicate"
-            );
-            return Ok(episode);
-        }
-
-        let parse_mode = draft.parse_mode.clone();
-        let prediction = seal_prediction(
-            &episode,
-            draft,
-            model_id,
-            context_version,
-            elicitation_prompt,
-            temperature,
-            reasoning_effort,
-            Some(variant),
-        );
-        let sealed_at = prediction.sealed_at;
-        episode.shadow_predictions.push(prediction);
-        episode.updated_at = Utc::now();
-        self.write_decision_file(&episode)?;
-
-        self.append_trace_event(
-            &episode.session_id,
-            TraceEventType::TwinPredictionSealed,
-            json!({
-                "decision_episode_id": episode.id,
-                "tile_id": episode.tile_id,
-                "variant": variant,
-                "model_id": model_id,
-                "context_version": context_version,
-                "parse_mode": parse_mode,
-                "sealed_at": sealed_at,
-            }),
+            trace,
         )?;
 
         Ok(episode)
@@ -556,36 +499,5 @@ impl TwinStore {
         }
         refs.sort_by(|a, b| a.event_id.cmp(&b.event_id));
         Ok(refs)
-    }
-}
-
-/// Stamp a parsed draft into a sealed prediction (shared by primary and shadows).
-#[allow(clippy::too_many_arguments)]
-fn seal_prediction(
-    episode: &DecisionEpisode,
-    draft: TwinPredictionDraft,
-    model_id: &str,
-    context_version: &str,
-    elicitation_prompt: Option<&str>,
-    temperature: Option<f32>,
-    reasoning_effort: Option<&str>,
-    variant: Option<&str>,
-) -> TwinPrediction {
-    TwinPrediction {
-        predicted_option: draft.predicted_option,
-        matched_option_index: draft.matched_option_index,
-        confidence: draft.confidence,
-        rationale: draft.rationale,
-        parse_mode: draft.parse_mode,
-        model_id: model_id.to_string(),
-        context_version: context_version.to_string(),
-        sealed_at: Utc::now(),
-        option_probabilities: draft.option_probabilities,
-        elicitation_prompt: elicitation_prompt.map(str::to_string),
-        temperature,
-        // Freeze the question + options exactly as stored at seal time.
-        sealed_payload_hash: Some(sealed_payload_hash(&episode.decision, &episode.options)),
-        variant: variant.map(str::to_string),
-        reasoning_effort: reasoning_effort.map(str::to_string),
     }
 }

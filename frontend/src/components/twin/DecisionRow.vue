@@ -1,14 +1,10 @@
 <script>
-// Extracted verbatim from TwinReviewView.vue (Task 4.3). Render-function
-// component — no template block needed since it's built with h().
-import { defineComponent, h, ref } from 'vue'
+// Render-function component — no template block needed since it's built with h().
+import { defineComponent, h, ref, watch } from 'vue'
 import {
   decisionState,
   decisionChips,
-  presetLabel,
   sourceTypeLabel,
-  formatWeight,
-  scoreRows,
   feedbackEventLabel,
   feedbackEventNote
 } from '@/utils/twinFormat'
@@ -36,22 +32,37 @@ export default defineComponent({
   emits: ['update-outcome'],
   setup(props, { emit }) {
     const episodeOptions = props.item.episode.options || []
-    const savedChoice = props.item.episode.chosen_option || ''
-    const choiceInList = savedChoice && episodeOptions.includes(savedChoice)
-    const outcome = ref(props.item.episode.outcome || '')
-    const lesson = ref(props.item.episode.lesson || '')
-    const regretScore = ref(props.item.episode.regret_score ?? '')
-    const chosenSelect = ref(choiceInList ? savedChoice : (savedChoice ? '__other__' : ''))
-    const chosenOther = ref(choiceInList ? '' : savedChoice)
-    const correctionNote = ref(props.item.episode.correction_note || '')
+    const outcome = ref('')
+    const lesson = ref('')
+    const regretScore = ref('')
+    const chosenSelect = ref('')
+    const chosenOther = ref('')
+    const correctionNote = ref('')
+    // updated_at changes only for the saved row, so text typed in other rows stays
+    watch(() => props.item.episode.updated_at, () => {
+      const episode = props.item.episode
+      const savedChoice = episode.chosen_option || ''
+      const choiceInList = savedChoice && episodeOptions.includes(savedChoice)
+      outcome.value = episode.outcome || ''
+      lesson.value = episode.lesson || ''
+      regretScore.value = episode.regret_score ?? ''
+      chosenSelect.value = choiceInList ? savedChoice : (savedChoice ? '__other__' : '')
+      chosenOther.value = choiceInList ? '' : savedChoice
+      correctionNote.value = episode.correction_note || ''
+    }, { immediate: true })
     const resolvedChoice = () =>
       chosenSelect.value === '__other__' ? chosenOther.value.trim() : chosenSelect.value
+    // The backend reads null as "no change" and an empty string as "clear"
+    const textOrClear = (text, saved) => text || (saved ? '' : null)
+    const ifChanged = (value, saved) => value === saved ? null : value
     const save = () => emit('update-outcome', props.item.episode.id, {
-      outcome: outcome.value || null,
-      lesson: lesson.value || null,
-      regret_score: regretScore.value === '' ? null : Number(regretScore.value),
-      chosen_option: resolvedChoice() || null,
-      correction_note: correctionNote.value.trim() || null
+      outcome: textOrClear(outcome.value.trim(), props.item.episode.outcome),
+      lesson: textOrClear(lesson.value.trim(), props.item.episode.lesson),
+      regret_score: regretScore.value === ''
+        ? null
+        : ifChanged(Number(regretScore.value), props.item.episode.regret_score),
+      chosen_option: ifChanged(resolvedChoice() || null, props.item.episode.chosen_option),
+      correction_note: textOrClear(correctionNote.value.trim(), props.item.episode.correction_note)
     })
     return () => {
       const episode = props.item.episode
@@ -61,7 +72,6 @@ export default defineComponent({
       const excludedTotal = (trace.excluded_private_count || 0)
         + (trace.excluded_rejected_count || 0)
         + (trace.excluded_no_train_count || 0)
-      const scores = latestCard?.scores || {}
       const feedbackEvents = props.item.feedback_events || []
       const outcomeField = (label, node) =>
         h('label', { class: 'outcome-field' }, [h('span', label), node])
@@ -100,14 +110,9 @@ export default defineComponent({
           ? h('details', { class: 'context-trace-details', open: props.traceOpen }, [
               h('summary', 'Context Trace'),
               h('div', { class: 'trace-metrics' }, [
-                h('span', [h('strong', 'Preset'), ` ${presetLabel(trace.config_snapshot?.preset)}`]),
                 h('span', [h('strong', 'Sources'), ` ${selectedSources.length}`]),
-                h('span', [h('strong', 'Excluded'), ` ${excludedTotal}`]),
-                h('span', [h('strong', 'Unsupported'), ` ${scores.unsupported_claim_count || 0}`])
+                h('span', [h('strong', 'Excluded'), ` ${excludedTotal}`])
               ]),
-              scores.evidence_grounding_score < 0.5
-                ? h('p', { class: 'trace-warning' }, 'Weak evidence signal: treat self-model claims as tentative.')
-                : null,
               h('section', { class: 'trace-section' }, [
                 h('h4', 'Selected Context'),
                 selectedSources.length
@@ -115,16 +120,10 @@ export default defineComponent({
                       h('li', { key: `${source.source_type}-${source.id}` }, [
                         h('span', sourceTypeLabel(source.source_type)),
                         h('strong', source.label || source.id),
-                        h('small', `${source.reason || 'Selected for this decision'} · ${formatWeight(source.weight)}`)
+                        h('small', source.reason || 'Selected for this decision')
                       ])
                     ))
                   : h('p', { class: 'muted' }, 'No selected context recorded for this card.')
-              ]),
-              h('section', { class: 'trace-section' }, [
-                h('h4', 'Score Breakdown'),
-                h('div', { class: 'trace-score-grid' }, scoreRows(scores).map(row =>
-                  h('span', { key: row.label }, [h('strong', row.label), ` ${row.value}`])
-                ))
               ]),
               h('section', { class: 'trace-section' }, [
                 h('h4', 'Feedback Afterward'),

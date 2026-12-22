@@ -2,12 +2,15 @@
   <BaseModal
     max-width="600px"
     :show-close="false"
+    :close-on-overlay="!sending"
+    :body-inert="sending"
     @close="$emit('cancel')"
   >
     <template #header>
       <h3>{{ branchContext ? 'Branch Prompt' : 'New Prompt' }}</h3>
       <button
         class="close-btn"
+        :disabled="sending"
         @click="$emit('cancel')"
       >
         <GIcon
@@ -28,7 +31,7 @@
         class="branch-icon"
       />
       <span class="branch-text">
-        Branching from <strong>{{ branchContext.parentContent?.model?.split('/').pop() || 'response' }}</strong>
+        Branching from <strong>response</strong>
       </span>
     </div>
 
@@ -56,6 +59,7 @@
       <label for="prompt">{{ promptLabel }}</label>
       <textarea
         id="prompt"
+        ref="promptInput"
         v-model="prompt"
         :placeholder="promptPlaceholder"
         rows="4"
@@ -142,7 +146,7 @@
     </div>
 
     <div
-      v-if="!usingLocalTwinRuntime"
+      v-if="!usingLocalTwinRuntime || isLocalReply"
       class="form-group"
     >
       <ModelSelector
@@ -305,7 +309,7 @@
         <button
           type="button"
           :class="{ active: selectedTwinProvider === 'openrouter' }"
-          :disabled="!openRouterConfigured"
+          :disabled="!openRouterConfigured || isLocalReply"
           @click="selectedTwinProvider = 'openrouter'"
         >
           API / OpenRouter
@@ -328,39 +332,17 @@
       <span class="hint-text">{{ webSearchHint }}</span>
     </div>
 
-    <div
-      v-if="selectedModels.length > 0"
-      class="advanced-toggle"
-      @click="showAdvanced = !showAdvanced"
-    >
-      <span>Context Budget</span>
-      <GIcon
-        name="chevron-down"
-        :size="14"
-        class="toggle-icon"
-        :style="{ transform: showAdvanced ? 'rotate(180deg)' : 'rotate(0)' }"
-      />
-    </div>
-
-    <div
-      v-if="showAdvanced && selectedModels.length > 0"
-      class="advanced-options"
-    >
-      <!-- Context Budget Display -->
-      <div
-        v-if="selectedModels.length > 0"
-        class="form-group"
-      >
-        <ContextBudgetDisplay
-          :current-tokens="currentTokens"
-          :max-tokens="maxContextTokens"
-        />
-      </div>
-    </div>
-
     <template #footer>
+      <p
+        v-if="error"
+        class="submit-error"
+        role="alert"
+      >
+        {{ error }}
+      </p>
       <button
         class="btn btn-secondary"
+        :disabled="sending"
         @click="$emit('cancel')"
       >
         Cancel
@@ -377,10 +359,9 @@
 </template>
 
 <script setup>
-import { ref, computed, watch } from 'vue'
+import { ref, computed, nextTick, watch } from 'vue'
 import BaseModal from '@/components/BaseModal.vue'
 import ModelSelector from './ModelSelector.vue'
-import ContextBudgetDisplay from './ContextBudgetDisplay.vue'
 import GIcon from '@/components/ui/GIcon.vue'
 import { detectWebSearch } from '@/composables/useWebSearchDetection'
 
@@ -416,6 +397,14 @@ const props = defineProps({
   twinIdentity: {
     type: Object,
     default: () => ({ name: '', role: '' })
+  },
+  sending: {
+    type: Boolean,
+    default: false
+  },
+  error: {
+    type: String,
+    default: ''
   }
 })
 
@@ -423,12 +412,12 @@ const emit = defineEmits(['submit', 'cancel', 'create-preset', 'update-preset', 
 
 // Form state
 const prompt = ref('')
+const promptInput = ref(null)
 const systemPrompt = ref('')
 const showSystemPrompt = ref(false)
 const selectedModels = ref([])
 const temperature = ref(0.7)
 const reasoningEffortIndex = ref(0)
-const showAdvanced = ref(false)
 const contextMode = ref('none')
 const twinAnswerMode = ref('simulation')
 const selectedTwinProvider = ref(props.twinLlmProvider === 'ollama' ? 'ollama' : 'openrouter')
@@ -441,9 +430,15 @@ const inlineTwinName = ref('')
 const inlineTwinRole = ref('')
 
 const searchDetection = computed(() => detectWebSearch(prompt.value))
-const isTwinSensitivePrompt = computed(() => promptType.value === 'decision' || contextMode.value !== 'none')
+// A reply to a local debate carries its recap, so it stays on Ollama in every context mode.
+const isLocalReply = computed(() => Boolean(props.branchContext?.isLocal))
+const isTwinSensitivePrompt = computed(() => isLocalReply.value || promptType.value === 'decision' || contextMode.value !== 'none')
 const usingLocalTwinRuntime = computed(() => isTwinSensitivePrompt.value && selectedTwinProvider.value === 'ollama')
 const configuredOllamaModel = computed(() => props.ollamaModel.trim())
+const chosenModels = computed(() => {
+  if (!usingLocalTwinRuntime.value || isLocalReply.value) return selectedModels.value
+  return configuredOllamaModel.value ? [configuredOllamaModel.value] : []
+})
 const hasTwinIdentity = computed(() =>
   Boolean(props.twinIdentity?.name?.trim() && props.twinIdentity?.role?.trim())
 )
@@ -500,7 +495,9 @@ const twinRuntimeHint = computed(() => {
 
 // Context mode descriptions
 const contextModeHints = {
-  none: 'No additional context - just your prompt',
+  none: props.branchContext?.parentDebateId
+    ? 'The debate recap and your prompt'
+    : 'No additional context - just your prompt',
   knowledge_search: 'Full branch until it gets long, then a summary; notes only if this hop needs them.',
   twin: 'Retrieves relevant notes plus approved user records and relevant candidate records from Twin Review. Session memory is the branch dream when one exists.',
   full_history: 'Include all conversation turns from the parent chain, prefixed with compiled session memory when available.',
@@ -523,13 +520,10 @@ const reasoningEffortOptions = [
 
 // Computed
 const canSubmit = computed(() => {
-  if (!prompt.value.trim()) return false
+  if (props.sending || !prompt.value.trim()) return false
   if (needsInlineTwinIdentity.value && !hasInlineTwinIdentity.value) return false
-  if (isTwinSensitivePrompt.value && !usingLocalTwinRuntime.value) {
-    return props.openRouterConfigured && selectedModels.value.length > 0
-  }
-  if (usingLocalTwinRuntime.value) return Boolean(configuredOllamaModel.value)
-  return selectedModels.value.length > 0
+  if (isTwinSensitivePrompt.value && !usingLocalTwinRuntime.value && !props.openRouterConfigured) return false
+  return chosenModels.value.length > 0
 })
 
 const promptLabel = computed(() => promptType.value === 'decision' ? 'Decision' : 'Prompt')
@@ -558,51 +552,14 @@ const decisionMetadata = computed(() => {
 })
 
 const submitLabel = computed(() => {
+  if (props.sending) return 'Sending...'
   const subject = promptType.value === 'decision'
     ? (twinAnswerMode.value === 'advisor' ? 'Create Reflection Card' : 'Run Decision Mirror')
     : 'Send'
-  const modelCount = usingLocalTwinRuntime.value ? (configuredOllamaModel.value ? 1 : 0) : selectedModels.value.length
+  const modelCount = chosenModels.value.length
   return `${subject} (${modelCount} model${modelCount !== 1 ? 's' : ''})`
 })
 
-// Token counting for context budget
-const estimatedTokens = computed(() => {
-  // Estimate tokens: ~4 characters per token for English text
-  const charsPerToken = 4
-
-  // Count tokens from prompt
-  let totalChars = prompt.value?.length || 0
-
-  // Count tokens from system prompt if present
-  if (showSystemPrompt.value) {
-    totalChars += systemPrompt.value?.length || 0
-  }
-
-  // Estimate context tokens based on mode
-  const contextMultiplier = {
-    none: 1.0,          // No additional context
-    knowledge_search: 1.3,  // Knowledge search results
-    twin: 1.6,              // Notes + twin records
-    full_history: 1.5,  // Include conversation history
-    compact: 1.2        // Compact summary
-  }
-  const multiplier = contextMultiplier[contextMode.value] || 1.0
-  totalChars *= multiplier
-
-  return Math.ceil(totalChars / charsPerToken)
-})
-
-const maxContextTokens = computed(() => {
-  // Get the first selected model's context limit
-  const firstModelId = selectedModels.value[0]
-  if (usingLocalTwinRuntime.value) return 4096
-  if (!firstModelId) return 4096
-
-  const model = props.models.find(m => m.id === firstModelId)
-  return model?.context_length || 4096
-})
-
-const currentTokens = computed(() => estimatedTokens.value)
 const reasoningEffort = computed(() => reasoningEffortOptions[reasoningEffortIndex.value]?.value || 'none')
 const reasoningEffortLabel = computed(() => reasoningEffortOptions[reasoningEffortIndex.value]?.label || 'None')
 
@@ -610,6 +567,13 @@ const reasoningEffortLabel = computed(() => reasoningEffortOptions[reasoningEffo
 function setPromptType(type) {
   promptType.value = type
 }
+
+// Locking the form takes the focus out of it; after a rejection the user edits and resends.
+watch(() => props.sending, async (sending) => {
+  if (sending) return
+  await nextTick()
+  promptInput.value?.focus()
+})
 
 watch(() => props.twinLlmProvider, (provider) => {
   selectedTwinProvider.value = provider === 'ollama' ? 'ollama' : 'openrouter'
@@ -638,7 +602,7 @@ function handleSubmit() {
     prompt: prompt.value.trim(),
     promptType: promptType.value,
     decisionMetadata: decisionMetadata.value,
-    models: usingLocalTwinRuntime.value ? [configuredOllamaModel.value] : selectedModels.value,
+    models: chosenModels.value,
     systemPrompt: allowSystemPrompt.value && showSystemPrompt.value ? systemPrompt.value.trim() : null,
     temperature: temperature.value,
     reasoningEffort: reasoningEffort.value,
@@ -827,34 +791,6 @@ function handleSubmit() {
   color: var(--color-error, #ef4444);
 }
 
-.advanced-toggle {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding: var(--spacing-sm);
-  background: var(--bg-tertiary);
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-  font-size: 0.875rem;
-  color: var(--text-secondary);
-}
-
-.advanced-toggle:hover {
-  background: var(--bg-hover);
-}
-
-.toggle-icon {
-  font-weight: 600;
-  transition: transform var(--transition-fast);
-  display: inline-flex;
-}
-
-.advanced-options {
-  padding: var(--spacing-md);
-  background: var(--bg-tertiary);
-  border-radius: var(--radius-sm);
-}
-
 .slider {
   width: 100%;
   accent-color: var(--accent-primary);
@@ -901,10 +837,6 @@ function handleSubmit() {
   margin-top: var(--spacing-xs);
   font-size: 0.75rem;
   color: var(--text-muted);
-}
-
-.identity-warning {
-  color: var(--accent-red);
 }
 
 .inline-identity-fields {
@@ -1015,6 +947,13 @@ function handleSubmit() {
 .btn-primary {
   background: var(--accent-primary);
   color: white;
+}
+
+.submit-error {
+  flex: 1;
+  margin: 0;
+  color: var(--accent-red, #f87171);
+  overflow-wrap: anywhere;
 }
 
 .btn-primary:hover:not(:disabled) {

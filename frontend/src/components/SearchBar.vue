@@ -11,7 +11,7 @@
         :aria-activedescendant="activeIndex >= 0 ? `search-result-${activeIndex}` : undefined"
         @input="handleInput"
         @keydown.enter="handleEnter"
-        @keydown.escape="handleEscape"
+        @keydown.escape="handleClear"
         @keydown.down.prevent="handleArrowDown"
         @keydown.up.prevent="handleArrowUp"
       >
@@ -41,10 +41,6 @@
         >
           <div class="result-title">
             {{ result.title }}
-            <span
-              v-if="result.graph_boost > 0"
-              class="graph-badge"
-            >linked</span>
           </div>
           <div
             v-if="result.snippet"
@@ -55,7 +51,7 @@
           <div class="result-score">
             <div
               class="score-bar"
-              :style="{ width: `${(result.total_score || result.score || 0) * 100}%` }"
+              :style="{ width: `${(result.score / bestScore) * 100}%` }"
             />
           </div>
         </div>
@@ -71,20 +67,23 @@
 </template>
 
 <script setup>
-import { ref, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
 import { retrieval } from '../api/client'
 
 const emit = defineEmits(['select'])
 
 const query = ref('')
 const results = ref([])
+const bestScore = computed(() => Math.max(...results.value.map(result => result.score)))
 const showResults = ref(false)
 const activeIndex = ref(-1)
 let debounceTimer = null
+let searchId = 0
 
 function handleInput() {
   clearTimeout(debounceTimer)
-  
+  const id = ++searchId
+
   if (!query.value.trim()) {
     results.value = []
     showResults.value = false
@@ -94,15 +93,8 @@ function handleInput() {
   debounceTimer = setTimeout(async () => {
     try {
       const data = await retrieval.recall(query.value, [], 5)
-      const items = data.results || data // unwrap Pydantic wrapper (web) or flat array (Tauri)
-      results.value = (Array.isArray(items) ? items : []).map(r => ({
-        note_id: r.note_id,
-        title: r.title,
-        snippet: r.snippet || r.content?.substring(0, 200) || '',
-        score: r.score ?? r.relevance_score ?? 0,
-        total_score: r.total_score ?? r.relevance_score ?? 0,
-        graph_boost: r.graph_boost ?? (r.connection_type === 'both' || r.connection_type === 'graph' ? 1 : 0),
-      }))
+      if (id !== searchId) return
+      results.value = data
       showResults.value = true
       activeIndex.value = -1
     } catch (error) {
@@ -113,10 +105,7 @@ function handleInput() {
 
 function handleSelect(noteId) {
   emit('select', noteId)
-  query.value = ''
-  results.value = []
-  showResults.value = false
-  activeIndex.value = -1
+  handleClear()
 }
 
 function handleEnter() {
@@ -127,14 +116,9 @@ function handleEnter() {
   }
 }
 
-function handleEscape() {
-  query.value = ''
-  results.value = []
-  showResults.value = false
-  activeIndex.value = -1
-}
-
 function handleClear() {
+  clearTimeout(debounceTimer)
+  searchId++
   query.value = ''
   results.value = []
   showResults.value = false
@@ -242,18 +226,6 @@ onBeforeUnmount(() => {
   font-size: 0.875rem;
   color: var(--text-primary);
   margin-bottom: 4px;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.graph-badge {
-  font-size: 0.65rem;
-  color: var(--accent-primary);
-  background: rgba(99, 102, 241, 0.1);
-  padding: 1px 6px;
-  border-radius: 4px;
-  flex-shrink: 0;
 }
 
 .result-snippet {

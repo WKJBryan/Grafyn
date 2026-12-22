@@ -20,6 +20,7 @@ import NoteEditor from '@/components/NoteEditor.vue'
 
 const mockNotesApi = vi.hoisted(() => ({
   distill: vi.fn(),
+  versions: vi.fn(async () => []),
 }))
 
 const mockToast = vi.hoisted(() => ({
@@ -279,23 +280,57 @@ describe('NoteEditor', () => {
       expect(saveButton.attributes('disabled')).toBeUndefined()
     })
 
-    it('resets dirty state when props update', async () => {
+    it('resets dirty state when the saved note reloads', async () => {
       wrapper = mount(NoteEditor, {
         props: { note: mockNote },
       })
 
-      // Make it dirty
       await wrapper.find('.title-input').setValue('Changed')
-
-      // Update props
-      await wrapper.setProps({
-        note: { ...mockNote, title: 'Updated from parent' },
-      })
-
       const saveButton = wrapper.findAll('button').find((btn) =>
         btn.text().includes('Save')
       )
+      await saveButton.trigger('click')
+
+      await wrapper.setProps({
+        note: { ...mockNote, title: 'Changed (from disk)' },
+      })
+
       expect(saveButton.attributes('disabled')).toBeDefined()
+      expect(wrapper.find('.title-input').element.value).toBe('Changed (from disk)')
+    })
+
+    it('lets the parent discard edits before it shows another note', async () => {
+      wrapper = mount({
+        components: { NoteEditor },
+        props: ['note'],
+        template: '<NoteEditor ref="editor" :note="note" />',
+      }, { props: { note: mockNote } })
+      await wrapper.find('.editor-textarea').setValue('Unsaved')
+      expect(wrapper.vm.$refs.editor.isDirty).toBe(true)
+
+      wrapper.vm.$refs.editor.isDirty = false
+      await wrapper.setProps({ note: { ...mockNote, id: 'other', content: 'Other text' } })
+
+      expect(wrapper.find('.editor-textarea').element.value).toBe('Other text')
+    })
+
+    it('keeps text typed while the save was running', async () => {
+      wrapper = mount(NoteEditor, {
+        props: { note: mockNote },
+      })
+
+      const textarea = wrapper.find('.editor-textarea')
+      await textarea.setValue('Saved text')
+      const saveButton = wrapper.findAll('button').find((btn) =>
+        btn.text().includes('Save')
+      )
+      await saveButton.trigger('click')
+      await textarea.setValue('Saved text plus more')
+
+      await wrapper.setProps({ note: { ...mockNote, content: 'Saved text' } })
+
+      expect(textarea.element.value).toBe('Saved text plus more')
+      expect(saveButton.attributes('disabled')).toBeUndefined()
     })
   })
 
@@ -325,6 +360,24 @@ describe('NoteEditor', () => {
       expect(html).toContain('<strong>')
       expect(html).toContain('Bold text')
       expect(html).toContain('<li>')
+    })
+
+    it('gives headings the ids that links inside the note point to', async () => {
+      wrapper = mount(NoteEditor, {
+        props: {
+          note: {
+            ...mockNote,
+            content: '[Go](#getting-started)\n\n## Getting *Started*\n\n## Bad <img src=x onerror=alert(1)>',
+          },
+        },
+      })
+
+      await wrapper.findAll('.tab-btn')[1].trigger('click')
+
+      const preview = wrapper.find('.editor-preview')
+      expect(preview.find('a').attributes('href')).toBe('#getting-started')
+      expect(preview.find('h2#getting-started').html()).toContain('Getting <em>Started</em>')
+      expect(preview.find('img').attributes('onerror')).toBeUndefined()
     })
 
     it('renders code blocks in preview', async () => {
@@ -426,6 +479,49 @@ describe('NoteEditor', () => {
       expect(html).toContain('data-target="Note B"')
       expect(html).toContain('data-target="Note C"')
     })
+
+    it('emits navigate with the link target when a wikilink or embed is clicked', async () => {
+      wrapper = mount(NoteEditor, {
+        props: {
+          note: {
+            ...mockNote,
+            content: `See [[R & D "plan"|the plan]], [[Bob's note]], [[C# notes]] and ![[Embedded]]`,
+          },
+        },
+      })
+
+      await wrapper.findAll('.tab-btn')[1].trigger('click')
+      const links = wrapper.findAll('.wikilink')
+      await links[0].trigger('click')
+      await links[1].trigger('click')
+      await links[2].trigger('click')
+      await wrapper.find('.embed-title').trigger('click')
+      await wrapper.find('.editor-preview').trigger('click')
+
+      expect(wrapper.emitted('navigate')).toEqual([
+        ['R & D "plan"'],
+        ["Bob's note"],
+        ['C# notes'],
+        ['Embedded'],
+      ])
+    })
+
+    it('does not let markup in a wikilink through', async () => {
+      wrapper = mount(NoteEditor, {
+        props: {
+          note: {
+            ...mockNote,
+            content: '[[x" onclick="alert(1)]] <a title="[[y onmouseover=alert(1) z]]">t</a> [[<img src=q onerror=alert(1)>]] [x](http://e.com "[[a|<img src=x onerror=alert(1)>]]")',
+          },
+        },
+      })
+
+      await wrapper.findAll('.tab-btn')[1].trigger('click')
+
+      for (const el of wrapper.find('.editor-preview').element.querySelectorAll('*')) {
+        expect(el.getAttributeNames().filter((name) => name.startsWith('on'))).toEqual([])
+      }
+    })
   })
 
   // ============================================================================
@@ -494,7 +590,7 @@ describe('NoteEditor', () => {
       expect(wrapper.emitted('save')).toBeFalsy()
     })
 
-    it('resets dirty state after successful save', async () => {
+    it('stays dirty after clicking save, so a failed save can be retried', async () => {
       wrapper = mount(NoteEditor, {
         props: { note: mockNote },
       })
@@ -506,8 +602,41 @@ describe('NoteEditor', () => {
       )
       await saveButton.trigger('click')
 
-      // Check that save button is disabled again
+      expect(saveButton.attributes('disabled')).toBeUndefined()
+    })
+
+    it('disables save while a save is running', async () => {
+      wrapper = mount(NoteEditor, {
+        props: { note: mockNote, saving: true },
+      })
+
+      await wrapper.find('.title-input').setValue('Updated')
+
+      const saveButton = wrapper.findAll('button').find((btn) =>
+        btn.text().includes('Save')
+      )
       expect(saveButton.attributes('disabled')).toBeDefined()
+    })
+
+    it('distills the open note', async () => {
+      wrapper = mount(NoteEditor, {
+        props: { note: { ...mockNote, status: 'evidence' } },
+      })
+      mockNotesApi.distill.mockResolvedValue({ created_note_ids: ['a1'] })
+
+      await wrapper.find('[data-guide="distill-btn"]').trigger('click')
+      expect(mockNotesApi.distill.mock.calls).toEqual([[mockNote.id]])
+    })
+
+    it('disables distill while there are unsaved edits', async () => {
+      wrapper = mount(NoteEditor, {
+        props: { note: { ...mockNote, status: 'evidence' } },
+      })
+
+      const distillButton = wrapper.find('[data-guide="distill-btn"]')
+      expect(distillButton.attributes('disabled')).toBeUndefined()
+      await wrapper.find('.editor-textarea').setValue('Unsaved')
+      expect(distillButton.attributes('disabled')).toBeDefined()
     })
   })
 

@@ -1,8 +1,10 @@
 use crate::models::canvas::{
-    CanvasSession, CanvasViewport, CanvasWorkingMemory, Debate, LLMNodePositionUpdate, PromptTile,
-    ResponseStatus, SessionCreate, SessionMeta, SessionUpdate, TilePosition, TilePositionUpdate,
+    CanvasSession, CanvasViewport, CanvasWorkingMemory, ContextMode, Debate, LLMNodePositionUpdate,
+    PromptTile, PromptType, ResponseStatus, SessionCreate, SessionMeta, SessionUpdate,
+    TileContextNote, TilePosition, TilePositionUpdate,
 };
 use crate::services::atomic_io::write_atomic;
+use crate::services::openrouter::is_openrouter_model_id;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use std::collections::{HashMap, HashSet};
@@ -12,7 +14,8 @@ use walkdir::WalkDir;
 /// Service for managing canvas sessions (JSON file storage) with in-memory cache.
 ///
 /// The cache eliminates repeated disk reads — every get_session/list_sessions call
-/// returns from memory. Writes update the cache first then flush to disk (write-through).
+/// returns from memory. Additions reach the cache only once they are on disk; changes to
+/// saved items update the cache first, so an answer whose write fails goes out with the next.
 #[derive(Debug, Clone)]
 pub struct CanvasStore {
     data_path: PathBuf,
@@ -26,10 +29,17 @@ pub struct CanvasStore {
 #[derive(Debug, Clone)]
 pub struct TileResponseUpdate {
     pub model_id: String,
+    /// The model that wrote it, which differs from `model_id` when the local model
+    /// answers again for an old cloud one.
+    pub model_name: String,
+    /// The runtime it came from.
+    pub provider: String,
     pub content: String,
     pub status: ResponseStatus,
     pub error: Option<String>,
     pub cost_usd: Option<f64>,
+    /// The notes this answer was given.
+    pub context_notes: Vec<TileContextNote>,
 }
 
 impl CanvasStore {
@@ -112,7 +122,10 @@ impl CanvasStore {
             let path = entry.path();
             if path.extension().is_some_and(|ext| ext == "json") {
                 if let Ok(session) = self.read_session_file(path) {
-                    self.session_cache.insert(session.id.clone(), session);
+                    // A cached session may have answers still streaming; the file cannot say so.
+                    self.session_cache
+                        .entry(session.id.clone())
+                        .or_insert(session);
                 }
             }
         }
@@ -174,7 +187,6 @@ impl CanvasStore {
             tags: create.tags,
             status: "draft".to_string(),
             pinned_note_ids: Vec::new(),
-            working_memory: CanvasWorkingMemory::default(),
             branch_memories: HashMap::new(),
         };
 
@@ -223,15 +235,14 @@ impl CanvasStore {
 
     /// Add a prompt tile to a session
     pub fn add_tile(&mut self, session_id: &str, tile: PromptTile) -> Result<CanvasSession> {
-        let session = self.get_session_mut(session_id)?;
+        let mut session = self.get_session(session_id)?;
         session.prompt_tiles.push(tile);
         session.updated_at = Utc::now();
-        let session = session.clone();
-        self.write_session_file(&session)?;
+        self.save_session(&session)?;
         Ok(session)
     }
 
-    /// Delete a prompt tile and its children from a session
+    /// Delete a prompt tile and its children, or a debate, from a session
     pub fn delete_tile(&mut self, session_id: &str, tile_id: &str) -> Result<()> {
         let session = self.get_session_mut(session_id)?;
         let mut removed_tile_ids = Self::collect_descendant_tile_ids(session, tile_id, None);
@@ -243,9 +254,9 @@ impl CanvasStore {
             .retain(|tile| !removed_tile_ids.contains(&tile.id));
 
         // Remove direct debate nodes and any debates tied to the deleted subtree.
-        session
-            .debates
-            .retain(|debate| !Self::debate_uses_removed_tiles(debate, &removed_tile_ids));
+        session.debates.retain(|debate| {
+            debate.id != tile_id && !Self::debate_uses_removed_tiles(debate, &removed_tile_ids)
+        });
         Self::prune_branch_memories(session);
 
         session.updated_at = Utc::now();
@@ -296,6 +307,19 @@ impl CanvasStore {
         });
     }
 
+    /// Drop the branch dreams that quote one model's answer: its own and those of
+    /// every tile below it.
+    fn clear_branch_memories(session: &mut CanvasSession, tile_id: &str, model_id: &str) {
+        let below = Self::collect_descendant_tile_ids(session, tile_id, Some(model_id));
+        let own_key = format!("{tile_id}::{model_id}");
+        session.branch_memories.retain(|key, _| {
+            *key != own_key
+                && !key
+                    .split_once("::")
+                    .is_some_and(|(tile_id, _)| below.contains(tile_id))
+        });
+    }
+
     pub fn update_branch_memory(
         &mut self,
         session_id: &str,
@@ -310,25 +334,10 @@ impl CanvasStore {
         Ok(())
     }
 
-    /// Replace the compiled session working memory and persist.
-    pub fn update_working_memory(
-        &mut self,
-        session_id: &str,
-        memory: CanvasWorkingMemory,
-    ) -> Result<()> {
-        let session = self.get_session_mut(session_id)?;
-        session.working_memory = memory;
-        session.updated_at = Utc::now();
-        let session = session.clone();
-        self.write_session_file(&session)?;
-        Ok(())
-    }
-
     /// Update viewport zoom/pan state
     pub fn update_viewport(&mut self, session_id: &str, viewport: CanvasViewport) -> Result<()> {
         let session = self.get_session_mut(session_id)?;
         session.viewport = viewport;
-        session.updated_at = Utc::now();
         let session = session.clone();
         self.write_session_file(&session)?;
         Ok(())
@@ -447,21 +456,26 @@ impl CanvasStore {
 
     /// Add a debate to a session
     pub fn add_debate(&mut self, session_id: &str, debate: Debate) -> Result<()> {
-        let session = self.get_session_mut(session_id)?;
+        let mut session = self.get_session(session_id)?;
         session.debates.push(debate);
         session.updated_at = Utc::now();
-        let session = session.clone();
-        self.write_session_file(&session)?;
-        Ok(())
+        self.save_session(&session)
     }
 
-    /// Update a debate's rounds
+    /// Update a debate's rounds. Its position stays as saved: the caller's copy
+    /// predates any move the user made while the debate ran.
     pub fn update_debate(&mut self, session_id: &str, debate: &Debate) -> Result<()> {
         let session = self.get_session_mut(session_id)?;
 
-        if let Some(existing) = session.debates.iter_mut().find(|d| d.id == debate.id) {
-            *existing = debate.clone();
-        }
+        let existing = session
+            .debates
+            .iter_mut()
+            .find(|d| d.id == debate.id)
+            .with_context(|| format!("Debate not found: {}", debate.id))?;
+        *existing = Debate {
+            position: existing.position.clone(),
+            ..debate.clone()
+        };
 
         session.updated_at = Utc::now();
         let session = session.clone();
@@ -469,23 +483,34 @@ impl CanvasStore {
         Ok(())
     }
 
-    /// Batch update multiple tile responses in a single read/write cycle.
-    /// Used after parallel streaming completes to avoid N separate file I/O operations.
-    pub fn batch_update_tile_responses(
+    /// Save one model's answer and the notes it was given. A failed regenerate
+    /// leaves the earlier answer and its notes in place.
+    pub fn update_tile_response(
         &mut self,
         session_id: &str,
         tile_id: &str,
-        updates: Vec<TileResponseUpdate>,
+        update: TileResponseUpdate,
     ) -> Result<()> {
         let session = self.get_session_mut(session_id)?;
+        let completed = update.status == ResponseStatus::Completed;
+        if completed {
+            Self::clear_branch_memories(session, tile_id, &update.model_id);
+        }
 
         if let Some(tile) = session.prompt_tiles.iter_mut().find(|t| t.id == tile_id) {
-            for update in updates {
-                if let Some(response) = tile.responses.get_mut(&update.model_id) {
+            if let Some(response) = tile.responses.get_mut(&update.model_id) {
+                if completed {
+                    tile.context_notes = update.context_notes;
+                }
+                if completed || response.status == ResponseStatus::Pending {
+                    // Old tiles have no provider, and the model id of this one may name the other.
+                    tile.twin_llm_provider.get_or_insert(update.provider);
+                    response.model_name = update.model_name;
                     response.content = update.content;
                     response.status = update.status;
                     response.error = update.error;
                     response.cost_usd = update.cost_usd;
+                    response.created_at = Utc::now();
                 }
             }
         }
@@ -495,21 +520,12 @@ impl CanvasStore {
         Ok(())
     }
 
-    /// Update a tile's response content (for streaming)
-    pub fn update_tile_response(
-        &mut self,
-        session_id: &str,
-        tile_id: &str,
-        update: TileResponseUpdate,
-    ) -> Result<()> {
-        self.batch_update_tile_responses(session_id, tile_id, vec![update])
-    }
-
-    /// Save a full session object (used after streaming completes)
+    /// Save a full session object. A failed write leaves the cached one as it was.
     pub fn save_session(&mut self, session: &CanvasSession) -> Result<()> {
+        self.write_session_file(session)?;
         self.session_cache
             .insert(session.id.clone(), session.clone());
-        self.write_session_file(session)
+        Ok(())
     }
 
     /// Validate that a session ID doesn't contain path traversal sequences
@@ -525,13 +541,62 @@ impl CanvasStore {
         self.data_path.join(format!("{}.json", id))
     }
 
-    /// Read and parse a session file
+    /// Read and parse a session file. Nothing can be streaming in a session that
+    /// is only now being read, so work still marked as running was cut off.
     fn read_session_file(&self, path: &std::path::Path) -> Result<CanvasSession> {
         let content = std::fs::read_to_string(path)
             .with_context(|| format!("Failed to read file: {:?}", path))?;
 
-        serde_json::from_str(&content)
-            .with_context(|| format!("Failed to parse session: {:?}", path))
+        let mut session: CanvasSession = serde_json::from_str(&content)
+            .with_context(|| format!("Failed to parse session: {:?}", path))?;
+        let responses = session.prompt_tiles.iter_mut().flat_map(|t| t.responses.values_mut());
+        for response in responses {
+            if matches!(response.status, ResponseStatus::Pending | ResponseStatus::Streaming) {
+                response.status = ResponseStatus::Error;
+                response.error = Some("Interrupted".to_string());
+            }
+        }
+        for debate in &mut session.debates {
+            if debate.status == "active" {
+                debate.status = "completed".to_string();
+                debate.stop_reason = Some("error".to_string());
+            }
+        }
+        Self::name_tile_providers(&mut session);
+        Ok(session)
+    }
+
+    /// Older versions saved tiles without a provider, and those would follow the
+    /// setting: local text to the cloud, or a cloud model id to Ollama.
+    fn name_tile_providers(session: &mut CanvasSession) {
+        // A tile is saved after the tile it replies to, so parents come first.
+        for index in 0..session.prompt_tiles.len() {
+            let tile = &session.prompt_tiles[index];
+            if tile.twin_llm_provider.is_some() {
+                continue;
+            }
+            let sent_alone = tile.prompt_type == PromptType::Standard
+                && tile.context_mode == ContextMode::None
+                && tile.parent_debate_id.is_none();
+            let carries_local_text = !sent_alone
+                && session
+                    .ancestors(
+                        tile.parent_tile_id.as_deref(),
+                        tile.parent_debate_id.as_deref(),
+                    )
+                    .iter()
+                    .any(|parent| parent.twin_llm_provider.as_deref() == Some("ollama"));
+            let has_local_answer = !tile.responses.keys().all(|id| is_openrouter_model_id(id));
+            let provider = if carries_local_text || has_local_answer {
+                "ollama"
+            } else if tile.responses.values().all(|r| r.content.is_empty()) {
+                // Nobody answered, so nothing shows that the cloud has seen this text.
+                continue;
+            } else {
+                "openrouter"
+            };
+            session.prompt_tiles[index].twin_llm_provider = Some(provider.to_string());
+        }
     }
 
     /// Write a session to file
@@ -550,7 +615,7 @@ impl CanvasStore {
 mod tests {
     use super::*;
     use crate::models::canvas::{
-        CanvasWorkingMemory, Debate, ModelPosition, ModelResponse, PromptTile, ResponseStatus,
+        CanvasWorkingMemory, ContextMode, Debate, ModelResponse, PromptTile, ResponseStatus,
         SessionCreate,
     };
     use crate::services::atomic_io::assert_no_tmp_siblings;
@@ -893,45 +958,260 @@ mod tests {
         assert_eq!(sorted_keys(&mut store), vec!["other::model-a"]);
     }
 
-    #[test]
-    fn update_working_memory_persists_compiled_session_state() {
-        let temp_dir = tempdir().expect("temp dir should be created");
-        let mut store = CanvasStore::new(temp_dir.path().to_path_buf());
+    fn store_with_session() -> (tempfile::TempDir, CanvasStore, String) {
+        let dir = tempdir().unwrap();
+        let mut store = CanvasStore::new(dir.path().to_path_buf());
         let session = store
             .create_session(SessionCreate {
-                title: "Memory session".to_string(),
+                title: "Session".to_string(),
                 description: None,
                 tags: Vec::new(),
             })
-            .expect("session should be created");
+            .unwrap();
+        (dir, store, session.id)
+    }
 
-        let memory = CanvasWorkingMemory {
-            version: 1,
-            compiled_from_tile_id: Some("tile-1".to_string()),
-            question: "Should we compact instead of truncate?".to_string(),
-            summary: "The thread is about replacing 240-character chops with compiled state."
-                .to_string(),
-            model_positions: vec![ModelPosition {
-                model_id: "openai/gpt-4".to_string(),
-                stance: "Prefer compiled summaries.".to_string(),
-            }],
-            ..CanvasWorkingMemory::default()
-        };
+    #[test]
+    fn work_cut_off_by_a_shutdown_loads_as_ended() {
+        let (dir, mut store, session_id) = store_with_session();
+        let mut tile = build_tile("tile", None, None, &["done", "pending", "streaming"]);
+        tile.responses.get_mut("pending").unwrap().status = ResponseStatus::Pending;
+        tile.responses.get_mut("streaming").unwrap().status = ResponseStatus::Streaming;
+        store.add_tile(&session_id, tile).unwrap();
+        store
+            .add_debate(&session_id, build_debate("debate", &["tile"], &["done"]))
+            .unwrap();
+
+        // Listing must not touch a session this store is already working on.
+        store.list_sessions().unwrap();
+        let live = store.get_session(&session_id).unwrap();
+        assert_eq!(
+            live.prompt_tiles[0].responses["pending"].status,
+            ResponseStatus::Pending
+        );
+        assert_eq!(live.debates[0].status, "active");
+
+        let reopened = CanvasStore::new(dir.path().to_path_buf())
+            .get_session(&session_id)
+            .unwrap();
+        let responses = &reopened.prompt_tiles[0].responses;
+        for model in ["pending", "streaming"] {
+            assert_eq!(responses[model].status, ResponseStatus::Error);
+            assert_eq!(responses[model].error.as_deref(), Some("Interrupted"));
+        }
+        assert_eq!(responses["done"].status, ResponseStatus::Completed);
+        assert_eq!(responses["done"].error, None);
+        assert_eq!(reopened.debates[0].status, "completed");
+        assert_eq!(reopened.debates[0].stop_reason.as_deref(), Some("error"));
+    }
+
+    #[test]
+    fn old_answers_load_with_the_provider_that_wrote_them() {
+        use ContextMode::{FullHistory, None as Alone, Twin};
+        let (dir, mut store, session_id) = store_with_session();
+        let (local, cloud) = ("llama3.1:8b", "openai/gpt-4o");
+        let (ollama, openrouter) = (Some("ollama"), Some("openrouter"));
+        let tiles = [
+            ("local", None, Twin, vec![local], None, ollama),
+            ("cloud", None, FullHistory, vec![cloud], None, openrouter),
+            ("variant", None, Twin, vec!["meta-llama/llama-3.1-8b-instruct:free"], None, openrouter),
+            ("mixed", None, Twin, vec![cloud, local], None, ollama),
+            ("no-answers", None, Twin, vec![], None, None),
+            // Ollama was asked for a cloud model and failed, so the cloud never saw this text.
+            ("failed", None, Twin, vec![cloud], None, None),
+            ("failed-below-local", Some("twin"), Twin, vec![cloud], None, ollama),
+            // Some Ollama ids have a slash too.
+            ("hub", None, Twin, vec!["hf.co/org/model"], None, ollama),
+            ("community", None, Twin, vec!["user/model:8b"], None, ollama),
+            ("twin", None, Twin, vec![local], ollama, ollama),
+            ("reply", Some("twin"), FullHistory, vec![cloud], None, ollama),
+            ("reply-2", Some("reply"), FullHistory, vec![cloud], None, ollama),
+            ("alone", Some("twin"), Alone, vec![cloud], None, openrouter),
+            ("below-alone", Some("alone"), FullHistory, vec![cloud], None, ollama),
+            ("sent-out", Some("twin"), FullHistory, vec![cloud], openrouter, openrouter),
+            ("below-sent-out", Some("sent-out"), FullHistory, vec![cloud], None, ollama),
+            ("below-cloud", Some("cloud"), Twin, vec![cloud], None, openrouter),
+            // A debate reply sends the recap in every mode.
+            ("debate-reply", Some("debate"), Alone, vec![cloud], None, ollama),
+        ];
+        store
+            .add_debate(&session_id, build_debate("debate", &["twin"], &[local]))
+            .unwrap();
+        for (id, parent, mode, models, provider, _) in &tiles {
+            let mut tile = build_tile(id, *parent, None, models);
+            if *parent == Some("debate") {
+                tile.parent_debate_id = tile.parent_tile_id.take();
+            }
+            tile.context_mode = mode.clone();
+            tile.twin_llm_provider = provider.map(str::to_string);
+            if !id.starts_with("failed") {
+                for response in tile.responses.values_mut() {
+                    response.content = "An answer.".to_string();
+                }
+            }
+            store.add_tile(&session_id, tile).unwrap();
+        }
+        let file = dir.path().join(format!("{session_id}.json"));
+        let saved = std::fs::read(&file).unwrap();
+
+        let session = CanvasStore::new(dir.path().to_path_buf())
+            .get_session(&session_id)
+            .unwrap();
+
+        for (tile, (id, .., expected)) in session.prompt_tiles.iter().zip(&tiles) {
+            assert_eq!(tile.twin_llm_provider.as_deref(), *expected, "{id}");
+        }
+        assert_eq!(std::fs::read(&file).unwrap(), saved, "reading must not write");
+    }
+
+    #[test]
+    fn an_addition_that_cannot_be_saved_is_not_kept() {
+        let (dir, mut store, session_id) = store_with_session();
+        let file = dir.path().join(format!("{session_id}.json"));
+        // A folder in place of the file makes every write fail.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+
+        let tile = build_tile("tile", None, None, &["model"]);
+        assert!(store.add_tile(&session_id, tile.clone()).is_err());
+        let debate = build_debate("debate", &["tile"], &["model"]);
+        assert!(store.add_debate(&session_id, debate).is_err());
+        let mut changed = store.get_session(&session_id).unwrap();
+        changed.title = "Changed".to_string();
+        assert!(store.save_session(&changed).is_err());
+
+        std::fs::remove_dir(&file).unwrap();
+        store.add_tile(&session_id, tile).unwrap();
+        let session = store.get_session(&session_id).unwrap();
+        assert_eq!(session.prompt_tiles.len(), 1);
+        assert!(session.debates.is_empty());
+        assert_eq!(session.title, "Session");
+    }
+
+    #[test]
+    fn looking_at_a_canvas_does_not_move_it_up_the_list() {
+        let (_dir, mut store, session_id) = store_with_session();
+        let before = store.list_sessions().unwrap()[0].updated_at;
 
         store
-            .update_working_memory(&session.id, memory.clone())
-            .expect("working memory should persist");
+            .update_viewport(&session_id, CanvasViewport::default())
+            .unwrap();
 
-        let reloaded = store
-            .get_session(&session.id)
-            .expect("session should reload");
-        assert_eq!(reloaded.working_memory.version, 1);
-        assert_eq!(
-            reloaded.working_memory.question,
-            "Should we compact instead of truncate?"
-        );
-        assert_eq!(reloaded.working_memory.summary, memory.summary);
-        assert_eq!(reloaded.working_memory.model_positions.len(), 1);
-        assert!(!reloaded.working_memory.is_empty());
+        assert_eq!(store.list_sessions().unwrap()[0].updated_at, before);
+    }
+
+    #[test]
+    fn a_deleted_debate_is_gone_and_cannot_be_updated() {
+        let (_dir, mut store, session_id) = store_with_session();
+        let debate = build_debate("debate", &["tile"], &["model"]);
+        store
+            .add_tile(&session_id, build_tile("tile", None, None, &["model"]))
+            .unwrap();
+        store.add_debate(&session_id, debate.clone()).unwrap();
+
+        store.delete_tile(&session_id, "debate").unwrap();
+
+        let session = store.get_session(&session_id).unwrap();
+        assert!(session.debates.is_empty());
+        assert_eq!(session.prompt_tiles.len(), 1);
+        assert!(store.update_debate(&session_id, &debate).is_err());
+    }
+
+    #[test]
+    fn updating_a_debate_keeps_where_the_user_moved_it() {
+        let (_dir, mut store, session_id) = store_with_session();
+        let mut debate = build_debate("debate", &["tile"], &["model"]);
+        store.add_debate(&session_id, debate.clone()).unwrap();
+        store
+            .update_tile_position(
+                &session_id,
+                "debate",
+                TilePositionUpdate {
+                    x: 900.0,
+                    y: 0.0,
+                    width: None,
+                    height: None,
+                },
+            )
+            .unwrap();
+
+        debate.recap = Some("Recap".to_string());
+        store.update_debate(&session_id, &debate).unwrap();
+
+        let saved = &store.get_session(&session_id).unwrap().debates[0];
+        assert_eq!(saved.position.x, 900.0);
+        assert_eq!(saved.recap.as_deref(), Some("Recap"));
+    }
+
+    #[test]
+    fn an_old_tile_keeps_the_runtime_that_answers_it_again() {
+        let (dir, mut store, session_id) = store_with_session();
+        // Ollama was asked for a cloud model and failed; the local model answers now.
+        let failed = build_tile("failed", None, None, &["openai/gpt-4o"]);
+        store.add_tile(&session_id, failed).unwrap();
+        let answer = TileResponseUpdate {
+            model_id: "openai/gpt-4o".to_string(),
+            model_name: "llama3.1:8b".to_string(),
+            provider: "ollama".to_string(),
+            content: "A local answer.".to_string(),
+            status: ResponseStatus::Completed,
+            error: None,
+            cost_usd: None,
+            context_notes: Vec::new(),
+        };
+        store.update_tile_response(&session_id, "failed", answer).unwrap();
+
+        let session = CanvasStore::new(dir.path().to_path_buf())
+            .get_session(&session_id)
+            .unwrap();
+        let provider = session.prompt_tiles[0].twin_llm_provider.as_deref();
+        assert_eq!(provider, Some("ollama"));
+    }
+
+    #[test]
+    fn a_new_answer_clears_the_memories_that_quote_the_old_one() {
+        let (_dir, mut store, session_id) = store_with_session();
+        for tile in [
+            build_tile("root", None, None, &["a", "b"]),
+            build_tile("child-a", Some("root"), Some("a"), &["a"]),
+            build_tile("grandchild-a", Some("child-a"), Some("a"), &["a"]),
+            build_tile("child-b", Some("root"), Some("b"), &["b"]),
+        ] {
+            store.add_tile(&session_id, tile).unwrap();
+        }
+        for key in ["root::a", "root::b", "child-a::a", "grandchild-a::a", "child-b::b"] {
+            store
+                .update_branch_memory(&session_id, key, CanvasWorkingMemory::default())
+                .unwrap();
+        }
+
+        let mut answer = TileResponseUpdate {
+            model_id: "a".to_string(),
+            model_name: "a".to_string(),
+            provider: "openrouter".to_string(),
+            content: String::new(),
+            status: ResponseStatus::Error,
+            error: Some("boom".to_string()),
+            cost_usd: None,
+            context_notes: Vec::new(),
+        };
+        store
+            .update_tile_response(&session_id, "root", answer.clone())
+            .unwrap();
+        let session = store.get_session(&session_id).unwrap();
+        assert_eq!(session.branch_memories.len(), 5, "the old answer is kept");
+        let old_time = session.prompt_tiles[0].responses["b"].created_at;
+
+        answer.status = ResponseStatus::Completed;
+        store
+            .update_tile_response(&session_id, "root", answer)
+            .unwrap();
+
+        let session = store.get_session(&session_id).unwrap();
+        let mut keys: Vec<&str> = session.branch_memories.keys().map(String::as_str).collect();
+        keys.sort();
+        assert_eq!(keys, ["child-b::b", "root::b"]);
+        let new_time = session.prompt_tiles[0].responses["a"].created_at;
+        assert!(new_time > old_time, "a new answer gets its own time");
     }
 }

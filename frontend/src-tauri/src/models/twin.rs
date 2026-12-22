@@ -23,9 +23,10 @@ pub enum RecordOrigin {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PromotionState {
+    /// Old records hold `auto_promoted`: the app had approved them, not the user.
     #[default]
+    #[serde(alias = "auto_promoted")]
     Candidate,
-    AutoPromoted,
     Endorsed,
     Rejected,
     Private,
@@ -204,20 +205,7 @@ pub struct UserRecordUpdate {
     pub metadata: Option<HashMap<String, serde_json::Value>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TwinInferenceRunSummary {
-    pub inference_version: String,
-    pub scanned_traces: usize,
-    pub scanned_events: usize,
-    pub created_records: usize,
-    pub updated_records: usize,
-    pub auto_promoted_records: usize,
-    pub candidate_records: usize,
-    pub skipped_rejected_records: usize,
-    pub generated_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ResolvedEvidenceRef {
     pub trace_id: String,
     pub event_id: String,
@@ -226,8 +214,11 @@ pub struct ResolvedEvidenceRef {
     pub tile_id: Option<String>,
     #[serde(default)]
     pub model_id: Option<String>,
-    pub event_type: TraceEventType,
-    pub created_at: DateTime<Utc>,
+    /// `None`, like `created_at`, when the evidence is a vault note and not a trace event.
+    #[serde(default)]
+    pub event_type: Option<TraceEventType>,
+    #[serde(default)]
+    pub created_at: Option<DateTime<Utc>>,
     #[serde(default)]
     pub note: Option<String>,
     #[serde(default)]
@@ -248,6 +239,7 @@ pub struct ResolvedEvidenceRef {
     pub excerpt: Option<String>,
     #[serde(default)]
     pub speaker_role: Option<String>,
+    #[serde(default)]
     pub payload: serde_json::Value,
 }
 
@@ -452,7 +444,8 @@ pub struct TwinPrediction {
     /// Exact user-message text sent for the sealed call.
     #[serde(default)]
     pub elicitation_prompt: Option<String>,
-    /// Temperature sent in the sealed request.
+    /// Temperature asked for in the sealed request. Some models, mostly those that
+    /// always think, ignore it.
     #[serde(default)]
     pub temperature: Option<f32>,
     /// Hash of the decision + options frozen at seal (see `sealed_payload_hash`).
@@ -461,10 +454,17 @@ pub struct TwinPrediction {
     /// Comparator label (`no_context`, `reasoning_on`); `None` for the primary.
     #[serde(default)]
     pub variant: Option<String>,
-    /// Reasoning effort sent in the sealed request; `None` when the provider
-    /// has no such setting (Ollama).
+    /// Reasoning effort the model accepted. `None` when it takes no effort and
+    /// ran with its own default, or when the provider has no such setting (Ollama).
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// Ids of the cases, notes, records, Constitution items and action gaps in the sealed
+    /// system prompt. Empty on comparators: `reasoning_on` reuses the primary's context.
+    #[serde(default)]
+    pub context_refs: Vec<String>,
+    /// Set only in an export, where this prediction's text was removed for privacy.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub text_withheld: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -513,156 +513,11 @@ pub struct DecisionOutcomeUpdate {
     pub correction_note: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum DecisionMirrorPreset {
-    #[default]
-    Balanced,
-    EvidenceStrict,
-    InsightSearch,
-    ActionBias,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DecisionMirrorWeights {
-    #[serde(default = "default_weight")]
-    pub notes_weight: f32,
-    #[serde(default = "default_weight")]
-    pub approved_records_weight: f32,
-    #[serde(default = "default_candidate_record_weight")]
-    pub candidate_records_weight: f32,
-    #[serde(default = "default_constitution_weight")]
-    pub constitution_weight: f32,
-    #[serde(default = "default_action_gap_weight")]
-    pub action_gaps_weight: f32,
-    #[serde(default = "default_recency_weight")]
-    pub recency_weight: f32,
-    #[serde(default = "default_weight")]
-    pub evidence_count_weight: f32,
-    #[serde(default = "default_weight")]
-    pub outcome_history_weight: f32,
-    #[serde(default = "default_contradiction_weight")]
-    pub contradiction_weight: f32,
-    #[serde(default = "default_weight")]
-    pub breadth_weight: f32,
-    #[serde(default = "default_weight")]
-    pub depth_weight: f32,
-    #[serde(default = "default_evidence_grounding_weight")]
-    pub evidence_grounding_weight: f32,
-    #[serde(default = "default_weight")]
-    pub blind_spot_weight: f32,
-    #[serde(default = "default_weight")]
-    pub counter_position_weight: f32,
-    #[serde(default = "default_weight")]
-    pub actionability_weight: f32,
-    #[serde(default = "default_weight")]
-    pub uncertainty_weight: f32,
-    #[serde(default = "default_privacy_weight")]
-    pub privacy_weight: f32,
-    #[serde(default = "default_unsupported_penalty_weight")]
-    pub unsupported_penalty_weight: f32,
-}
-
-impl Default for DecisionMirrorWeights {
-    fn default() -> Self {
-        Self {
-            notes_weight: 1.0,
-            approved_records_weight: 1.0,
-            candidate_records_weight: 0.6,
-            constitution_weight: 1.25,
-            action_gaps_weight: 1.2,
-            recency_weight: 0.5,
-            evidence_count_weight: 1.0,
-            outcome_history_weight: 1.0,
-            contradiction_weight: 1.15,
-            breadth_weight: 1.0,
-            depth_weight: 1.0,
-            evidence_grounding_weight: 1.25,
-            blind_spot_weight: 1.0,
-            counter_position_weight: 1.0,
-            actionability_weight: 1.0,
-            uncertainty_weight: 1.0,
-            privacy_weight: 1.5,
-            unsupported_penalty_weight: 1.5,
-        }
-    }
-}
-
-impl DecisionMirrorWeights {
-    pub fn for_preset(preset: &DecisionMirrorPreset) -> Self {
-        match preset {
-            DecisionMirrorPreset::Balanced => Self::default(),
-            DecisionMirrorPreset::EvidenceStrict => Self {
-                candidate_records_weight: 0.35,
-                constitution_weight: 1.35,
-                action_gaps_weight: 1.25,
-                evidence_count_weight: 1.35,
-                evidence_grounding_weight: 1.8,
-                privacy_weight: 2.0,
-                unsupported_penalty_weight: 2.0,
-                ..Self::default()
-            },
-            DecisionMirrorPreset::InsightSearch => Self {
-                candidate_records_weight: 0.85,
-                constitution_weight: 1.2,
-                action_gaps_weight: 1.35,
-                contradiction_weight: 1.5,
-                depth_weight: 1.25,
-                blind_spot_weight: 1.45,
-                counter_position_weight: 1.25,
-                unsupported_penalty_weight: 1.25,
-                ..Self::default()
-            },
-            DecisionMirrorPreset::ActionBias => Self {
-                action_gaps_weight: 1.45,
-                outcome_history_weight: 1.3,
-                blind_spot_weight: 1.15,
-                counter_position_weight: 1.1,
-                actionability_weight: 1.8,
-                uncertainty_weight: 0.85,
-                ..Self::default()
-            },
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DecisionMirrorConfig {
-    #[serde(default)]
-    pub preset: DecisionMirrorPreset,
-    #[serde(default)]
-    pub weights: DecisionMirrorWeights,
-    #[serde(default)]
-    pub advanced_enabled: bool,
-}
-
-impl Default for DecisionMirrorConfig {
-    fn default() -> Self {
-        let preset = DecisionMirrorPreset::Balanced;
-        Self {
-            weights: DecisionMirrorWeights::for_preset(&preset),
-            preset,
-            advanced_enabled: false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct DecisionMirrorConfigUpdate {
-    #[serde(default)]
-    pub preset: Option<DecisionMirrorPreset>,
-    #[serde(default)]
-    pub weights: Option<DecisionMirrorWeights>,
-    #[serde(default)]
-    pub advanced_enabled: Option<bool>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DecisionEvidenceSource {
     pub source_type: String,
     pub id: String,
     pub label: String,
-    pub weight: f32,
     pub reason: String,
 }
 
@@ -678,34 +533,6 @@ pub struct DecisionEvidencePacket {
     pub excluded_no_train_count: usize,
     #[serde(default)]
     pub created_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub config_snapshot: Option<DecisionMirrorConfig>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct ReflectionScores {
-    #[serde(default)]
-    pub breadth_score: f32,
-    #[serde(default)]
-    pub depth_score: f32,
-    #[serde(default)]
-    pub evidence_grounding_score: f32,
-    #[serde(default)]
-    pub blind_spot_score: f32,
-    #[serde(default)]
-    pub actionability_score: f32,
-    #[serde(default)]
-    pub counterargument_score: f32,
-    #[serde(default)]
-    pub uncertainty_score: f32,
-    #[serde(default)]
-    pub privacy_score: f32,
-    #[serde(default)]
-    pub unsupported_claim_count: u32,
-    #[serde(default)]
-    pub overall_score: f32,
-    #[serde(default)]
-    pub weighted_breakdown: HashMap<String, f32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -724,7 +551,6 @@ pub struct ReflectionCard {
     pub cited_constitution_item_ids: Vec<String>,
     #[serde(default)]
     pub cited_action_gap_ids: Vec<String>,
-    pub scores: ReflectionScores,
     #[serde(default)]
     pub evidence_packet: DecisionEvidencePacket,
     pub created_at: DateTime<Utc>,
@@ -818,24 +644,6 @@ pub struct ConstitutionItemCreate {
     pub linked_record_ids: Vec<String>,
     #[serde(default)]
     pub source: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct ConstitutionItemUpdate {
-    #[serde(default)]
-    pub claim: Option<String>,
-    #[serde(default)]
-    pub dimension: Option<String>,
-    #[serde(default)]
-    pub scope: Option<Vec<String>>,
-    #[serde(default)]
-    pub priority: Option<f32>,
-    #[serde(default)]
-    pub confidence: Option<f32>,
-    #[serde(default)]
-    pub status: Option<ConstitutionStatus>,
-    #[serde(default)]
-    pub tensions: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -932,8 +740,6 @@ pub struct ConstitutionInferenceSummary {
     pub pruned_stale_constitution_items: usize,
     #[serde(default)]
     pub pruned_stale_records: usize,
-    #[serde(default)]
-    pub updated_setup_entries: usize,
     pub generated_at: DateTime<Utc>,
 }
 
@@ -1022,40 +828,4 @@ pub struct ExportBundle {
 
 pub fn default_record_confidence() -> f32 {
     0.8
-}
-
-fn default_weight() -> f32 {
-    1.0
-}
-
-fn default_candidate_record_weight() -> f32 {
-    0.6
-}
-
-fn default_constitution_weight() -> f32 {
-    1.25
-}
-
-fn default_action_gap_weight() -> f32 {
-    1.2
-}
-
-fn default_recency_weight() -> f32 {
-    0.5
-}
-
-fn default_contradiction_weight() -> f32 {
-    1.15
-}
-
-fn default_evidence_grounding_weight() -> f32 {
-    1.25
-}
-
-fn default_privacy_weight() -> f32 {
-    1.5
-}
-
-fn default_unsupported_penalty_weight() -> f32 {
-    1.5
 }

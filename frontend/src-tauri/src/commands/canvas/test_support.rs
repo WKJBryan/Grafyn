@@ -1,13 +1,25 @@
 //! Test-only builder helpers shared by more than one canvas submodule's test
-//! suite (currently `context` and `streaming`). Kept separate from either
-//! module so neither has to duplicate `build_tile`/`build_response`.
+//! suite, so that no module has to duplicate them.
 //! Gated by the `#[cfg(test)] mod test_support;` declaration in `mod.rs`.
 
 use crate::models::canvas::{
-    ContextMode, ModelResponse, PromptTile, PromptType, ResponseStatus, TilePosition,
-    TwinAnswerMode,
+    CanvasSession, CanvasViewport, ContextMode, ModelResponse, PromptRequest, PromptTile, PromptType,
+    ResponseStatus, TilePosition, TwinAnswerMode,
 };
+use super::shared::{ModelClient, ModelProviderRoute};
+use crate::services::ollama::OllamaService;
+use crate::services::openrouter::OpenRouterService;
 use std::collections::HashMap;
+use std::sync::Arc;
+use tokio::sync::RwLock;
+
+pub(super) fn ollama_client(base_url: String) -> ModelClient {
+    ModelClient {
+        provider: ModelProviderRoute::Ollama,
+        openrouter: Arc::new(RwLock::new(OpenRouterService::new(String::new()))),
+        ollama: Arc::new(RwLock::new(OllamaService::new(base_url))),
+    }
+}
 
 pub(super) fn build_response(model_id: &str, content: &str) -> ModelResponse {
     ModelResponse {
@@ -17,7 +29,6 @@ pub(super) fn build_response(model_id: &str, content: &str) -> ModelResponse {
         content: content.to_string(),
         status: ResponseStatus::Completed,
         error: None,
-        tokens_used: None,
         cost_usd: None,
         created_at: chrono::Utc::now(),
         position: TilePosition::default(),
@@ -52,10 +63,54 @@ pub(super) fn build_tile(
         approved_twin_records: Vec::new(),
         candidate_twin_records: Vec::new(),
         twin_answer_mode: TwinAnswerMode::default(),
-        twin_context_policy: None,
         twin_llm_provider: None,
         decision_metadata: None,
         decision_episode_id: None,
+        web_search: false,
+        web_search_max_results: 5,
+        reasoning_effort: "none".to_string(),
+        temperature: 0.7,
+    }
+}
+
+pub(super) fn build_session(tiles: Vec<PromptTile>) -> CanvasSession {
+    CanvasSession {
+        id: "session-1".to_string(),
+        title: "Canvas".to_string(),
+        description: None,
+        prompt_tiles: tiles,
+        debates: Vec::new(),
+        viewport: CanvasViewport::default(),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+        tags: Vec::new(),
+        status: "draft".to_string(),
+        pinned_note_ids: Vec::new(),
+        branch_memories: HashMap::new(),
+    }
+}
+
+pub(super) fn build_request(
+    prompt: &str,
+    parent_tile_id: &str,
+    parent_model_id: &str,
+    context_mode: ContextMode,
+) -> PromptRequest {
+    PromptRequest {
+        prompt: prompt.to_string(),
+        prompt_type: PromptType::Standard,
+        system_prompt: None,
+        models: vec!["openai/gpt-4".to_string()],
+        position: None,
+        context_mode,
+        twin_answer_mode: TwinAnswerMode::default(),
+        twin_llm_provider: None,
+        decision_metadata: None,
+        decision_episode_id: None,
+        parent_tile_id: Some(parent_tile_id.to_string()),
+        parent_model_id: Some(parent_model_id.to_string()),
+        parent_debate_id: None,
+        temperature: 0.7,
         web_search: false,
         web_search_max_results: 5,
         reasoning_effort: "none".to_string(),

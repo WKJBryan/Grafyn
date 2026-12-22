@@ -17,50 +17,32 @@
 //! Prompts, parsing, and the stopping rule live in `services::debate` so they
 //! can be tested without a model.
 
-use tauri::Emitter;
 use super::shared::{
-    append_canvas_trace, effective_model_ids, resolve_model_route, source_tile_context_provider,
+    append_canvas_trace, effective_model_ids, emit_to, route_for_tiles, ModelClient,
     ModelProviderRoute,
 };
 use crate::models::canvas::{
-    CanvasSession, CanvasStreamEvent, ContextMode, Debate, DebateContinueRequest, DebateResponse,
-    DebateRound, DebateStartRequest, DebateVerdict, DebateVerdictRequest, PromptType, TilePosition,
+    CanvasSession, CanvasStreamEvent, Debate, DebateContinueRequest, DebateResponse,
+    DebateRound, DebateStartRequest, DebateVerdict, DebateVerdictRequest, TilePosition,
 };
+use crate::models::settings::UserSettings;
 use crate::models::twin::{
     EvidenceRef, PromotionState, RecordOrigin, TraceEventType, UserRecordCreate, UserRecordKind,
 };
 use crate::services::canvas_store::CanvasStore;
 use crate::services::debate::{self as logic, PositionMove, TurnContext};
-use crate::services::ollama::OllamaService;
-use crate::services::openrouter::{
-    ChatMessage, OpenRouterChatRequest, OpenRouterService, StreamUpdate,
-};
+use crate::services::openrouter::{ChatMessage, OpenRouterChatRequest};
 use crate::services::settings::SettingsService;
 use crate::AppState;
 use chrono::Utc;
 use futures::StreamExt;
 use serde_json::json;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::State;
 use tokio::sync::RwLock;
 
-type UpdateStream = Pin<Box<dyn futures::Stream<Item = anyhow::Result<StreamUpdate>> + Send>>;
-
 const TURN_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-
-fn no_cost_stream<S>(stream: S) -> UpdateStream
-where
-    S: futures::Stream<Item = anyhow::Result<String>> + Send + 'static,
-{
-    Box::pin(stream.map(|result| {
-        result.map(|content| StreamUpdate {
-            content,
-            cost_usd: None,
-        })
-    }))
-}
 
 /// The source prompt and each participant's first answer, as the opening
 /// statements of the debate.
@@ -84,15 +66,12 @@ fn build_source_content(session: &CanvasSession, tile_ids: &[String], models: &[
 }
 
 /// Everything a running debate task needs.
-#[derive(Clone)]
 struct DebateRuntime {
-    window: tauri::Window,
+    emit: Box<dyn Fn(CanvasStreamEvent) + Send + Sync>,
     session_id: String,
     debate_id: String,
-    openrouter: Arc<RwLock<OpenRouterService>>,
-    ollama: Arc<RwLock<OllamaService>>,
+    client: ModelClient,
     canvas_store: Arc<RwLock<CanvasStore>>,
-    provider: ModelProviderRoute,
     reasoning_effort: String,
     /// The moderator. `None` when no chair model is configured; the debate
     /// then runs on fallback sides with no moderator notes.
@@ -107,44 +86,14 @@ struct TurnResult {
 
 impl DebateRuntime {
     fn emit(&self, event: CanvasStreamEvent) {
-        let _ = self.window.emit("canvas-stream", event);
+        (self.emit)(event);
     }
 
-    async fn open_stream(&self, model_id: &str, prompt: String) -> anyhow::Result<UpdateStream> {
-        let messages = vec![ChatMessage {
-            role: "user".to_string(),
-            content: prompt,
-        }];
-        match self.provider {
-            ModelProviderRoute::Ollama => {
-                let ollama = self.ollama.read().await;
-                let result = ollama
-                    .chat_stream(model_id, messages, None, Some(0.7))
-                    .await;
-                drop(ollama);
-                result.map(no_cost_stream)
-            }
-            ModelProviderRoute::OpenRouter => {
-                let openrouter = self.openrouter.read().await;
-                let result = openrouter
-                    .chat_stream(
-                        OpenRouterChatRequest {
-                            model: model_id,
-                            messages,
-                            system_prompt: None,
-                            temperature: Some(0.7),
-                            max_tokens: None,
-                            reasoning_effort: Some(self.reasoning_effort.as_str()),
-                            web_search: false,
-                            web_search_max_results: 5,
-                        },
-                        Some(&format!("canvas:{}:{}", self.session_id, model_id)),
-                    )
-                    .await;
-                drop(openrouter);
-                result.map(|stream| Box::pin(stream) as UpdateStream)
-            }
-        }
+    fn emit_complete(&self) {
+        self.emit(CanvasStreamEvent::DebateComplete {
+            session_id: self.session_id.clone(),
+            debate_id: self.debate_id.clone(),
+        });
     }
 
     fn emit_turn_error(&self, model_id: &str, round_number: u32, error: String) {
@@ -171,7 +120,20 @@ impl DebateRuntime {
             cost_usd: None,
             failed: false,
         };
-        match self.open_stream(model_id, prompt).await {
+        let request = OpenRouterChatRequest {
+            model: model_id,
+            messages: vec![ChatMessage {
+                role: "user".to_string(),
+                content: prompt,
+            }],
+            system_prompt: None,
+            temperature: Some(0.7),
+            max_tokens: None,
+            reasoning_effort: Some(self.reasoning_effort.as_str()),
+            web_search: false,
+            web_search_max_results: 5,
+        };
+        match self.client.open_stream(request, &self.session_id).await {
             Ok(mut stream) => loop {
                 match tokio::time::timeout(TURN_IDLE_TIMEOUT, stream.next()).await {
                     Ok(Some(Ok(update))) => {
@@ -235,31 +197,23 @@ impl DebateRuntime {
             debate_id: self.debate_id.clone(),
             round_number,
         });
-        let messages = vec![ChatMessage {
-            role: "user".to_string(),
-            content: prompt,
-        }];
-        let result = match self.provider {
-            ModelProviderRoute::Ollama => {
-                let ollama = self.ollama.read().await;
-                ollama.chat(&model, messages, None, Some(0.3)).await
-            }
-            ModelProviderRoute::OpenRouter => {
-                let openrouter = self.openrouter.read().await;
-                openrouter
-                    .chat(OpenRouterChatRequest {
-                        model: &model,
-                        messages,
-                        system_prompt: None,
-                        temperature: Some(0.3),
-                        max_tokens: Some(max_tokens),
-                        reasoning_effort: Some("none"),
-                        web_search: false,
-                        web_search_max_results: 0,
-                    })
-                    .await
-            }
-        };
+        let result = self
+            .client
+            .complete(OpenRouterChatRequest {
+                model: &model,
+                messages: vec![ChatMessage {
+                    role: "user".to_string(),
+                    content: prompt,
+                }],
+                system_prompt: None,
+                temperature: Some(0.3),
+                max_tokens: Some(max_tokens),
+                reasoning_effort: Some("none"),
+                web_search: false,
+                web_search_max_results: 0,
+            })
+            .await
+            .map(|completion| completion.content);
         match result {
             Ok(text) if !text.trim().is_empty() => Some(text),
             Ok(_) => None,
@@ -270,8 +224,8 @@ impl DebateRuntime {
         }
     }
 
-    /// Save the debate and push the new state to the UI. Returns false (and
-    /// reports the error) when the save failed.
+    /// Save the debate and push the new state to the UI. When the save failed,
+    /// reports the error, ends the debate and returns false.
     async fn persist(&self, debate: &Debate, round_number: u32) -> bool {
         let saved = {
             let mut store = self.canvas_store.write().await;
@@ -287,16 +241,49 @@ impl DebateRuntime {
                 true
             }
             Err(error) => {
-                emit_debate_persist_error(
-                    &self.window,
-                    &self.session_id,
-                    &self.debate_id,
-                    round_number,
-                    debate,
-                    &error,
-                );
+                self.emit_persist_error(debate, round_number, &error);
+                // Every caller stops here, so the debate must not stay live in the
+                // cached session either.
+                let ended = Debate {
+                    status: "completed".to_string(),
+                    stop_reason: debate.stop_reason.clone().or(Some("error".to_string())),
+                    ..debate.clone()
+                };
+                let _ = self
+                    .canvas_store
+                    .write()
+                    .await
+                    .update_debate(&self.session_id, &ended);
+                self.emit_complete();
                 false
             }
+        }
+    }
+
+    /// Emits a `DebateError` per speaker in the last round so the UI has
+    /// something concrete to render.
+    fn emit_persist_error(&self, debate: &Debate, round_number: u32, error: &anyhow::Error) {
+        log::error!(
+            "Failed to persist debate '{}' round {} for session '{}': {}",
+            self.debate_id,
+            round_number,
+            self.session_id,
+            error
+        );
+
+        let model_ids: Vec<String> = debate
+            .rounds
+            .last()
+            .map(|round| round.responses.iter().map(|r| r.model_id.clone()).collect())
+            .unwrap_or_default();
+        let message = format!("Failed to save debate round: {}", error);
+        let targets = if model_ids.is_empty() {
+            vec!["system".to_string()]
+        } else {
+            model_ids
+        };
+        for model_id in targets {
+            self.emit_turn_error(&model_id, round_number, message.clone());
         }
     }
 
@@ -429,7 +416,8 @@ impl DebateRuntime {
             debate.crux.as_deref(),
         );
         let round_number = debate.rounds.last().map(|r| r.round_number).unwrap_or(0);
-        if let Some(recap) = self.ask_chair(prompt, 700, round_number).await {
+        // Well over 180 words: a recap that hits the limit is dropped.
+        if let Some(recap) = self.ask_chair(prompt, 2000, round_number).await {
             let recap = recap.trim().to_string();
             debate.recap = Some(recap.clone());
             debate.recap_updated_at = Some(Utc::now());
@@ -500,10 +488,7 @@ impl DebateRuntime {
         }
         debate.status = "completed".to_string();
         if self.persist(&debate, final_round).await {
-            self.emit(CanvasStreamEvent::DebateComplete {
-                session_id: self.session_id.clone(),
-                debate_id: self.debate_id.clone(),
-            });
+            self.emit_complete();
         }
     }
 }
@@ -527,28 +512,20 @@ async fn resolve_chair_model(
     }
 }
 
-async fn route_for_tiles(
-    state: &State<'_, AppState>,
-    session: &CanvasSession,
-    tile_ids: &[String],
-) -> Result<super::shared::ModelRoute, String> {
-    let (source_has_vault_context, source_twin_provider) =
-        source_tile_context_provider(session, tile_ids);
-    let settings = state.settings_service.read().await;
-    if source_has_vault_context {
-        resolve_model_route(
-            &PromptType::Decision,
-            &ContextMode::Twin,
-            source_twin_provider.as_deref(),
-            settings.get(),
-        )
-    } else {
-        resolve_model_route(
-            &PromptType::Standard,
-            &ContextMode::KnowledgeSearch,
-            None,
-            settings.get(),
-        )
+/// Place a new debate to the right of every answer and debate on the canvas.
+fn next_debate_position(session: &CanvasSession) -> TilePosition {
+    let max_x = session
+        .prompt_tiles
+        .iter()
+        .flat_map(|tile| tile.responses.values().map(|response| &response.position))
+        .chain(session.debates.iter().map(|debate| &debate.position))
+        .map(|position| position.x + position.width)
+        .fold(0.0_f64, f64::max);
+    TilePosition {
+        x: max_x + 100.0,
+        y: 100.0,
+        width: 400.0,
+        height: 300.0,
     }
 }
 
@@ -566,12 +543,16 @@ pub async fn start_debate(
         store.get_session(&session_id).map_err(|e| e.to_string())?
     };
 
-    let model_route = route_for_tiles(&state, &session, &request.source_tile_ids).await?;
+    let model_route = {
+        let settings = state.settings_service.read().await;
+        route_for_tiles(&session, &request.source_tile_ids, settings.get())?
+    };
+    let source_content = build_source_content(
+        &session,
+        &request.source_tile_ids,
+        &request.participating_models,
+    );
     request.participating_models = effective_model_ids(&model_route, &request.participating_models);
-    let mut seen = std::collections::HashSet::new();
-    request
-        .participating_models
-        .retain(|model| seen.insert(model.clone()));
     if request.participating_models.len() < 2 {
         return Err(
             "A debate needs at least two different models (local Ollama mode runs a single model)"
@@ -579,33 +560,13 @@ pub async fn start_debate(
         );
     }
     let max_rounds = logic::clamp_max_rounds(request.max_rounds);
-    let source_content = build_source_content(
-        &session,
-        &request.source_tile_ids,
-        &request.participating_models,
-    );
-
-    let max_x = session
-        .prompt_tiles
-        .iter()
-        .flat_map(|t| {
-            t.responses
-                .values()
-                .map(|r| r.position.x + r.position.width)
-        })
-        .fold(0.0_f64, f64::max);
 
     let debate = Debate {
         participating_models: request.participating_models.clone(),
         source_tile_ids: request.source_tile_ids.clone(),
         status: "active".to_string(),
-        position: TilePosition {
-            x: max_x + 100.0,
-            y: 100.0,
-            width: 400.0,
-            height: 300.0,
-        },
-        debate_mode: request.debate_mode.clone(),
+        position: next_debate_position(&session),
+        debate_mode: "auto".to_string(),
         reasoning_effort: request.reasoning_effort.clone(),
         format: logic::DEBATE_FORMAT_TURNS.to_string(),
         stances: logic::initial_stances(&request.participating_models),
@@ -637,13 +598,11 @@ pub async fn start_debate(
     )
     .await;
 
-    let _ = window.emit(
-        "canvas-stream",
-        CanvasStreamEvent::DebateCreated {
-            session_id: session_id.clone(),
-            debate: debate.clone(),
-        },
-    );
+    let emit = emit_to(window);
+    emit(CanvasStreamEvent::DebateCreated {
+        session_id: session_id.clone(),
+        debate: debate.clone(),
+    });
 
     let chair_model = resolve_chair_model(
         &state.settings_service,
@@ -652,13 +611,15 @@ pub async fn start_debate(
     )
     .await;
     let runtime = DebateRuntime {
-        window,
+        emit: Box::new(emit),
         session_id,
         debate_id: debate_id.clone(),
-        openrouter: state.openrouter.clone(),
-        ollama: state.ollama.clone(),
+        client: ModelClient {
+            provider: model_route.provider,
+            openrouter: state.openrouter.clone(),
+            ollama: state.ollama.clone(),
+        },
         canvas_store: state.canvas_store.clone(),
-        provider: model_route.provider.clone(),
         reasoning_effort: request.reasoning_effort.clone(),
         chair_model,
     };
@@ -684,6 +645,31 @@ pub async fn start_debate(
     Ok(debate_id)
 }
 
+/// A saved debate with what another round needs: the runtime of its source
+/// answers, the models that speak there, and those answers.
+fn reopen_debate(
+    session: &CanvasSession,
+    debate_id: &str,
+    settings: &UserSettings,
+) -> Result<(Debate, ModelProviderRoute, Vec<String>, String), String> {
+    let debate = session
+        .debates
+        .iter()
+        .find(|d| d.id == debate_id)
+        .ok_or_else(|| "Debate not found".to_string())?
+        .clone();
+    let route = route_for_tiles(session, &debate.source_tile_ids, settings)?;
+    if debate.participating_models.iter().any(|id| route.model_for(id) != id) {
+        return Err(
+            "This debate ran on cloud models but quotes Private Local answers. Start a new debate with local models instead."
+                .to_string(),
+        );
+    }
+    let models = effective_model_ids(&route, &debate.participating_models);
+    let source_content = build_source_content(session, &debate.source_tile_ids, &models);
+    Ok((debate, route.provider, models, source_content))
+}
+
 /// Continue a debate for one more round, steered by the person's prompt.
 #[tauri::command]
 pub async fn continue_debate(
@@ -697,15 +683,10 @@ pub async fn continue_debate(
         let mut store = state.canvas_store.write().await;
         store.get_session(&session_id).map_err(|e| e.to_string())?
     };
-    let mut debate = session
-        .debates
-        .iter()
-        .find(|d| d.id == debate_id)
-        .ok_or_else(|| "Debate not found".to_string())?
-        .clone();
-    let model_route = route_for_tiles(&state, &session, &debate.source_tile_ids).await?;
-    let models = effective_model_ids(&model_route, &debate.participating_models);
-    let source_content = build_source_content(&session, &debate.source_tile_ids, &models);
+    let (mut debate, provider, models, source_content) = {
+        let settings = state.settings_service.read().await;
+        reopen_debate(&session, &debate_id, settings.get())?
+    };
 
     append_canvas_trace(
         state.twin_store.clone(),
@@ -720,15 +701,17 @@ pub async fn continue_debate(
     .await;
 
     let chair_model =
-        resolve_chair_model(&state.settings_service, &model_route.provider, &models).await;
+        resolve_chair_model(&state.settings_service, &provider, &models).await;
     let runtime = DebateRuntime {
-        window,
+        emit: Box::new(emit_to(window)),
         session_id,
         debate_id,
-        openrouter: state.openrouter.clone(),
-        ollama: state.ollama.clone(),
+        client: ModelClient {
+            provider,
+            openrouter: state.openrouter.clone(),
+            ollama: state.ollama.clone(),
+        },
         canvas_store: state.canvas_store.clone(),
-        provider: model_route.provider.clone(),
         reasoning_effort: request.reasoning_effort.clone(),
         chair_model,
     };
@@ -956,54 +939,11 @@ fn resolve_verdict_winner(
     Err("That model was not in this debate".to_string())
 }
 
-/// Same contract as `emit_persistence_error` but for debates. Emits a
-/// `DebateError` per speaker in the last round so the UI has something
-/// concrete to render.
-fn emit_debate_persist_error(
-    window: &tauri::Window,
-    session_id: &str,
-    debate_id: &str,
-    round_number: u32,
-    debate_state: &Debate,
-    error: &anyhow::Error,
-) {
-    log::error!(
-        "Failed to persist debate '{}' round {} for session '{}': {}",
-        debate_id,
-        round_number,
-        session_id,
-        error
-    );
-
-    let model_ids: Vec<String> = debate_state
-        .rounds
-        .last()
-        .map(|round| round.responses.iter().map(|r| r.model_id.clone()).collect())
-        .unwrap_or_default();
-    let message = format!("Failed to save debate round: {}", error);
-    let targets = if model_ids.is_empty() {
-        vec!["system".to_string()]
-    } else {
-        model_ids
-    };
-    for model_id in targets {
-        let _ = window.emit(
-            "canvas-stream",
-            CanvasStreamEvent::DebateError {
-                session_id: session_id.to_string(),
-                debate_id: debate_id.to_string(),
-                model_id,
-                error: message.clone(),
-                round_number,
-            },
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::canvas::DebateStance;
+    use crate::commands::canvas::test_support::{build_tile, ollama_client};
+    use crate::models::canvas::{ContextMode, DebateStance, SessionCreate};
 
     fn debate_with_stances() -> Debate {
         Debate {
@@ -1017,6 +957,119 @@ mod tests {
             }],
             ..Debate::default()
         }
+    }
+
+    fn source_session(tiles: &[(&str, ContextMode, Option<&str>)]) -> (CanvasSession, Vec<String>) {
+        let prompt_tiles: Vec<_> = tiles
+            .iter()
+            .map(|(id, mode, provider)| {
+                let mut tile = build_tile(id, "Prompt", "model", "Answer", None, None);
+                tile.context_mode = mode.clone();
+                tile.twin_llm_provider = provider.map(str::to_string);
+                tile
+            })
+            .collect();
+        let ids = prompt_tiles.iter().map(|tile| tile.id.clone()).collect();
+        let session = CanvasSession {
+            prompt_tiles,
+            ..Default::default()
+        };
+        (session, ids)
+    }
+
+    fn settings_on(provider: &str) -> UserSettings {
+        UserSettings {
+            twin_llm_provider: provider.to_string(),
+            ollama_model: "llama3.1:8b".to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn debate_runs_where_its_source_answers_ran() {
+        let (plain, ids) = source_session(&[
+            ("a", ContextMode::None, None),
+            ("b", ContextMode::None, None),
+        ]);
+        let route = route_for_tiles(&plain, &ids, &settings_on("ollama")).unwrap();
+        assert_eq!(route.provider, ModelProviderRoute::OpenRouter);
+
+        let (local, ids) = source_session(&[
+            ("a", ContextMode::Twin, Some("ollama")),
+            ("b", ContextMode::FullHistory, Some("ollama")),
+        ]);
+        let route = route_for_tiles(&local, &ids, &settings_on("openrouter")).unwrap();
+        assert_eq!(route.provider, ModelProviderRoute::Ollama);
+
+        // Deleted sources leave only the setting to go by.
+        let route = route_for_tiles(&local, &["gone".to_string()], &settings_on("ollama")).unwrap();
+        assert_eq!(route.provider, ModelProviderRoute::Ollama);
+    }
+
+    #[test]
+    fn debate_refuses_to_mix_local_and_cloud_answers() {
+        for sources in [
+            [
+                ("a", ContextMode::Twin, Some("openrouter")),
+                ("b", ContextMode::Twin, Some("ollama")),
+            ],
+            [
+                ("a", ContextMode::Twin, Some("ollama")),
+                ("b", ContextMode::None, None),
+            ],
+        ] {
+            let (session, ids) = source_session(&sources);
+            let error = route_for_tiles(&session, &ids, &settings_on("openrouter")).unwrap_err();
+            assert!(error.contains("one runtime"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_continued_debate_stays_with_its_source_answers() {
+        let (mut session, ids) = source_session(&[("a", ContextMode::Twin, Some("ollama"))]);
+        session.debates.push(Debate {
+            id: "debate".to_string(),
+            source_tile_ids: ids,
+            participating_models: vec!["model".to_string()],
+            ..Debate::default()
+        });
+
+        let (_, provider, models, source_content) =
+            reopen_debate(&session, "debate", &settings_on("openrouter")).unwrap();
+
+        assert_eq!(provider, ModelProviderRoute::Ollama);
+        assert_eq!(models, ["model"]);
+        assert!(source_content.contains("model answered: Answer"));
+    }
+
+    #[test]
+    fn a_cloud_debate_over_local_answers_is_not_continued() {
+        let (mut session, ids) = source_session(&[("a", ContextMode::Twin, Some("ollama"))]);
+        session.debates.push(Debate {
+            id: "debate".to_string(),
+            source_tile_ids: ids,
+            participating_models: vec!["openai/gpt-4o".to_string(), "qwen3:14b".to_string()],
+            ..Debate::default()
+        });
+
+        let reopened = reopen_debate(&session, "debate", &settings_on("openrouter"));
+
+        let error = reopened.map(|_| ()).unwrap_err();
+        assert!(error.contains("cloud models"), "{error}");
+    }
+
+    #[test]
+    fn a_second_debate_does_not_cover_the_first() {
+        let (mut session, _) = source_session(&[("a", ContextMode::None, None)]);
+        let first = next_debate_position(&session);
+        session.debates.push(Debate {
+            position: first.clone(),
+            ..Debate::default()
+        });
+
+        let second = next_debate_position(&session);
+
+        assert!(second.x >= first.x + first.width, "{second:?}");
     }
 
     #[test]
@@ -1038,5 +1091,53 @@ mod tests {
         let (_, _, stance) = resolve_verdict_winner(&debate, Some("b/two")).unwrap();
         assert_eq!(stance.as_deref(), Some("two's side"));
         assert!(resolve_verdict_winner(&debate, Some("c/three")).is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_save_ends_the_debate_for_the_ui() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_path = dir.path().join("canvas");
+        let mut store = CanvasStore::new(data_path.clone());
+        let session = store
+            .create_session(SessionCreate {
+                title: "Session".to_string(),
+                description: None,
+                tags: Vec::new(),
+            })
+            .unwrap();
+        let debate = debate_with_stances();
+        store.add_debate(&session.id, debate.clone()).unwrap();
+        // A file where the data folder was makes every write fail.
+        std::fs::remove_dir_all(&data_path).unwrap();
+        std::fs::write(&data_path, "").unwrap();
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let runtime = DebateRuntime {
+            emit: Box::new(move |event| sink.lock().unwrap().push(event)),
+            session_id: session.id.clone(),
+            debate_id: debate.id.clone(),
+            client: ollama_client(String::new()),
+            canvas_store: Arc::new(RwLock::new(store)),
+            reasoning_effort: "none".to_string(),
+            chair_model: None,
+        };
+
+        assert!(!runtime.persist(&debate, 1).await);
+
+        assert!(matches!(
+            events.lock().unwrap().as_slice(),
+            [
+                CanvasStreamEvent::DebateError { .. },
+                CanvasStreamEvent::DebateComplete { .. }
+            ]
+        ));
+        let session = runtime
+            .canvas_store
+            .write()
+            .await
+            .get_session(&session.id)
+            .unwrap();
+        assert_eq!(session.debates[0].status, "completed");
+        assert_eq!(session.debates[0].stop_reason.as_deref(), Some("error"));
     }
 }

@@ -5,15 +5,11 @@
 //! sorting on create_time for chronological order.
 
 use crate::models::import::*;
-use crate::services::import::parse_timestamp;
-use anyhow::Result;
+use crate::services::import::{messages_id, parse_timestamp};
+use serde_json::Value;
 
-/// Check if JSON content matches ChatGPT export format.
-pub fn can_parse(content: &str) -> bool {
-    let Ok(data) = serde_json::from_str::<serde_json::Value>(content) else {
-        return false;
-    };
-
+/// Check if parsed JSON matches ChatGPT export format.
+pub fn can_parse(data: &Value) -> bool {
     if let Some(arr) = data.as_array() {
         if arr.is_empty() {
             return false;
@@ -30,8 +26,7 @@ pub fn can_parse(content: &str) -> bool {
 }
 
 /// Parse ChatGPT conversations from JSON content.
-pub fn parse(content: &str) -> Result<Vec<ParsedConversation>> {
-    let data: serde_json::Value = serde_json::from_str(content)?;
+pub fn parse(data: &Value) -> Vec<ParsedConversation> {
     let mut conversations = Vec::new();
 
     if let Some(arr) = data.as_array() {
@@ -40,20 +35,16 @@ pub fn parse(content: &str) -> Result<Vec<ParsedConversation>> {
                 conversations.push(conv);
             }
         }
-    } else if let Some(conv) = parse_single(&data) {
+    } else if let Some(conv) = parse_single(data) {
         conversations.push(conv);
     }
 
     log::info!("Parsed {} ChatGPT conversations", conversations.len());
-    Ok(conversations)
+    conversations
 }
 
-fn parse_single(data: &serde_json::Value) -> Option<ParsedConversation> {
-    let conv_id = data
-        .get("id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("unknown")
-        .to_string();
+fn parse_single(data: &Value) -> Option<ParsedConversation> {
+    let conv_id = data.get("id").and_then(|v| v.as_str()).map(str::to_string);
     let title = data
         .get("title")
         .and_then(|v| v.as_str())
@@ -84,7 +75,7 @@ fn parse_single(data: &serde_json::Value) -> Option<ParsedConversation> {
     };
 
     Some(ParsedConversation {
-        id: conv_id,
+        id: conv_id.unwrap_or_else(|| messages_id("chatgpt", &messages)),
         title,
         platform: "chatgpt".to_string(),
         metadata: ConversationMetadata {
@@ -99,11 +90,9 @@ fn parse_single(data: &serde_json::Value) -> Option<ParsedConversation> {
     })
 }
 
-fn extract_messages_from_mapping(
-    mapping: &serde_json::Map<String, serde_json::Value>,
-) -> Vec<ParsedMessage> {
+fn extract_messages_from_mapping(mapping: &serde_json::Map<String, Value>) -> Vec<ParsedMessage> {
     // Collect messages that have actual content
-    let mut entries: Vec<(&str, &serde_json::Value, f64)> = Vec::new();
+    let mut entries: Vec<(&str, &Value, f64)> = Vec::new();
 
     for (msg_id, node) in mapping {
         if let Some(message) = node.get("message") {
@@ -159,7 +148,7 @@ fn extract_messages_from_mapping(
     messages
 }
 
-fn extract_content(message: &serde_json::Value) -> String {
+fn extract_content(message: &Value) -> String {
     let Some(content_obj) = message.get("content") else {
         return String::new();
     };
@@ -216,16 +205,20 @@ fn extract_content(message: &serde_json::Value) -> String {
 mod tests {
     use super::*;
 
+    fn json(content: &str) -> Value {
+        serde_json::from_str(content).unwrap()
+    }
+
     #[test]
     fn test_can_parse_chatgpt() {
         let content = r#"[{"id":"abc","title":"Test","create_time":1234567890,"mapping":{"n1":{"message":{"content":{"parts":["hello"]},"author":{"role":"user"},"create_time":1234567890}}}}]"#;
-        assert!(can_parse(content));
+        assert!(can_parse(&json(content)));
     }
 
     #[test]
     fn test_rejects_claude_format() {
         let content = r#"[{"uuid":"abc","name":"Test","chat_messages":[]}]"#;
-        assert!(!can_parse(content));
+        assert!(!can_parse(&json(content)));
     }
 
     #[test]
@@ -253,7 +246,7 @@ mod tests {
             }
         }]"#;
 
-        let result = parse(content).unwrap();
+        let result = parse(&json(content));
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].title, "Test Chat");
         assert_eq!(result[0].messages.len(), 2);

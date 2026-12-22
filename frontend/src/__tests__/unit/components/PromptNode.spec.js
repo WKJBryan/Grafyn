@@ -64,8 +64,8 @@ describe('PromptNode', () => {
 
     await wrapper.find('.resize-handle').trigger('mousedown')
 
-    const moveCall = addSpy.mock.calls.find(([evt, fn]) => evt === 'mousemove' && fn.name === 'onResize')
-    const upCall = addSpy.mock.calls.find(([evt, fn]) => evt === 'mouseup' && fn.name === 'stopResize')
+    const moveCall = addSpy.mock.calls.find(([evt]) => evt === 'mousemove')
+    const upCall = addSpy.mock.calls.find(([evt]) => evt === 'mouseup')
     expect(moveCall).toBeTruthy()
     expect(upCall).toBeTruthy()
 

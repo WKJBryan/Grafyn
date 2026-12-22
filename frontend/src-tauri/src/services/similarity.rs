@@ -8,6 +8,7 @@
 //! - `EmbeddingProvider` implementing `SimilarityProvider` via ONNX model or API
 //! - TextTiling accepts `&dyn SimilarityProvider` → swap TfIdf for embeddings = DeepTiling
 
+use crate::services::words::{is_filler, pieces};
 use crate::services::yake::STOPWORDS;
 use std::collections::{HashMap, HashSet};
 
@@ -114,7 +115,7 @@ impl SimilarityProvider for TfIdfProvider {
     fn encode(&self, text: &str) -> SparseTfVector {
         let mut term_counts: HashMap<String, f64> = HashMap::new();
 
-        for word in text.split(|c: char| !c.is_alphanumeric()) {
+        for word in pieces(text).filter(|word| !is_filler(word)) {
             let lower = word.to_lowercase();
             if lower.len() >= self.min_word_len && !self.stopwords.contains(lower.as_str()) {
                 *term_counts.entry(lower).or_default() += 1.0;

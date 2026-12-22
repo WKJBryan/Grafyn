@@ -28,10 +28,6 @@ impl OllamaService {
         self.base_url = normalize_base_url(&base_url);
     }
 
-    pub fn base_url(&self) -> &str {
-        &self.base_url
-    }
-
     pub async fn list_models(&self) -> Result<Vec<AvailableModel>> {
         let response = self
             .client
@@ -67,31 +63,14 @@ impl OllamaService {
             .collect())
     }
 
-    pub async fn status(&self, selected_model: Option<&str>) -> Result<OllamaStatus> {
-        let models = self.list_models().await?;
-        let selected_model_available = selected_model
-            .filter(|model| !model.trim().is_empty())
-            .map(|selected| models.iter().any(|model| model.id == selected))
-            .unwrap_or(false);
-
-        Ok(OllamaStatus {
-            available: true,
-            base_url: self.base_url.clone(),
-            model_count: models.len(),
-            selected_model_available,
-        })
-    }
-
-    /// Non-streaming completion. Used for hidden calls (e.g. sealed twin
-    /// predictions) where nothing renders incrementally; visible canvas
-    /// responses keep using `chat_stream`.
-    pub async fn chat(
+    async fn send_chat(
         &self,
         model: &str,
         messages: Vec<ChatMessage>,
         system_prompt: Option<&str>,
         temperature: Option<f64>,
-    ) -> Result<String> {
+        stream: bool,
+    ) -> Result<reqwest::Response> {
         if model.trim().is_empty() {
             return Err(anyhow::anyhow!(
                 "Select an Ollama model for local vault/twin responses before sending vault context"
@@ -110,15 +89,18 @@ impl OllamaService {
         let request = OllamaChatRequest {
             model: model.to_string(),
             messages: all_messages,
-            stream: false,
+            stream,
             options: temperature.map(|temperature| OllamaOptions { temperature }),
         };
 
-        let response = self
+        let mut call = self
             .client
             .post(format!("{}/api/chat", self.base_url))
-            .json(&request)
-            .timeout(Duration::from_secs(60))
+            .json(&request);
+        if !stream {
+            call = call.timeout(Duration::from_secs(60));
+        }
+        let response = call
             .send()
             .await
             .context("Failed to reach Ollama. Is Ollama running locally?")?;
@@ -133,6 +115,22 @@ impl OllamaService {
             ));
         }
 
+        Ok(response)
+    }
+
+    /// Non-streaming completion. Used for hidden calls (e.g. sealed twin
+    /// predictions) where nothing renders incrementally; visible canvas
+    /// responses keep using `chat_stream`.
+    pub async fn chat(
+        &self,
+        model: &str,
+        messages: Vec<ChatMessage>,
+        system_prompt: Option<&str>,
+        temperature: Option<f64>,
+    ) -> Result<String> {
+        let response = self
+            .send_chat(model, messages, system_prompt, temperature, false)
+            .await?;
         let parsed: OllamaChatResponse = response
             .json()
             .await
@@ -154,45 +152,9 @@ impl OllamaService {
         system_prompt: Option<&str>,
         temperature: Option<f64>,
     ) -> Result<impl futures::Stream<Item = Result<String>>> {
-        if model.trim().is_empty() {
-            return Err(anyhow::anyhow!(
-                "Select an Ollama model for local vault/twin responses before sending vault context"
-            ));
-        }
-
-        let mut all_messages = Vec::new();
-        if let Some(system) = system_prompt {
-            all_messages.push(ChatMessage {
-                role: "system".to_string(),
-                content: system.to_string(),
-            });
-        }
-        all_messages.extend(messages);
-
-        let request = OllamaChatRequest {
-            model: model.to_string(),
-            messages: all_messages,
-            stream: true,
-            options: temperature.map(|temperature| OllamaOptions { temperature }),
-        };
-
         let response = self
-            .client
-            .post(format!("{}/api/chat", self.base_url))
-            .json(&request)
-            .send()
-            .await
-            .context("Failed to reach Ollama. Is Ollama running locally?")?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let error_text = response.text().await.unwrap_or_default();
-            return Err(anyhow::anyhow!(
-                "Ollama API error ({}): {}",
-                status,
-                error_text
-            ));
-        }
+            .send_chat(model, messages, system_prompt, temperature, true)
+            .await?;
 
         // Bytes are decoded via `Utf8ChunkBuffer` rather than
         // `String::from_utf8_lossy` per network chunk: a multibyte UTF-8
@@ -237,14 +199,6 @@ impl OllamaService {
 
         Ok(stream)
     }
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct OllamaStatus {
-    pub available: bool,
-    pub base_url: String,
-    pub model_count: usize,
-    pub selected_model_available: bool,
 }
 
 #[derive(Debug, Serialize)]

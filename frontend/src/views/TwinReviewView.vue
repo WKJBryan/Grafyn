@@ -15,13 +15,6 @@
       </div>
       <div class="header-actions">
         <button
-          class="btn btn-secondary"
-          :disabled="twinStore.runningTwinInference"
-          @click="twinStore.runTwinInference"
-        >
-          {{ twinStore.runningTwinInference ? 'Running...' : 'Run Records' }}
-        </button>
-        <button
           class="btn btn-primary"
           :disabled="twinStore.runningConstitutionInference"
           @click="twinStore.runConstitutionInference"
@@ -68,8 +61,6 @@
         <TwinSetupTab v-else-if="twinStore.activeTab === 'setup'" />
 
         <TwinGuideTab v-else-if="twinStore.activeTab === 'guide'" />
-
-        <TwinConfigTab v-else-if="twinStore.activeTab === 'config'" />
       </main>
     </div>
 
@@ -97,7 +88,6 @@ import TwinDecisionsTab from '@/components/twin/TwinDecisionsTab.vue'
 import TwinMemoryTab from '@/components/twin/TwinMemoryTab.vue'
 import TwinGuideTab from '@/components/twin/TwinGuideTab.vue'
 import TwinSetupTab from '@/components/twin/TwinSetupTab.vue'
-import TwinConfigTab from '@/components/twin/TwinConfigTab.vue'
 import '@/components/twin/twin-workspace.css'
 
 const twinStore = useTwinStore()
@@ -125,10 +115,7 @@ const navGroups = computed(() => [
   {
     id: 'tune',
     label: 'Configure',
-    tabs: [
-      { id: 'setup', label: 'Setup', count: null },
-      { id: 'config', label: 'Config', count: null }
-    ]
+    tabs: [{ id: 'setup', label: 'Setup', count: null }]
   },
   {
     id: 'help',
@@ -142,6 +129,9 @@ const route = useRoute() || { query: {} }
 // mounts, the active tab is (re)computed from the current route query.
 twinStore.activeTab = route.query?.decision ? 'decisions' : 'overview'
 
-onMounted(twinStore.loadWorkspace)
+onMounted(() => {
+  twinStore.loadWorkspace()
+  twinStore.loadDrafts()
+})
 </script>
 

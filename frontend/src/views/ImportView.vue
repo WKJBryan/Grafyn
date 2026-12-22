@@ -2,11 +2,24 @@
   <div class="import-view">
     <div class="import-view-content">
       <div class="import-header">
+        <router-link
+          to="/"
+          class="btn btn-ghost btn-sm"
+        >
+          Back to Notes
+        </router-link>
         <h1>Import Content</h1>
         <p class="subtitle">
           Import conversations, documents, and transcripts as evidence notes
         </p>
       </div>
+
+      <p
+        v-if="error"
+        class="error-text"
+      >
+        {{ error }}
+      </p>
 
       <!-- Step 1: File Selection -->
       <div
@@ -24,12 +37,6 @@
         <p class="help-text">
           Supported formats: ChatGPT conversations.json, Claude .dms/JSON, Grok export, Gemini export, Markdown, TXT, DOCX, PDF, and labeled interview transcripts
         </p>
-        <p
-          v-if="error"
-          class="error-text"
-        >
-          {{ error }}
-        </p>
       </div>
 
       <!-- Step 2: Preview & Select -->
@@ -40,7 +47,7 @@
         <div class="preview-header">
           <div class="preview-info">
             <span class="platform-badge">{{ preview.platform }}</span>
-            <span>{{ totalContentItems }} content item{{ totalContentItems === 1 ? '' : 's' }} found</span>
+            <span>{{ preview.total_items }} content item{{ preview.total_items === 1 ? '' : 's' }} found</span>
           </div>
           <div class="preview-actions">
             <button
@@ -130,33 +137,6 @@
             {{ err }}
           </p>
         </div>
-        <div
-          v-if="result.semantic_link_suggestions?.length"
-          class="semantic-section"
-        >
-          <div class="semantic-title">
-            Semantic Wikilink Suggestions
-          </div>
-          <div
-            v-for="(link, i) in result.semantic_link_suggestions"
-            :key="`${link.from_title}-${link.to_title}-${i}`"
-            class="semantic-row"
-          >
-            <span>[[{{ link.from_title }}]]</span>
-            <span class="semantic-arrow">-&gt;</span>
-            <span>[[{{ link.to_title }}]]</span>
-            <span
-              v-if="link.reason"
-              class="semantic-reason"
-            >{{ link.reason }}</span>
-          </div>
-        </div>
-        <p
-          v-if="result.semantic_link_error"
-          class="help-text"
-        >
-          Semantic wikilink suggestions skipped: {{ result.semantic_link_error }}
-        </p>
         <div class="result-actions">
           <button
             class="btn btn-secondary"
@@ -189,8 +169,7 @@ const selectedIds = ref([])
 const result = ref(null)
 const filePath = ref(null)
 
-const contentItems = computed(() => preview.value?.items || preview.value?.conversations || [])
-const totalContentItems = computed(() => preview.value?.total_items || preview.value?.total_conversations || contentItems.value.length)
+const contentItems = computed(() => preview.value?.items || [])
 
 async function handlePickFile() {
   error.value = null
@@ -262,7 +241,7 @@ function formatDate(dateStr) {
 }
 
 function itemCountLabel(item) {
-  const count = item.messages?.length || 1
+  const count = item.metadata.message_count
   if (item.platform === 'document') return count === 1 ? '1 content block' : `${count} content blocks`
   return `${count} message${count === 1 ? '' : 's'}`
 }
@@ -444,39 +423,6 @@ function itemCountLabel(item) {
   display: flex;
   gap: var(--spacing-sm);
   flex-wrap: wrap;
-}
-
-.semantic-section {
-  margin-top: var(--spacing-md);
-  padding-top: var(--spacing-md);
-  border-top: 1px solid var(--border);
-}
-
-.semantic-title {
-  font-size: 0.85rem;
-  font-weight: 600;
-  color: var(--text-primary);
-  margin-bottom: var(--spacing-sm);
-}
-
-.semantic-row {
-  display: flex;
-  align-items: center;
-  gap: var(--spacing-xs);
-  color: var(--text-secondary);
-  font-size: 0.82rem;
-  padding: 3px 0;
-}
-
-.semantic-arrow {
-  color: var(--text-muted);
-}
-
-.semantic-reason {
-  color: var(--text-muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .btn-sm {

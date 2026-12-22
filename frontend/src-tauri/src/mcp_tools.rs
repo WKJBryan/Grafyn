@@ -11,7 +11,7 @@ use crate::models::note::{ChunkResult, Note, NoteMeta, RelationType, SearchResul
 use crate::services::retrieval::{RecallResult, RetrievalResult};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, Content, ServerCapabilities, ServerInfo};
+use rmcp::model::{CallToolResult, Content, Implementation, ServerCapabilities, ServerInfo};
 use rmcp::{tool, tool_handler, tool_router, ErrorData as McpError, ServerHandler};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -252,8 +252,8 @@ fn recall_payload(result: &RetrievalResult) -> serde_json::Value {
         "title": recalled.title,
         "snippet": recalled.snippet,
         "score": recalled.score,
-        "graph_boost": recalled.graph_boost,
-        "total_score": recalled.total_score,
+        "graph_boost": 0.0,
+        "total_score": recalled.score,
         "tags": recalled.tags,
     })
 }
@@ -500,6 +500,12 @@ impl ServerHandler for GrafynMcpServer {
                     .into(),
             ),
             capabilities: ServerCapabilities::builder().enable_tools().build(),
+            // rmcp's default names rmcp itself.
+            server_info: Implementation {
+                name: "grafyn".into(),
+                version: env!("CARGO_PKG_VERSION").into(),
+                ..Default::default()
+            },
             ..Default::default()
         }
     }
@@ -510,6 +516,19 @@ mod tests {
     use super::*;
     use crate::models::note::NoteStatus;
     use chrono::Utc;
+
+    #[test]
+    fn server_info_names_grafyn() {
+        let vault = tempfile::TempDir::new().unwrap();
+        let data = tempfile::TempDir::new().unwrap();
+        let core = Headless::open(vault.path().to_path_buf(), data.path().to_path_buf())
+            .unwrap_or_else(|err| panic!("{err}"));
+        let info = GrafynMcpServer::new(core).get_info().server_info;
+        assert_eq!(
+            (info.name.as_str(), info.version.as_str()),
+            ("grafyn", env!("CARGO_PKG_VERSION"))
+        );
+    }
 
     #[test]
     fn delete_message_appends_the_index_warning() {
@@ -562,7 +581,6 @@ mod tests {
                 updated_at: now,
                 schema_version: 2,
                 migration_source: None,
-                optimizer_managed: false,
             },
             score: 1.25,
             snippet: "kelp".into(),
