@@ -304,7 +304,7 @@ fn constitution_inference_leaves_the_setup_file_unchanged() {
 }
 
 #[test]
-fn dropping_a_setup_line_removes_its_seeded_principle() {
+fn dropping_a_setup_line_ends_its_seeded_principle() {
     let temp_dir = tempdir().expect("temp dir should be created");
     let mut store = TwinStore::new(temp_dir.path().to_path_buf());
     let setup = |values: &[&str]| ConstitutionSetup {
@@ -316,6 +316,7 @@ fn dropping_a_setup_line_removes_its_seeded_principle() {
             .list_constitution_items()
             .expect("constitution should list")
             .into_iter()
+            .filter(|item| item.validity.is_current(Utc::now()))
             .map(|item| item.claim)
             .collect::<Vec<_>>();
         claims.sort();
@@ -362,13 +363,45 @@ fn dropping_a_setup_line_removes_its_seeded_principle() {
         claims(&store),
         ["Dropped line", "Kept line", "Rejected line"]
     );
-    let dropped = store
+    let (ended, open): (Vec<_>, Vec<_>) = store
         .list_constitution_items()
         .expect("constitution should list")
         .into_iter()
-        .find(|item| item.claim == "Dropped line")
-        .expect("the item from elsewhere should stay");
-    assert_eq!(dropped.source, None);
+        .filter(|item| item.claim == "Dropped line")
+        .partition(|item| item.validity.has_ended(Utc::now()));
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].source.as_deref(), Some("guided_setup"));
+    assert_eq!(ended[0].validity.valid_until, None);
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].source, None);
+
+    // A second save must not end it again, and typing the line again makes it true again.
+    store
+        .save_constitution_setup(setup(&["Kept line"]))
+        .expect("setup should save");
+    let saved = store.list_constitution_items().expect("items");
+    let again = saved.iter().find(|item| item.id == ended[0].id);
+    assert_eq!(
+        again.expect("item stays").validity.validity_history.len(),
+        1
+    );
+    let other = open[0].id.clone();
+    store
+        .change_statement(
+            &other,
+            crate::models::twin::StatementChange::NoLongerTrue {
+                valid_until: None,
+                why: None,
+            },
+        )
+        .expect("the other item should end");
+    store
+        .save_constitution_setup(setup(&["Kept line", "Dropped line"]))
+        .expect("setup should save");
+    assert_eq!(
+        claims(&store),
+        ["Dropped line", "Kept line", "Rejected line"]
+    );
 }
 
 #[test]
@@ -605,7 +638,7 @@ fn items_and_gaps_copied_from_hidden_records_leave_the_context() {
         store
             .run_constitution_inference_with_notes(&[])
             .expect("constitution inference should run");
-        let (_, _, items, gaps, _) = store
+        let (_, _, items, gaps, ..) = store
             .select_twin_context("early mornings", "early mornings", None, 0)
             .expect("context should select");
         assert_eq!((items.len(), gaps.len()), (1, 1));
@@ -613,7 +646,7 @@ fn items_and_gaps_copied_from_hidden_records_leave_the_context() {
         store
             .set_user_record_promotion(&record.id, state, None)
             .expect("promotion should change");
-        let (_, _, items, gaps, _) = store
+        let (_, _, items, gaps, ..) = store
             .select_twin_context("early mornings", "early mornings", None, 0)
             .expect("context should select");
         assert_eq!((items.len(), gaps.len()), (0, 0));
@@ -651,7 +684,7 @@ fn a_private_item_or_gap_hides_its_record_and_siblings_until_taken_back() {
             store.list_action_gaps().expect("gaps").len(),
         );
         assert_eq!(stored, (1, 1), "inference must not copy the record again");
-        let (approved, _, items, gaps, _) = store
+        let (approved, _, items, gaps, ..) = store
             .select_twin_context("early mornings", "early mornings", None, 0)
             .expect("context should select");
         (approved.len(), items.len(), gaps.len())
@@ -709,7 +742,7 @@ fn a_private_item_gap_or_record_hides_every_record_with_its_text() {
             assert!(linked.contains(&first.id) && linked.contains(&second.id));
         }
         let visible = |store: &mut TwinStore| {
-            let (approved, _, items, gaps, _) = store
+            let (approved, _, items, gaps, ..) = store
                 .select_twin_context("early mornings", "early mornings", None, 0)
                 .expect("context should select");
             (approved.len(), items.len(), gaps.len())
@@ -853,7 +886,7 @@ fn a_hidden_copy_does_not_keep_the_same_text_from_a_new_source_away() {
             store
                 .run_constitution_inference()
                 .expect("constitution inference should run");
-            let (_, _, items, _, _) = store
+            let (_, _, items, ..) = store
                 .select_twin_context(claim, claim, None, 0)
                 .expect("context should select");
             assert_eq!(items.len(), 1, "from_setup: {from_setup}");
@@ -1016,8 +1049,7 @@ fn only_endorsed_records_become_active_constitution_items() {
         promotion_state: PromotionState::Candidate,
         created_at: Utc::now(),
         updated_at: Utc::now(),
-        valid_from: None,
-        valid_until: None,
+        validity: Validity::default(),
         links: Vec::new(),
         metadata: HashMap::new(),
     };

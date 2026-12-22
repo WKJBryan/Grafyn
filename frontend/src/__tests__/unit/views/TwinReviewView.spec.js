@@ -7,6 +7,7 @@ const api = vi.hoisted(() => ({
   getReview: vi.fn(),
   resolveEvidence: vi.fn(),
   setPromotion: vi.fn(),
+  changeStatement: vi.fn(),
   listMemoryDigest: vi.fn(),
   reviewMemoryDigestItem: vi.fn(),
   listConstitutionItems: vi.fn(),
@@ -210,6 +211,7 @@ describe('TwinReviewView', () => {
       }
     ])
     api.setPromotion.mockResolvedValue({})
+    api.changeStatement.mockResolvedValue(1)
     api.reviewConstitutionItem.mockResolvedValue({})
     api.reviewActionGap.mockResolvedValue({})
     api.reviewMemoryDigestItem.mockResolvedValue({})
@@ -260,6 +262,111 @@ describe('TwinReviewView', () => {
     await flushPromises()
 
     expect(api.reviewConstitutionItem).toHaveBeenCalledWith('constitution-1', { action: 'keep' })
+  })
+
+  const button = (wrapper, text) => wrapper.findAll('button').find(item => item.text() === text)
+  async function openTab(wrapper, name) {
+    await flushPromises()
+    await wrapper.findAll('.tab-button').find(tab => tab.text().includes(name)).trigger('click')
+    await flushPromises()
+  }
+
+  it('sends unknown dates and a missing reason as empty', async () => {
+    const wrapper = mountView()
+    await openTab(wrapper, 'Memory Review')
+    expect(wrapper.find('.statement-dates').text()).toContain('Start unknown')
+
+    await button(wrapper, 'Changed…').trigger('click')
+    await wrapper.find('.changed-form').trigger('submit')
+    await flushPromises()
+
+    expect(api.changeStatement).toHaveBeenCalledWith('record-1', {
+      kind: 'no_longer_true', valid_until: null, why: null
+    })
+    expect(wrapper.find('.changed-form').exists()).toBe(false)
+  })
+
+  it('says when a statement is not used yet', async () => {
+    const [started] = await api.getReview()
+    const record = { ...started.record, id: 'later', valid_from: new Date(Date.now() + 864e5).toISOString() }
+    started.record.valid_from = '2026-03-04T00:00:00Z'
+    api.getReview.mockResolvedValue([started, { ...started, record }])
+    const wrapper = mountView()
+    await openTab(wrapper, 'Memory Review')
+
+    const dates = wrapper.findAll('.statement-dates').map(item => item.text().includes('Not used until then'))
+    expect(dates).toEqual([false, true])
+  })
+
+  it('replaces a statement with typed text or with one that is true now', async () => {
+    const wrapper = mountView()
+    await openTab(wrapper, 'Memory Review')
+    await button(wrapper, 'Changed…').trigger('click')
+    const form = wrapper.find('.changed-form')
+    await form.find('input[value="replaced"]').setValue()
+    expect(button(wrapper, 'Save').attributes('disabled')).toBeDefined()
+
+    const [newText, why] = form.findAll('textarea')
+    await form.find('input[type="date"]').setValue('2026-03-04')
+    await why.setValue(' It worked,\ntwice ')
+    await form.find('select').setValue('constitution-1')
+    await form.trigger('submit')
+    await flushPromises()
+    const change = {
+      kind: 'replaced',
+      changed_on: new Date(2026, 2, 4).toISOString(),
+      why: ' It worked,\ntwice ',
+      new_text: null,
+      statement_id: 'constitution-1'
+    }
+    expect(api.changeStatement).toHaveBeenLastCalledWith('record-1', change)
+
+    api.changeStatement.mockRejectedValue('The end date is before the start date')
+    await button(wrapper, 'Changed…').trigger('click')
+    await wrapper.find('.changed-form input[value="replaced"]').setValue()
+    await wrapper.find('.changed-form textarea').setValue(' Prefers a working demo ')
+    await wrapper.find('.changed-form').trigger('submit')
+    await flushPromises()
+    expect(api.changeStatement).toHaveBeenLastCalledWith('record-1', {
+      ...change, changed_on: null, why: null, new_text: 'Prefers a working demo', statement_id: null
+    })
+    // A refused change keeps what was typed.
+    expect(wrapper.text()).toContain('The end date is before the start date')
+    expect(wrapper.find('.changed-form textarea').element.value).toBe(' Prefers a working demo ')
+    expect(newText.exists()).toBe(true)
+  })
+
+  it('shows ended statements only as history, with their reason and replacement', async () => {
+    const record = (id, content, extra = {}) => ({
+      record: { id, content, kind: 'preference', promotion_state: 'candidate' },
+      evidence_count: 0,
+      ...extra
+    })
+    const ended = record('old', 'I live near family', { has_ended: true })
+    Object.assign(ended.record, {
+      valid_until: null,
+      validity_history: [{ ended: true, replaced_by: 'new', why: 'They moved' }]
+    })
+    api.getReview.mockResolvedValue([ended, record('new', 'I can live abroad', { has_ended: false })])
+    const [item] = await api.listConstitutionItems()
+    api.listConstitutionItems.mockResolvedValue([{ ...item, has_ended: true }])
+    const wrapper = mountView()
+
+    await openTab(wrapper, 'Memory Review')
+    expect(wrapper.findAll('.record-card')).toHaveLength(1)
+    expect(wrapper.find('.record-card').text()).toContain('I can live abroad')
+    // One digest item and one candidate: the ended candidate waits for no review.
+    expect(wrapper.findAll('.tab-button').find(tab => tab.text().includes('Memory')).text()).toContain('2')
+
+    await wrapper.find('.panel-header select').setValue('ended')
+    const card = wrapper.find('.record-card').text()
+    expect(card).toContain('Ended, date unknown')
+    expect(card).toContain('Replaced by: I can live abroad')
+    expect(card).toContain('Why: They moved')
+
+    await openTab(wrapper, 'Constitution')
+    expect(wrapper.find('details .constitution-card').text()).toContain(item.claim)
+    expect(wrapper.findAll('.constitution-card')).toHaveLength(1)
   })
 
   it('shows constitution source labels and expanded inference summary', async () => {

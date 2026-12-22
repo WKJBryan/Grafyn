@@ -148,6 +148,119 @@ impl SessionTrace {
     }
 }
 
+/// One change of a statement's dates. The history is never rewritten.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ValidityChange {
+    /// When Grafyn learned it.
+    pub recorded_at: DateTime<Utc>,
+    #[serde(default)]
+    pub valid_from: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub valid_until: Option<DateTime<Utc>>,
+    /// The user said it ended. `valid_until` stays empty when they do not know when.
+    #[serde(default)]
+    pub ended: bool,
+    #[serde(default)]
+    pub replaced_by: Option<String>,
+    /// Why the user changed their mind, word for word. The app never writes one.
+    #[serde(default)]
+    pub why: Option<String>,
+}
+
+/// When a statement was true in the user's life. An empty date is an unknown one: never fill
+/// it with the time of an import.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Validity {
+    #[serde(default)]
+    pub valid_from: Option<DateTime<Utc>>,
+    /// The first moment it was no longer true.
+    #[serde(default)]
+    pub valid_until: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub validity_history: Vec<ValidityChange>,
+}
+
+impl Validity {
+    pub fn last(&self) -> Option<&ValidityChange> {
+        self.validity_history.last()
+    }
+
+    pub fn last_recorded_at(&self) -> Option<DateTime<Utc>> {
+        self.last().map(|change| change.recorded_at)
+    }
+
+    pub fn replaced_by(&self) -> Option<&str> {
+        self.last()?.replaced_by.as_deref()
+    }
+
+    /// When Grafyn learned that it ended. A reason added later does not move this.
+    pub fn end_recorded_at(&self) -> Option<DateTime<Utc>> {
+        let ended = self.validity_history.iter().rev();
+        let first = ended.take_while(|change| change.ended).last();
+        first.map(|change| change.recorded_at)
+    }
+
+    pub fn has_ended(&self, now: DateTime<Utc>) -> bool {
+        match self.valid_until {
+            Some(until) => until <= now,
+            None => self.last().is_some_and(|change| change.ended),
+        }
+    }
+
+    /// True now. A statement without dates is.
+    pub fn is_current(&self, now: DateTime<Utc>) -> bool {
+        self.valid_from.is_none_or(|from| from <= now) && !self.has_ended(now)
+    }
+
+    pub fn apply(&mut self, change: ValidityChange) {
+        self.valid_from = change.valid_from;
+        self.valid_until = change.valid_until;
+        self.validity_history.push(change);
+    }
+}
+
+/// What the user says about a statement: a user record or a Constitution item.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StatementChange {
+    /// Sets the start date. Opens an ended statement again.
+    StillTrue {
+        #[serde(default)]
+        valid_from: Option<DateTime<Utc>>,
+    },
+    NoLongerTrue {
+        #[serde(default)]
+        valid_until: Option<DateTime<Utc>>,
+        #[serde(default)]
+        why: Option<String>,
+    },
+    /// By `new_text`, or by the statement `statement_id`.
+    Replaced {
+        #[serde(default)]
+        changed_on: Option<DateTime<Utc>>,
+        #[serde(default)]
+        why: Option<String>,
+        #[serde(default)]
+        new_text: Option<String>,
+        #[serde(default)]
+        statement_id: Option<String>,
+    },
+}
+
+/// What the user used to think, what they think now, and why.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BeliefChange {
+    pub old_id: String,
+    pub old_text: String,
+    pub new_id: Option<String>,
+    pub new_text: Option<String>,
+    /// Whether the new statement is still true.
+    pub new_is_current: bool,
+    pub changed_on: Option<DateTime<Utc>>,
+    pub recorded_at: DateTime<Utc>,
+    pub why: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserRecord {
     pub id: String,
@@ -162,10 +275,8 @@ pub struct UserRecord {
     pub promotion_state: PromotionState,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
-    #[serde(default)]
-    pub valid_from: Option<DateTime<Utc>>,
-    #[serde(default)]
-    pub valid_until: Option<DateTime<Utc>>,
+    #[serde(flatten)]
+    pub validity: Validity,
     #[serde(default)]
     pub links: Vec<RecordLink>,
     #[serde(default)]
@@ -199,8 +310,6 @@ pub struct UserRecordUpdate {
     pub content: Option<String>,
     pub confidence: Option<f32>,
     pub promotion_state: Option<PromotionState>,
-    pub valid_from: Option<DateTime<Utc>>,
-    pub valid_until: Option<DateTime<Utc>>,
     pub links: Option<Vec<RecordLink>>,
     pub metadata: Option<HashMap<String, serde_json::Value>>,
 }
@@ -246,6 +355,9 @@ pub struct ResolvedEvidenceRef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TwinReviewRecord {
     pub record: UserRecord,
+    pub has_ended: bool,
+    /// How many other statements have the same text and change with it.
+    pub copies: usize,
     pub evidence_count: usize,
     #[serde(default)]
     pub latest_evidence: Option<ResolvedEvidenceRef>,
@@ -622,6 +734,18 @@ pub struct ConstitutionItem {
     pub source: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    #[serde(flatten)]
+    pub validity: Validity,
+}
+
+/// A Constitution item as the workspace gets it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShownConstitutionItem {
+    #[serde(flatten)]
+    pub item: ConstitutionItem,
+    pub has_ended: bool,
+    /// How many other statements have the same text and change with it.
+    pub copies: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -816,6 +940,7 @@ pub struct ExportBundle {
     pub approved_user_records: ExportFileSummary,
     pub candidate_user_records: ExportFileSummary,
     pub rejected_user_records: ExportFileSummary,
+    pub belief_changes: ExportFileSummary,
     pub decision_mirror_benchmark: ExportFileSummary,
     pub constitution_items: ExportFileSummary,
     pub action_gaps: ExportFileSummary,

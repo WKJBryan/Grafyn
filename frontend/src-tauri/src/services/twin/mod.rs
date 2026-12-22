@@ -8,6 +8,7 @@
 //!   constitution inference (including interview-note extraction).
 //! - `decisions` -- decision episodes, reflection cards, and sealed twin
 //!   predictions (seal-integrity logic intact, see `attach_prediction`).
+//! - `validity` -- when a statement was true, and what changes of mind teach.
 //! - `digest` -- memory digest clustering and review.
 //! - `export` -- the JSONL/manifest export bundle.
 //!
@@ -21,6 +22,7 @@ mod decisions;
 mod records;
 pub(crate) mod shared;
 mod traces;
+mod validity;
 // The mcp binary (grafyn-mcp) compiles this whole module tree but has no
 // caller for this re-export -- only the desktop app's commands/canvas/context.rs
 // imports `crate::services::twin::parse_twin_prediction`.

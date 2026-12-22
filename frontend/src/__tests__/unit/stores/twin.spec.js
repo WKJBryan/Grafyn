@@ -94,6 +94,25 @@ describe('Twin Store', () => {
     expect(store.setupDraft.twin_name).toBe('Alex')
   })
 
+  it('changeStatement takes over a moved setup line and keeps typed text', async () => {
+    for (const name of ['getReview', 'listMemoryDigest', 'listConstitutionItems', 'listActionGaps', 'listDecisionEpisodes']) {
+      vi.spyOn(apiClient.twin, name).mockResolvedValue([])
+    }
+    const setup = vi.spyOn(apiClient.twin, 'getConstitutionSetup')
+      .mockResolvedValue({ values: ['Family first', 'Honest work'], tastes: ['clean'] })
+    vi.spyOn(apiClient.twin, 'changeStatement').mockResolvedValue(3)
+    const store = useTwinStore()
+    await store.loadDrafts()
+    store.setupDraft.values = 'Family first\nHonest work\nnot saved yet'
+
+    setup.mockResolvedValue({ values: ['Friends too', 'Honest work'], tastes: ['clean'] })
+    expect(await store.changeStatement('c1', { kind: 'no_longer_true' })).toBe(true)
+
+    expect(store.setupDraft.values).toBe('Honest work\nnot saved yet\nFriends too')
+    expect(store.setupDraft.tastes).toBe('clean')
+    expect(store.message.text).toContain('3 statements')
+  })
+
   it('reviewConstitutionItem sets an error message on failure', async () => {
     vi.spyOn(apiClient.twin, 'reviewConstitutionItem').mockRejectedValue(new Error('nope'))
 

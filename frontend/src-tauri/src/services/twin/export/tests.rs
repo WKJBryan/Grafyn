@@ -212,7 +212,7 @@ fn export_redacts_sealed_predictions_and_filters_private_feedback_events() {
         &std::fs::read_to_string(&bundle.manifest_path).expect("manifest should read"),
     )
     .expect("manifest should parse");
-    assert_eq!(manifest["bundle_schema_version"], 6);
+    assert_eq!(manifest["bundle_schema_version"], 7);
     assert_eq!(manifest["split_method"], "fnv1a64-id");
 
     let episodes_content = std::fs::read_to_string(&bundle.decision_episodes.path)
@@ -625,7 +625,7 @@ fn copies_of_a_damaged_record_stay_private_and_those_of_a_deleted_one_do_not() {
         // The first start sets a corrupt file aside, the second no longer sees it.
         for start in 1..=2 {
             let mut store = TwinStore::new(temp_dir.path().to_path_buf());
-            let (_, _, items, gaps, _) = store
+            let (_, _, items, gaps, ..) = store
                 .select_twin_context("secret mornings", "secret mornings", None, 0)
                 .expect("context should select");
             let bundle = store
@@ -701,7 +701,7 @@ fn a_damaged_private_record_still_hides_its_equal_and_its_insight() {
     }
 
     let mut store = TwinStore::new(temp_dir.path().to_path_buf());
-    let (approved, _, items, gaps, _) = store
+    let (approved, _, items, gaps, ..) = store
         .select_twin_context("secret mornings", "secret mornings", None, 0)
         .expect("context should select");
     assert_eq!((approved.len(), items.len(), gaps.len()), (0, 0, 0));
@@ -902,6 +902,9 @@ fn export_withholds_feedback_text_about_answers_that_may_quote_a_private_source(
         let payload = prompt(tile, parent, records);
         trace(&mut store, TraceEventType::PromptSubmitted, payload);
     }
+    let mut payload = prompt("tile-change-of-mind", None, &[]);
+    payload["belief_change_ids"] = json!([secret]);
+    trace(&mut store, TraceEventType::PromptSubmitted, payload);
     trace(
         &mut store,
         TraceEventType::ResponseRegenerated,
@@ -927,6 +930,7 @@ fn export_withholds_feedback_text_about_answers_that_may_quote_a_private_source(
         "tile-twin",
         "tile-follow-up",
         "tile-lost-parent",
+        "tile-change-of-mind",
         "tile-redone",
         "tile-after-debate",
         "tile-private-card",
@@ -1251,11 +1255,11 @@ fn export_split_depends_only_on_record_id() {
         record.id = format!("record-{index}");
         record.content = "Original".to_string();
         record.updated_at = Utc::now();
-        let before = TwinStore::split_for_record(&record, 10, 10);
+        let before = TwinStore::split_for_id(&record.id, 10, 10);
         record.content = format!("Edited {index}");
         record.kind = UserRecordKind::Fact;
         record.updated_at = Utc::now() + chrono::Duration::days(1);
-        assert_eq!(TwinStore::split_for_record(&record, 10, 10), before);
+        assert_eq!(TwinStore::split_for_id(&record.id, 10, 10), before);
     }
 
     // Pinned FNV-1a value: the bucket must not drift across Rust toolchains.
@@ -1265,10 +1269,7 @@ fn export_split_depends_only_on_record_id() {
     for _ in 0..2000 {
         record.id = uuid::Uuid::new_v4().to_string();
         *counts
-            .entry(format!(
-                "{:?}",
-                TwinStore::split_for_record(&record, 10, 10)
-            ))
+            .entry(format!("{:?}", TwinStore::split_for_id(&record.id, 10, 10)))
             .or_insert(0_usize) += 1;
     }
     let holdout = counts.get("Holdout").copied().unwrap_or(0);

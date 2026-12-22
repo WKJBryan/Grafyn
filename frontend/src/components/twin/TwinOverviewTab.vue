@@ -7,7 +7,7 @@
       >
         <span>Constitution</span>
         <strong>{{ twinStore.activeConstitutionCount }}</strong>
-        <small>{{ twinStore.constitutionItems.length }} total items</small>
+        <small>{{ twinStore.openConstitutionItems.length }} total items</small>
       </button>
       <button
         class="metric-tile"

@@ -4,8 +4,8 @@ use crate::models::twin::{
     ConstitutionInferenceSummary, ConstitutionItem, ConstitutionReviewRequest, ConstitutionSetup,
     DecisionEpisode, DecisionEpisodeWithReflections, DecisionOutcomeUpdate, EvidenceRef,
     MemoryDigestItem, MemoryDigestReviewRequest, PromotionState, RecordOrigin, ResolvedEvidenceRef,
-    TraceEvent, TraceEventType, TwinExportRequest, TwinReviewRecord, UserRecord, UserRecordCreate,
-    UserRecordKind,
+    ShownConstitutionItem, StatementChange, TraceEvent, TraceEventType, TwinExportRequest,
+    TwinReviewRecord, UserRecord, UserRecordCreate, UserRecordKind,
 };
 use crate::services::twin::shared::excerpt;
 use crate::AppState;
@@ -39,6 +39,20 @@ pub async fn set_user_record_promotion(
     let mut store = state.twin_store.write().await;
     store
         .set_user_record_promotion(&id, promotion_state, rationale)
+        .map_err(|error| error.to_string())
+}
+
+/// Says that a user record or Constitution item is still true, no longer true or replaced.
+/// Returns how many statements changed: it and its exact copies.
+#[tauri::command]
+pub async fn change_twin_statement(
+    id: String,
+    change: StatementChange,
+    state: State<'_, AppState>,
+) -> Result<usize, String> {
+    let mut store = state.twin_store.write().await;
+    store
+        .change_statement(&id, change)
         .map_err(|error| error.to_string())
 }
 
@@ -103,10 +117,10 @@ pub async fn review_memory_digest_item(
 #[tauri::command]
 pub async fn list_constitution_items(
     state: State<'_, AppState>,
-) -> Result<Vec<ConstitutionItem>, String> {
+) -> Result<Vec<ShownConstitutionItem>, String> {
     let mut store = state.twin_store.write().await;
     store
-        .list_shown_constitution_items()
+        .list_constitution_for_review()
         .map_err(|error| error.to_string())
 }
 

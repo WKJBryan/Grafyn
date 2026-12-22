@@ -357,8 +357,7 @@ mod tests {
                     promotion_state: PromotionState::default_for_origin(&RecordOrigin::User),
                     created_at: Utc::now(),
                     updated_at: Utc::now(),
-                    valid_from: None,
-                    valid_until: None,
+                    validity: Default::default(),
                     links: Vec::new(),
                     metadata: HashMap::new(),
                 };

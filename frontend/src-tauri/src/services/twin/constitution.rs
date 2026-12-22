@@ -6,10 +6,10 @@ use super::TwinStore;
 use super::REVIEW_SUPPORT_COUNT;
 use crate::models::note::Note;
 use crate::models::twin::{
-    ActionGap, ActionGapCreate, ConstitutionInferenceSummary, ConstitutionItem,
+    ActionGap, ActionGapCreate, BeliefChange, ConstitutionInferenceSummary, ConstitutionItem,
     ConstitutionItemCreate, ConstitutionReviewRequest, ConstitutionSetup, ConstitutionStatus,
     DecisionEpisode, EvidenceRef, MemoryDigestAction, PromotionState, RecordOrigin, TraceEventType,
-    TwinContextRecord, UserRecord, UserRecordCreate, UserRecordKind,
+    TwinContextRecord, UserRecord, UserRecordCreate, UserRecordKind, Validity, ValidityChange,
 };
 use crate::services::canvas_block;
 use anyhow::{Context, Result};
@@ -104,7 +104,7 @@ fn constitution_status_from_record(record: &UserRecord) -> ConstitutionStatus {
     }
 }
 
-fn constitution_context_allowed(status: &ConstitutionStatus) -> bool {
+pub(super) fn constitution_context_allowed(status: &ConstitutionStatus) -> bool {
     matches!(
         status,
         ConstitutionStatus::Active | ConstitutionStatus::Candidate | ConstitutionStatus::Softened
@@ -139,7 +139,7 @@ fn is_ranking(record: &UserRecord) -> bool {
 }
 
 /// Whether the app wrote this text: records with an equal one then share nothing of the user's.
-fn has_app_text(record: &UserRecord) -> bool {
+pub(super) fn has_app_text(record: &UserRecord) -> bool {
     is_ranking(record) || is_fixed_sentence(record)
 }
 
@@ -520,13 +520,15 @@ fn action_gap_relevance(gap: &ActionGap, query: &str) -> usize {
     shared_terms(query, &haystack)
 }
 
-/// Approved records, candidate records, Constitution items, action gaps and past decisions.
+/// Approved records, candidate records, Constitution items, action gaps, past decisions and
+/// changes of mind.
 type TwinContext = (
     Vec<TwinContextRecord>,
     Vec<TwinContextRecord>,
     Vec<ConstitutionItem>,
     Vec<ActionGap>,
     Vec<DecisionEpisode>,
+    Vec<BeliefChange>,
 );
 
 /// Every item and gap with the records its text is copied from.
@@ -670,6 +672,7 @@ impl TwinStore {
             source: create.source,
             created_at: now,
             updated_at: now,
+            validity: Validity::default(),
         };
         self.write_constitution_file(&item)?;
         Ok(item)
@@ -790,7 +793,7 @@ impl TwinStore {
         setup.action_tendencies = clean_setup_entries(setup.action_tendencies);
         setup.updated_at = Some(Utc::now());
         // Before the write: if this fails, the saved setup still lists the lines to retry.
-        self.remove_dropped_setup_items(&self.get_constitution_setup()?, &setup)?;
+        self.end_dropped_setup_items(&self.get_constitution_setup()?, &setup)?;
         self.write_pretty_json(&self.setup_path, &setup)?;
 
         let event = self.append_trace_event(
@@ -845,10 +848,12 @@ impl TwinStore {
         let existing_items = self.list_constitution_items()?;
         let existing_gaps = self.list_action_gaps()?;
         let hidden_ids = self.hidden_ids(&existing_items, &existing_gaps)?;
+        let now = Utc::now();
         let records = self
             .record_cache
             .values()
             .filter(|record| constitution_allows_record(record) && !hidden_ids.contains(&record.id))
+            .filter(|record| record.validity.is_current(now))
             .cloned()
             .collect::<Vec<_>>();
         let traces = self.list_session_traces()?;
@@ -858,9 +863,17 @@ impl TwinStore {
             .filter(|event| behavior_event_for_constitution(&event.event_type))
             .count();
         let decisions = self.list_decision_episodes()?;
-        let mut item_keys = existing_items
+        // An ended item keeps its interview from making it again, but not a record that is true.
+        let (ended_items, open_items) = existing_items
             .iter()
             .filter(|item| blocks_same_text(&item.status, &item.id, &hidden_ids))
+            .partition::<Vec<_>, _>(|item| item.validity.has_ended(now));
+        let ended_keys = ended_items
+            .iter()
+            .map(|item| constitution_key(&item.dimension, &item.claim))
+            .collect::<HashSet<_>>();
+        let mut item_keys = open_items
+            .iter()
             .map(|item| constitution_key(&item.dimension, &item.claim))
             .collect::<HashSet<_>>();
         let mut gap_keys = existing_gaps
@@ -872,7 +885,9 @@ impl TwinStore {
         // A note claim quotes the note's opening, so its key changes with every edit there.
         let reviewed_source_ids = existing_items
             .iter()
-            .filter(|item| item.status != ConstitutionStatus::Candidate)
+            .filter(|item| {
+                item.status != ConstitutionStatus::Candidate || item.validity.last().is_some()
+            })
             .flat_map(|item| &item.evidence_refs)
             .filter_map(|evidence| evidence.source_id.clone())
             .collect::<HashSet<_>>();
@@ -903,7 +918,7 @@ impl TwinStore {
                 } else {
                     "constitution_inference"
                 };
-                self.create_constitution_item(ConstitutionItemCreate {
+                let mut item = self.create_constitution_item(ConstitutionItemCreate {
                     claim,
                     dimension,
                     scope: vec!["general".to_string()],
@@ -915,6 +930,10 @@ impl TwinStore {
                     linked_record_ids: vec![record.id.clone()],
                     source: Some(source.to_string()),
                 })?;
+                if record.validity.last().is_some() {
+                    item.validity = record.validity.clone();
+                    self.write_constitution_file(&item)?;
+                }
                 created_constitution_items += 1;
             }
 
@@ -1004,7 +1023,7 @@ impl TwinStore {
                                 constitution_claim_from_interviewer_turn(&turn.content)
                             {
                                 let key = constitution_key(&dimension, &claim);
-                                if item_keys.insert(key) {
+                                if !ended_keys.contains(&key) && item_keys.insert(key) {
                                     self.create_constitution_item(ConstitutionItemCreate {
                                         claim,
                                         dimension,
@@ -1141,6 +1160,7 @@ impl TwinStore {
                 record.promotion_state == PromotionState::Candidate
                     && record_is_vault_derived(record)
                     && !last_promotion_was_manual(record)
+                    && record.validity.last().is_none()
             })
             .filter(|record| {
                 record
@@ -1175,6 +1195,7 @@ impl TwinStore {
             .filter(|item| {
                 item.status == ConstitutionStatus::Candidate
                     && constitution_item_is_vault_derived(item)
+                    && item.validity.last().is_none()
             })
             .filter(|item| {
                 item.evidence_refs
@@ -1337,13 +1358,39 @@ impl TwinStore {
     ) -> Result<TwinContext> {
         let items = self.list_constitution_items()?;
         let gaps = self.list_action_gaps()?;
-        let hidden_ids = self.hidden_ids(&items, &gaps)?;
+        let mut hidden_ids = self.hidden_ids(&items, &gaps)?;
+        let changes = self.select_belief_changes(&items, &hidden_ids, query);
+        self.hide_what_is_not_current(&items, &gaps, &mut hidden_ids);
         let (approved, candidates) = self.select_context_records(record_query, &hidden_ids);
         let (items, gaps) =
             select_constitution_context(items, gaps, &hidden_ids, query, exclude_episode_id);
         let cases =
             self.select_decision_cases(query, exclude_episode_id, max_cases, &hidden_ids)?;
-        Ok((approved, candidates, items, gaps, cases))
+        Ok((approved, candidates, items, gaps, cases, changes))
+    }
+
+    /// Adds what is not true now, and the items and gaps copied from nothing else. Kept apart
+    /// from the other hidden ids because an ended statement may still be shown as the past.
+    fn hide_what_is_not_current(
+        &self,
+        items: &[ConstitutionItem],
+        gaps: &[ActionGap],
+        hidden_ids: &mut HashSet<String>,
+    ) {
+        let now = Utc::now();
+        let records = self.record_cache.values();
+        let records = records.map(|record| (&record.id, &record.validity));
+        let statements = records.chain(items.iter().map(|item| (&item.id, &item.validity)));
+        hidden_ids.extend(
+            statements
+                .filter(|(_, validity)| !validity.is_current(now))
+                .map(|(id, _)| id.clone()),
+        );
+        let copies = linked_records(items, gaps)
+            .filter(|(_, ids)| !ids.is_empty() && ids.iter().all(|id| hidden_ids.contains(id)))
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        hidden_ids.extend(copies);
     }
 
     pub(super) fn constitution_file_path(&self, item_id: &str) -> PathBuf {
@@ -1368,7 +1415,7 @@ impl TwinStore {
             .with_context(|| format!("Failed to parse action gap file: {}", path.display()))
     }
 
-    fn write_constitution_file(&self, item: &ConstitutionItem) -> Result<()> {
+    pub(super) fn write_constitution_file(&self, item: &ConstitutionItem) -> Result<()> {
         let path = self.constitution_file_path(&item.id);
         self.write_pretty_json(&path, item)
     }
@@ -1378,8 +1425,9 @@ impl TwinStore {
         self.write_pretty_json(&path, gap)
     }
 
-    /// Removes the principles seeded from lines the user has taken out of the setup form.
-    fn remove_dropped_setup_items(
+    /// Ends the principles seeded from lines the user has taken out of the setup form. When they
+    /// stopped being true is not known.
+    fn end_dropped_setup_items(
         &self,
         previous: &ConstitutionSetup,
         setup: &ConstitutionSetup,
@@ -1396,17 +1444,25 @@ impl TwinStore {
         };
         let kept = keys(setup);
         let previous = keys(previous);
-        for item in self.list_constitution_items()? {
+        let now = Utc::now();
+        for mut item in self.list_constitution_items()? {
             let key = constitution_key(&item.dimension, &item.claim);
             if item.source.as_deref() == Some("guided_setup")
                 && constitution_context_allowed(&item.status)
                 && previous.contains(&key)
                 && !kept.contains(&key)
+                && !item.validity.has_ended(now)
             {
-                let path = self.constitution_file_path(&item.id);
-                std::fs::remove_file(&path).with_context(|| {
-                    format!("Failed to remove setup principle: {}", path.display())
-                })?;
+                item.updated_at = now;
+                item.validity.apply(ValidityChange {
+                    recorded_at: now,
+                    valid_from: item.validity.valid_from,
+                    valid_until: None,
+                    ended: true,
+                    replaced_by: None,
+                    why: None,
+                });
+                self.write_constitution_file(&item)?;
             }
         }
         Ok(())
@@ -1419,9 +1475,12 @@ impl TwinStore {
     ) -> Result<()> {
         let items = self.list_constitution_items()?;
         let hidden_ids = self.hidden_ids(&items, &self.list_action_gaps()?)?;
+        let now = Utc::now();
+        // A line for something that ended means the user says it is true again.
         let mut created_keys = items
             .iter()
             .filter(|item| blocks_same_text(&item.status, &item.id, &hidden_ids))
+            .filter(|item| !item.validity.has_ended(now))
             .map(|item| constitution_key(&item.dimension, &item.claim))
             .collect::<HashSet<_>>();
 

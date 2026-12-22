@@ -43,7 +43,7 @@
             :key="state"
             :value="state"
           >
-            {{ statusLabel(state) }}
+            {{ recordFilterLabel(state) }}
           </option>
         </select>
       </div>
@@ -64,6 +64,14 @@
           <span>{{ item.evidence_count }} evidence</span>
         </div>
         <p>{{ item.record.content }}</p>
+        <StatementDates
+          :id="item.record.id"
+          :text="item.record.content"
+          :dates="item.record"
+          :state="item.record.promotion_state"
+          :has-ended="item.has_ended"
+          :copies="item.copies"
+        />
         <div class="record-actions">
           <button @click="twinStore.openEvidence(item.record.id)">
             Evidence
@@ -88,9 +96,10 @@
 
 <script setup>
 import { useTwinStore } from '@/stores/twin'
-import { statusLabel, kindLabel } from '@/utils/twinFormat'
+import { statusLabel, kindLabel, recordFilterLabel } from '@/utils/twinFormat'
 import ReviewActions from './ReviewActions.vue'
+import StatementDates from './StatementDates.vue'
 
-const recordStates = ['candidate', 'endorsed', 'private', 'no_train', 'rejected']
+const recordStates = ['candidate', 'endorsed', 'private', 'no_train', 'rejected', 'ended']
 const twinStore = useTwinStore()
 </script>

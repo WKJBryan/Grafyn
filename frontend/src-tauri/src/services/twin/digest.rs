@@ -19,7 +19,7 @@ use std::hash::{Hash, Hasher};
 const MAX_MEMORY_DIGEST_ITEMS: usize = 5;
 
 fn memory_digest_trigger(record: &UserRecord) -> Option<&'static str> {
-    if record.kind == UserRecordKind::Fact {
+    if record.kind == UserRecordKind::Fact || !record.validity.is_current(Utc::now()) {
         return None;
     }
 
