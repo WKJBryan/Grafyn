@@ -141,15 +141,25 @@ impl TwinStore {
         let now = Utc::now();
         let key = normalize_key_text(text);
         let is_app_text = |id: &str| self.record_cache.get(id).is_some_and(is_fixed_sentence);
-        self.possible_copies(items)
+        let open = self
+            .possible_copies(items)
             .filter(|(_, text, _)| normalize_key_text(text) == key)
             .filter(|(.., validity)| !validity.has_end())
-            // With a date, that date becomes its start.
-            .filter(|(.., validity)| changed_on.is_some() || validity.is_current(now))
-            .map(|(id, ..)| id)
-            .filter(|id| !is_app_text(id))
-            .min_by_key(|id| (!self.record_cache.contains_key(*id), *id))
-            .cloned()
+            .filter(|(id, ..)| !is_app_text(id))
+            .map(|(id, _, validity)| (id, validity))
+            .collect::<Vec<_>>();
+        // With a date, that date becomes its start. Without one, a planned copy is still
+        // found so the caller can refuse it instead of making a second current statement.
+        let pick = |only_current: bool| {
+            open.iter()
+                .filter(|(_, validity)| {
+                    !only_current || changed_on.is_some() || validity.is_current(now)
+                })
+                .map(|(id, _)| *id)
+                .min_by_key(|id| (!self.record_cache.contains_key(*id), *id))
+                .cloned()
+        };
+        pick(true).or_else(|| pick(false))
     }
 
     /// Adds one entry to the history of every statement in the group. The one the user chose
@@ -206,7 +216,7 @@ impl TwinStore {
 
         // The new statement first: a failure after it leaves both true, and nothing is lost.
         let mut replacement = None;
-        let saved_replacement = saved_replacement(&group, &change);
+        let saved_replacement = self.saved_or_typed_replacement(&group, &change, &items)?;
         if let Some(new_id) = &saved_replacement {
             // The same change again, for its reason or its date. The new statement can have
             // changed since, and that stands. Only a corrected date moves its start.
@@ -664,6 +674,35 @@ impl TwinStore {
             copies.entry(key).or_default().push(id.clone());
         }
         copies
+    }
+
+    /// The saved replacement, including when the form typed that same text again.
+    fn saved_or_typed_replacement(
+        &self,
+        group: &StatementGroup,
+        change: &StatementChange,
+        items: &[ConstitutionItem],
+    ) -> Result<Option<String>> {
+        if let Some(id) = saved_replacement(group, change) {
+            return Ok(Some(id));
+        }
+        let StatementChange::Replaced {
+            new_text: Some(text),
+            statement_id: None,
+            ..
+        } = change
+        else {
+            return Ok(None);
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let Some(id) = group.validities().find_map(Validity::replaced_by) else {
+            return Ok(None);
+        };
+        let new = self.statement_group(id, items)?;
+        Ok((normalize_key_text(&new.text) == normalize_key_text(text)).then(|| id.to_string()))
     }
 
     /// The Constitution items for the workspace, with what it cannot work out itself.

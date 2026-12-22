@@ -124,13 +124,33 @@ fn blocks_same_text(status: &ConstitutionStatus, id: &str, hidden_ids: &HashSet<
     !constitution_context_allowed(status) || !hidden_ids.contains(id)
 }
 
+/// Note inference stores the sentence under one of these prefixes.
+const NOTE_CLAIM_PREFIXES: [&str; 2] = ["Note-backed preference: ", "Note-backed reasoning pattern: "];
+
+fn without_note_prefix(content: &str) -> &str {
+    NOTE_CLAIM_PREFIXES
+        .iter()
+        .find_map(|prefix| content.strip_prefix(prefix))
+        .unwrap_or(content)
+}
+
+fn push_copy_keys(keys: &mut Vec<String>, content: &str) {
+    keys.push(normalize_key_text(content));
+    if let Some((stated_value, revealed_behavior)) = split_action_gap_claim(content) {
+        keys.push(action_gap_key(&stated_value, &revealed_behavior));
+    }
+}
+
 /// The keys of the item claim and of the gap that inference makes from this text.
+/// A note-backed claim is a copy of the same sentence without the prefix.
 fn copied_texts(content: &str) -> impl Iterator<Item = String> {
-    std::iter::once(normalize_key_text(content)).chain(
-        split_action_gap_claim(content).map(|(stated_value, revealed_behavior)| {
-            action_gap_key(&stated_value, &revealed_behavior)
-        }),
-    )
+    let mut keys = Vec::new();
+    push_copy_keys(&mut keys, content);
+    let sentence = without_note_prefix(content);
+    if sentence != content {
+        push_copy_keys(&mut keys, sentence);
+    }
+    keys.into_iter()
 }
 
 /// Whether this text, or the gap that inference makes from it, is one of `texts`.
@@ -890,12 +910,11 @@ impl TwinStore {
             records
                 .chain(items)
                 .filter(|(_, validity)| validity.has_ended(now))
-                .map(|(text, _)| normalize_key_text(text))
+                .flat_map(|(text, _)| copied_texts(text))
                 .collect::<HashSet<_>>()
         };
         let is_closed_text = |claim: &str| {
-            ended_texts.contains(&normalize_key_text(claim))
-                || is_copy_of_any(claim, &private.user_texts)
+            is_copy_of_any(claim, &ended_texts) || is_copy_of_any(claim, &private.user_texts)
         };
         let mut item_keys = existing_items
             .iter()
@@ -1297,6 +1316,10 @@ impl TwinStore {
         for gap in gaps {
             if is_private(&gap.status, &gap.linked_record_ids) {
                 user_texts.insert(action_gap_key(&gap.stated_value, &gap.revealed_behavior));
+                let stated = without_note_prefix(&gap.stated_value);
+                if stated != gap.stated_value {
+                    user_texts.insert(action_gap_key(stated, &gap.revealed_behavior));
+                }
                 ids.insert(gap.id.clone());
                 ids.extend(gap.linked_record_ids.iter().cloned());
                 private_gaps.push(gap);
@@ -1539,13 +1562,23 @@ impl TwinStore {
                 // The same belief can be in another dimension already, for example picked as a
                 // replacement from a planned day on. Then the line starts on that day too.
                 let text = normalize_key_text(&claim);
-                let dated_copy = items.iter().find(|item| {
+                let dated_item = items.iter().find(|item| {
                     normalize_key_text(&item.claim) == text
                         && constitution_context_allowed(&item.status)
                         && !hidden_ids.contains(&item.id)
                         && item.validity.last().is_some()
                         && !item.validity.has_end()
                 });
+                let dated_record = self.record_cache.values().find(|record| {
+                    normalize_key_text(&record.content) == text
+                        && constitution_allows_record(record)
+                        && !hidden_ids.contains(&record.id)
+                        && record.validity.last().is_some()
+                        && !record.validity.has_end()
+                });
+                let dated_copy = dated_item
+                    .map(|item| item.validity.clone())
+                    .or_else(|| dated_record.map(|record| record.validity.clone()));
                 let mut item = self.create_constitution_item(ConstitutionItemCreate {
                     claim,
                     dimension: dimension.to_string(),
@@ -1558,8 +1591,8 @@ impl TwinStore {
                     linked_record_ids: Vec::new(),
                     source: Some("guided_setup".to_string()),
                 })?;
-                if let Some(copy) = dated_copy {
-                    item.validity = copy.validity.clone();
+                if let Some(validity) = dated_copy {
+                    item.validity = validity;
                     self.write_constitution_file(&item)?;
                 }
             }

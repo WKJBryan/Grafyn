@@ -2034,3 +2034,88 @@ fn private_text_stays_in_after_any_order_of_changes() {
 }
 
 const RANDOM_SEQUENCES: u64 = 8;
+
+#[test]
+fn typing_the_saved_replacement_cannot_clear_a_planned_date() {
+    let (_dir, mut store) = new_store();
+    let rent = add_record(&mut store, "I rent in the city", PromotionState::Endorsed);
+    let later = Some(Utc::now() + Duration::days(30));
+    store
+        .change_statement(&rent, replaced_by_text("I own a house", later, None))
+        .unwrap();
+    let error = store.change_statement(&rent, replaced_by_text("I own a house", None, None));
+    let error = error.unwrap_err().to_string();
+    assert_eq!(error, "Give a date: the new statement has not started yet");
+    assert_eq!(
+        current_ids(&mut store, "rent city house"),
+        std::slice::from_ref(&rent)
+    );
+    let after = store.get_user_record(&rent).unwrap().validity;
+    assert_eq!(after.valid_until, later);
+}
+
+#[test]
+fn a_new_setup_line_takes_the_dates_of_a_user_record_copy() {
+    let (_dir, mut store) = new_store();
+    let rent = add_record(&mut store, "I rent in the city", PromotionState::Endorsed);
+    let later = Some(Utc::now() + Duration::days(30));
+    store
+        .change_statement(&rent, replaced_by_text("I own a house", later, None))
+        .unwrap();
+    save_lines(&mut store, &["I own a house"]);
+    let items = items_with(&store, "I own a house");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].validity.valid_from, later);
+    assert!(!items[0].validity.is_current(Utc::now()));
+}
+
+#[test]
+fn a_private_unprefixed_sentence_hides_the_note_backed_copy() {
+    let sentence = "I prefer secret trains over planes.";
+    let claim = format!("Note-backed preference: {sentence}");
+    let (_dir, mut store) = new_store();
+    let id = add_record(&mut store, sentence, PromotionState::Endorsed);
+    let notes = [note("n1", sentence)];
+    store.run_constitution_inference_with_notes(&notes).unwrap();
+    assert_eq!(items_with(&store, &claim).len(), 1);
+    promote(&mut store, &id, PromotionState::Private);
+    assert_stays_in(&mut store, "secret trains", sentence);
+
+    let (_dir, mut store) = new_store();
+    store.run_constitution_inference_with_notes(&notes).unwrap();
+    let item = items_with(&store, &claim).remove(0).id;
+    review(&mut store, &item, MemoryDigestAction::Private);
+    add_record(&mut store, sentence, PromotionState::Endorsed);
+    assert_stays_in(&mut store, "secret trains", claim.as_str());
+}
+
+#[test]
+fn a_private_gap_hides_the_note_backed_copy_of_its_sentence() {
+    let sentence = "I prefer secret swims but I snooze the alarm";
+    let claim = format!("Note-backed preference: {sentence}");
+    let (_dir, mut store) = new_store();
+    add_record(&mut store, sentence, PromotionState::Endorsed);
+    store.run_constitution_inference_with_notes(&[]).unwrap();
+    let notes = [note("n1", sentence)];
+    store.run_constitution_inference_with_notes(&notes).unwrap();
+    assert_eq!(items_with(&store, &claim).len(), 1);
+    let gap = store.list_action_gaps().unwrap().remove(0);
+    let request = ConstitutionReviewRequest {
+        action: MemoryDigestAction::Private,
+        rationale: None,
+    };
+    store.review_action_gap(&gap.id, request).unwrap();
+    assert_stays_in(&mut store, "secret swims", sentence);
+}
+
+#[test]
+fn a_closed_unprefixed_sentence_blocks_the_note_backed_copy() {
+    let sentence = "I prefer trains over planes.";
+    let claim = format!("Note-backed preference: {sentence}");
+    let (_dir, mut store) = new_store();
+    let id = add_record(&mut store, sentence, PromotionState::Endorsed);
+    store.change_statement(&id, ended(None, None)).unwrap();
+    let notes = [note("n1", sentence)];
+    store.run_constitution_inference_with_notes(&notes).unwrap();
+    assert!(items_with(&store, &claim).is_empty());
+}
