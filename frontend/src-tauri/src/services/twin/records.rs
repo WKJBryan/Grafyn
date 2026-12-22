@@ -133,6 +133,7 @@ impl TwinStore {
                 ended: create.valid_until.is_some(),
                 replaced_by: None,
                 why: None,
+                removed_from_setup: false,
             });
         }
 
@@ -188,7 +189,7 @@ impl TwinStore {
         let records = self.list_user_records()?;
         let mut review = Vec::with_capacity(records.len());
         let now = Utc::now();
-        let counts = self.current_text_counts(&self.list_constitution_items()?, now);
+        let counts = self.open_text_counts(&self.list_constitution_items()?, now);
 
         for record in records {
             let evidence = self.resolve_evidence_refs(&record.evidence_refs)?;

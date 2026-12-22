@@ -71,24 +71,25 @@
           :state="item.record.promotion_state"
           :has-ended="item.has_ended"
           :copies="item.copies"
-        />
-        <div class="record-actions">
-          <button @click="twinStore.openEvidence(item.record.id)">
-            Evidence
-          </button>
-          <button @click="twinStore.setPromotion(item.record.id, 'endorsed')">
-            Endorse
-          </button>
-          <button @click="twinStore.setPromotion(item.record.id, 'private')">
-            Private
-          </button>
-          <button @click="twinStore.setPromotion(item.record.id, 'no_train')">
-            No Train
-          </button>
-          <button @click="twinStore.setPromotion(item.record.id, 'rejected')">
-            Reject
-          </button>
-        </div>
+        >
+          <div class="record-actions">
+            <button @click="twinStore.openEvidence(item.record.id)">
+              Evidence
+            </button>
+            <button @click="twinStore.setPromotion(item.record.id, 'endorsed')">
+              Endorse
+            </button>
+            <button @click="twinStore.setPromotion(item.record.id, 'private')">
+              Private
+            </button>
+            <button @click="twinStore.setPromotion(item.record.id, 'no_train')">
+              No Train
+            </button>
+            <button @click="twinStore.setPromotion(item.record.id, 'rejected')">
+              Reject
+            </button>
+          </div>
+        </StatementDates>
       </article>
     </section>
   </section>

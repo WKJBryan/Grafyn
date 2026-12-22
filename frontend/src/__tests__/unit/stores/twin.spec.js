@@ -113,6 +113,24 @@ describe('Twin Store', () => {
     expect(store.message.text).toContain('3 statements')
   })
 
+  it('changeStatement counts as saved when only the setup reload fails', async () => {
+    const review = vi.spyOn(apiClient.twin, 'getReview').mockResolvedValue([])
+    for (const name of ['listMemoryDigest', 'listConstitutionItems', 'listActionGaps', 'listDecisionEpisodes']) {
+      vi.spyOn(apiClient.twin, name).mockResolvedValue([])
+    }
+    const setup = vi.spyOn(apiClient.twin, 'getConstitutionSetup').mockResolvedValue({ values: ['Closed line'] })
+    vi.spyOn(apiClient.twin, 'changeStatement').mockResolvedValue(1)
+    const store = useTwinStore()
+    await store.loadDrafts()
+
+    setup.mockRejectedValue('locked')
+    expect(await store.changeStatement('c1', { kind: 'no_longer_true' })).toBe(true)
+    expect(store.message.type).toBe('success')
+    expect(review).toHaveBeenCalled()
+    // The form still holds the closed line, so it must not be saved.
+    expect(store.setupLoaded).toBe(false)
+  })
+
   it('reviewConstitutionItem sets an error message on failure', async () => {
     vi.spyOn(apiClient.twin, 'reviewConstitutionItem').mockRejectedValue(new Error('nope'))
 

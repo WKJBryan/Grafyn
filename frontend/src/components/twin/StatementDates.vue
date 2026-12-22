@@ -65,6 +65,9 @@
         >
       </label>
       <small>Leave the date empty if you don't know it.</small>
+      <small v-if="kind === 'still_true' && last?.ended">
+        This also takes away the end date, the reason and the replacement you gave before.
+      </small>
 
       <template v-if="kind === 'replaced'">
         <label class="outcome-field">
@@ -92,7 +95,7 @@
             </option>
           </select>
         </label>
-        <small v-if="isPrivate">The new one is kept private too.</small>
+        <small v-if="isPrivate && !isSavedReplacement">The new one is kept private too.</small>
       </template>
 
       <label
@@ -125,6 +128,9 @@
         </button>
       </div>
     </form>
+    <!-- The card's review buttons: they can move the card to another list, and what is typed
+         in the form would be lost. -->
+    <slot v-if="!open" />
   </div>
 </template>
 
@@ -162,6 +168,9 @@ const statementId = ref('')
 const last = computed(() => props.dates.validity_history?.at(-1))
 const isPrivate = computed(() => ['private', 'no_train'].includes(props.state))
 const isRejected = computed(() => ['rejected', 'not_me'].includes(props.state))
+const isSavedReplacement = computed(() =>
+  Boolean(statementId.value) && !newText.value.trim() && statementId.value === last.value?.replaced_by
+)
 const replacementText = computed(() =>
   twinStore.statements.find(item => item.id === last.value?.replaced_by)?.text || 'a statement that is gone'
 )
@@ -199,14 +208,22 @@ function toggle() {
   kind.value = statementId.value ? 'replaced' : 'no_longer_true'
 }
 
+// A day that was not touched keeps its stored moment: in another time zone than the one it was
+// typed in, the same moment reads as another day.
+function dayToSend(day, stored) {
+  return day === isoToDay(stored) ? stored || null : dayToIso(day)
+}
+
 async function save() {
   const reason = why.value.trim() ? why.value : null
   const text = newText.value.trim()
+  const start = dayToSend(since.value, props.dates.valid_from)
+  const end = dayToSend(until.value, props.dates.valid_until)
   const change = {
-    still_true: () => ({ valid_from: dayToIso(since.value) }),
-    no_longer_true: () => ({ valid_until: dayToIso(until.value), why: reason }),
+    still_true: () => ({ valid_from: start }),
+    no_longer_true: () => ({ valid_until: end, why: reason }),
     replaced: () => ({
-      changed_on: dayToIso(until.value),
+      changed_on: end,
       why: reason,
       new_text: text || null,
       statement_id: text ? null : statementId.value

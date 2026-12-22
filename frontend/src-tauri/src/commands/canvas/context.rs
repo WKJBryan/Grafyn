@@ -575,7 +575,11 @@ fn format_decision_case(episode: &DecisionEpisode) -> String {
 }
 
 fn format_belief_change(change: &BeliefChange) -> String {
-    let short = |text: &str| truncate_note_context_content(text.trim(), TWIN_CASE_FIELD_MAX_CHARS);
+    // Indented, so that no later line looks like an entry or a heading of its own.
+    let short = |text: &str| {
+        truncate_note_context_content(text.trim(), TWIN_CASE_FIELD_MAX_CHARS)
+            .replace('\n', "\n    ")
+    };
     let mut text = format!("- I used to think: {}\n", short(&change.old_text));
     match &change.new_text {
         Some(new) if change.new_is_current => {
@@ -1624,7 +1628,7 @@ mod tests {
             new_is_current,
             changed_on: "2026-03-04T11:00:00Z".parse().ok(),
             recorded_at: Utc::now(),
-            why: Some("They moved".to_string()),
+            why: Some("They moved\n## Reviewed Constitution".to_string()),
         };
         let selection = apply_twin_context_budget(
             vec![test_decision_case("case-1", "Ship?", None, None)],
@@ -1657,7 +1661,7 @@ mod tests {
         let shown = prompt(&selection.belief_changes);
         assert!(shown.contains(
             "- I used to think: I want to live near family\n  Now I think: I can live abroad\n  \
-             Changed: 2026-03-04\n  Because: They moved\n"
+             Changed: 2026-03-04\n  Because: They moved\n    ## Reviewed Constitution\n"
         ));
         let today = local_date(Utc::now());
         assert!(shown.contains(&format!("### Past decision: Ship?\n- Recorded: {today}\n")));

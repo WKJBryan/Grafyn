@@ -1,3 +1,4 @@
+use super::constitution::normalize_key_text;
 #[cfg(test)]
 use super::decisions::parse_twin_prediction;
 #[cfg(test)]
@@ -5,19 +6,19 @@ use super::records::fixed_sentence;
 use super::records::is_fixed_sentence;
 use super::shared::{fnv1a64, payload_string};
 use super::TwinStore;
+use crate::models::twin::{
+    ConstitutionItem, DecisionEpisode, EvidenceRef, ExportBundle, ExportFileSummary,
+    PromotionState, ReflectionCard, SessionTrace, TraceEvent, TraceEventType, TwinExportRequest,
+    TwinPrediction, UserRecord, Validity,
+};
 #[cfg(test)]
 use crate::models::twin::{
     ConstitutionStatus, DecisionEpisodeCreate, DecisionOutcomeUpdate, PrimitiveDecisionAssessment,
     RecordOrigin, UserRecordCreate,
 };
-use crate::models::twin::{
-    DecisionEpisode, EvidenceRef, ExportBundle, ExportFileSummary, PromotionState, ReflectionCard,
-    SessionTrace, TraceEvent, TraceEventType, TwinExportRequest, TwinPrediction, UserRecord,
-    Validity,
-};
 use crate::services::atomic_io::write_atomic;
 use anyhow::{Context, Result};
-use chrono::{DateTime, Utc};
+use chrono::{Local, Utc};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
@@ -35,23 +36,21 @@ enum ExportSplit {
     Holdout,
 }
 
-/// Adds whether the statement is true now and how its dates changed. The reasons are only in
-/// the belief changes, and the ids of private replacements nowhere.
-fn finish_validity(
-    value: &mut Value,
-    validity: &Validity,
-    now: DateTime<Utc>,
-    private_ids: &HashSet<String>,
-) {
-    let mut history = validity.validity_history.clone();
-    for change in &mut history {
+/// The reasons are only in the belief changes, and the ids of private replacements nowhere.
+fn clean_history(validity: &mut Validity, private_ids: &HashSet<String>) {
+    for change in &mut validity.validity_history {
         change.why = None;
         change
             .replaced_by
             .take_if(|new_id| private_ids.contains(new_id));
     }
-    value["is_current"] = json!(validity.is_current(now));
-    value["validity_history"] = json!(history);
+}
+
+#[derive(Serialize)]
+struct ExportedItem<'a> {
+    #[serde(flatten)]
+    item: &'a ConstitutionItem,
+    is_current: bool,
 }
 
 /// Removes what the model wrote from its context, and returns how many predictions had some.
@@ -221,12 +220,21 @@ impl TwinStore {
         // that may quote it. Unknown sources count as private ones.
         let items = self.list_constitution_items()?;
         let gaps = self.list_action_gaps()?;
-        let private_ids = self.private_ids(&items, &gaps)?;
-        let all_belief_changes = self.belief_changes(&items, &HashSet::new()).len();
+        let private = self.private_ids(&items, &gaps)?;
+        // From every item, because a private or rejected copy speaks for the whole change.
+        let hidden_ids = self.hidden_ids(&private, &items, &gaps);
+        let belief_changes = self.belief_changes(&items, &hidden_ids, &private.texts);
+        let all_belief_changes = self
+            .belief_changes(&items, &HashSet::new(), &HashSet::new())
+            .len();
+        let private_ids = private.ids;
         let (private_items, mut constitution_items): (Vec<_>, Vec<_>) = items
             .into_iter()
             .partition(|item| private_ids.contains(&item.id));
         constitution_items.retain(|item| !self.is_retired_copy(item));
+        let listed_items = constitution_items.len();
+        constitution_items.retain(|item| !item.validity.was_removed_from_setup());
+        let removed_setup_lines = listed_items - constitution_items.len();
         let (private_gaps, mut action_gaps): (Vec<_>, Vec<_>) = gaps
             .into_iter()
             .partition(|gap| private_ids.contains(&gap.id));
@@ -386,6 +394,7 @@ impl TwinStore {
         let mut included_record_ids = Vec::new();
 
         let now = Utc::now();
+        let mut split_by_text = HashMap::new();
         let ended_records = records
             .iter()
             .filter(|record| record.validity.has_ended(now))
@@ -400,8 +409,10 @@ impl TwinStore {
             record
                 .links
                 .retain(|link| !private_ids.contains(&link.target_record_id));
+            clean_history(&mut record.validity, &private_ids);
             let mut value = Self::record_to_export_value(&record);
-            finish_validity(&mut value, &record.validity, now, &private_ids);
+            value["is_current"] = json!(record.validity.is_current(now));
+            value["validity_history"] = json!(record.validity.validity_history);
             if withheld {
                 withhold_feedback_text(&mut value["metadata"]);
             }
@@ -411,7 +422,12 @@ impl TwinStore {
                 PromotionState::Endorsed => {
                     included_record_ids.push(record.id.clone());
                     approved_lines.push(line.clone());
-                    match Self::split_for_id(&record.id, eval_percentage, holdout_percentage) {
+                    let split = Self::split_for_id(&record.id, eval_percentage, holdout_percentage);
+                    let strictest = split_by_text
+                        .entry(normalize_key_text(&record.content))
+                        .or_insert(split);
+                    *strictest = split.max(*strictest);
+                    match split {
                         ExportSplit::Train => train_lines.push(line),
                         ExportSplit::Eval => eval_lines.push(line),
                         ExportSplit::Holdout => holdout_lines.push(line),
@@ -434,15 +450,19 @@ impl TwinStore {
         self.write_jsonl_file(&eval_path, &eval_lines)?;
         self.write_jsonl_file(&holdout_path, &holdout_lines)?;
 
-        let belief_change_lines = self
-            .belief_changes(&constitution_items, &private_ids)
+        let belief_change_lines = belief_changes
             .iter()
             .map(|change| {
-                // The stricter split of the two: a training row must not tell a held-out belief.
-                let split = std::iter::once(&change.old_id)
-                    .chain(&change.new_id)
-                    .map(|id| Self::split_for_id(id, eval_percentage, holdout_percentage))
-                    .max();
+                // The strictest split of both statements and of every record with their text:
+                // a training row must not tell a held-out belief.
+                let ids = std::iter::once(&change.old_id).chain(&change.new_id);
+                let texts = std::iter::once(&change.old_text).chain(&change.new_text);
+                let split =
+                    ids.map(|id| Self::split_for_id(id, eval_percentage, holdout_percentage))
+                        .chain(texts.filter_map(|text| {
+                            split_by_text.get(&normalize_key_text(text)).copied()
+                        }))
+                        .max();
                 let mut value = serde_json::to_value(change)?;
                 value["split"] = json!(split);
                 serde_json::to_string(&value)
@@ -481,9 +501,12 @@ impl TwinStore {
             .iter_mut()
             .map(|item| {
                 clean_evidence(&mut item.evidence_refs);
-                let mut value = serde_json::to_value(&*item)?;
-                finish_validity(&mut value, &item.validity, now, &private_ids);
-                serde_json::to_string(&value)
+                clean_history(&mut item.validity, &private_ids);
+                // Straight to text: a detour over a JSON value turns 0.9 into 0.8999999761581421.
+                serde_json::to_string(&ExportedItem {
+                    is_current: item.validity.is_current(now),
+                    item,
+                })
             })
             .collect::<std::result::Result<Vec<_>, _>>()?;
         self.write_jsonl_file(&constitution_path, &constitution_lines)?;
@@ -583,8 +606,11 @@ impl TwinStore {
             // old belief for a current one. What Grafyn knew at a time T is the last history
             // entry recorded by then; before the first, the dates were unknown and the statement
             // counted as true. belief_changes has each change of mind with the user's reason and
-            // its own split.
+            // its own split. valid_from, valid_until and changed_on are the user's local midnight
+            // written in UTC; local_utc_offset is this machine's offset at the time of the
+            // export. Lines only taken out of the setup form are left out and counted.
             "bundle_schema_version": 7,
+            "local_utc_offset": Local::now().offset().to_string(),
             // shortcut: split assignments changed once when the hash moved to FNV-1a over
             // record.id; external harnesses must not mix holdouts across split_method values.
             "split_method": "fnv1a64-id",
@@ -643,6 +669,7 @@ impl TwinStore {
                 "prediction_texts": withheld_predictions,
                 "feedback_texts": withheld_feedback_texts,
                 "belief_changes": all_belief_changes.saturating_sub(belief_change_lines.len()),
+                "removed_setup_lines": removed_setup_lines,
             }
         });
         self.write_pretty_json(&manifest_path, &manifest)?;
