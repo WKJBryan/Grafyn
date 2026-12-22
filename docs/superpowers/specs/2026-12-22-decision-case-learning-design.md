@@ -176,6 +176,8 @@ The likely shape: one `Claim` with a kind (fact, preference, rule, gap), your wo
 
 ## Building it
 
+**Order:** the audit (PR 152) merges first, then the belief-dates project, then this one. The first PR here changes some of the same files as belief dates (`models/twin.rs`, `records.rs`, `export.rs`), so the two are not built at the same time.
+
 Small PRs, each useful alone. Each one updates the docs and passes all suites, and clippy for both feature sets.
 
 | PR | What | Main tests |
@@ -191,6 +193,7 @@ After PR 2, read about 20 real chats first and look at how many cases you approv
 ## Left out on purpose
 
 - **Facts and self-statements as claims.** Better after the claim types are merged. Until then, your corrections and insights stay records, as today.
+- **Linking a change of mind to the old belief.** You want this, and it needs the "Replaced" action from the belief-dates project. It is the first follow-up once both are in: the miner suggests which record a case replaces, quotes your reason, and you click. Until then, a change of mind you state in a chat shows up as an ordinary case with your reason.
 - **New knowledge notes from transcripts.** The imported note already holds that knowledge in the original words. An AI-written copy would be a paraphrase.
 - **The decision-style interview and the voice bank.** Both are in Phase 2 of the roadmap, but neither needs the miner. Each is a small project of its own.
 - **Decision tables from Excel or CSV.** They are in the September design, need no AI, and can be a separate import.
