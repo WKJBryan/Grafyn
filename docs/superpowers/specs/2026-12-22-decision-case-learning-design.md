@@ -20,6 +20,8 @@ One case looks like this:
 | Reasons | same sentence, or others | always yours; empty if you gave none |
 | Date, source | 2 March 2025, "Van repair costs" (ChatGPT) | from the source |
 
+One exception: when you clicked your choice (a debate side, a ranking), the choice is shown as "you picked: ..." with the option's own text, marked as not your words. The exact quote is then the reason you typed. A click without a typed reason makes no case and stays a record, as today.
+
 The rule behind the whole design: **the model points, the code copies.** The model's own text is never stored or shown as yours.
 
 ## What the code and a trial showed
