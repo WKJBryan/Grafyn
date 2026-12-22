@@ -351,16 +351,22 @@ describe('TwinReviewView', () => {
   })
 
   it('hides the review buttons of a card while its form is open', async () => {
+    const [item] = await api.listConstitutionItems()
+    api.listConstitutionItems.mockResolvedValue([item, { ...item, id: 'constitution-2', has_ended: true }])
     const wrapper = mountView()
-    for (const [tab, name] of [['Memory Review', 'Endorse'], ['Constitution', 'Keep']]) {
+    for (const [tab, selector, name] of [
+      ['Memory Review', '.record-card', 'Endorse'],
+      ['Constitution', '.constitution-card', 'Keep'],
+      ['Constitution', 'details .constitution-card', 'Keep']
+    ]) {
       await openTab(wrapper, tab)
-      const card = wrapper.find('.record-card, .constitution-card')
+      const card = wrapper.find(selector)
       const reviewButton = () => card.findAll('button').some(item => item.text() === name)
-      expect(reviewButton(), tab).toBe(true)
+      expect(reviewButton(), selector).toBe(true)
       await button(card, 'Changed…').trigger('click')
-      expect(reviewButton(), tab).toBe(false)
+      expect(reviewButton(), selector).toBe(false)
       await button(card, 'Cancel').trigger('click')
-      expect(reviewButton(), tab).toBe(true)
+      expect(reviewButton(), selector).toBe(true)
     }
   })
 

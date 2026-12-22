@@ -172,23 +172,38 @@ fn unknown_dates_stay_unknown_and_old_files_stay_true() {
     let id = add_record(&mut store, OLD, PromotionState::Endorsed);
     store.run_constitution_inference().expect("inference");
     let item = store.list_constitution_items().unwrap().remove(0);
-    for path in [
+    let paths = [
         dir.path().join("records").join(format!("{id}.json")),
         store.constitution_file_path(&item.id),
-    ] {
-        let mut old_file: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        for key in ["valid_from", "valid_until", "validity_history"] {
-            old_file.as_object_mut().unwrap().remove(key).expect(key);
+    ];
+    let make_old = |change: &dyn Fn(&mut Value)| {
+        for path in &paths {
+            let mut file: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            change(&mut file);
+            std::fs::write(path, file.to_string()).unwrap();
         }
-        std::fs::write(&path, old_file.to_string()).unwrap();
-    }
+    };
+    make_old(&|file| {
+        for key in ["valid_from", "valid_until", "validity_history"] {
+            file.as_object_mut().unwrap().remove(key).expect(key);
+        }
+    });
 
     let mut store = TwinStore::new(dir.path().to_path_buf());
     let ids = current_ids(&mut store, "quiet mornings");
     assert!(ids.contains(&id) && ids.contains(&item.id), "{ids:?}");
 
     store.change_statement(&id, ended(None, Some(" "))).unwrap();
+    // The first version of the history did not mark lines that were taken out of Setup. Such
+    // an entry reads as a normal close.
+    make_old(&|file| {
+        let entry = file["validity_history"][0].as_object_mut().unwrap();
+        entry.remove("removed_from_setup").expect("the mark");
+    });
     let mut store = TwinStore::new(dir.path().to_path_buf());
+    let items = store.list_constitution_items().unwrap();
+    assert!(items[0].validity.has_ended(Utc::now()));
+    assert!(!items[0].validity.was_removed_from_setup());
     let record = store.get_user_record(&id).unwrap();
     assert_eq!(record.validity.valid_from, None);
     assert_eq!(record.validity.valid_until, None);
