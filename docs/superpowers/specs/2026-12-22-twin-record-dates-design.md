@@ -1,12 +1,12 @@
 # Start and end dates for twin records
 
-Status: the owner approved the Changed form (type or pick), dates on Constitution items, and dates on past decisions on 2026-12-22. Open: whether closed records stay in the training files (section 7). Nothing is built. This is Phase 4 of `TWIN_ACCURACY_ROADMAP.md`, reduced to the smallest version that works end to end.
+Status: the owner approved the Changed form (type or pick), dates on Constitution items, and dates on past decisions on 2026-12-22. The owner also decided that closed records stay in the training files, so that a model can learn how they change their mind, and that this must rest on the reason for the change. Open: whether the twin's own prompt shows changes too (section 6). Nothing is built. This is Phase 4 of `TWIN_ACCURACY_ROADMAP.md`, reduced to the smallest version that works end to end.
 
 Written against commit `34fc8aa` (PR #152), which is not merged yet. All file references are to that commit.
 
 ## Outcome
 
-When the owner changes their mind, the old statement is closed, not overwritten. The twin uses only what is true now. The old statement stays visible as history, and an old prediction keeps what was known when it was made.
+When the owner changes their mind, the old statement is closed, not overwritten. The twin uses only what is true now. The old statement stays visible as history, and an old prediction keeps what was known when it was made. Each change also keeps the owner's reason, because the reason shows how they think.
 
 "Statement" below means a User Record or a Constitution item.
 
@@ -22,6 +22,7 @@ When the owner changes their mind, the old statement is closed, not overwritten.
 | "Run Constitution" makes an item again when the existing one is hidden. | `blocks_same_text` | Without a rule, a closed item made from a note comes back. |
 | Past decisions are in the prompt without a date, with the instruction to weigh them above records. | `format_decision_case`, `build_twin_context_prompt` | An old decision can overrule a new statement. |
 | No screen or command creates a record from typed text. | `commands/twin.rs` | "Replace" needs one. |
+| Nothing asks why a statement changed. `RecordLink` holds only a type and an id. | `models/twin.rs` | Without the reason, a change shows what happened and not the thinking. |
 
 ## Design
 
@@ -38,6 +39,8 @@ pub struct ValidityChange {
     /// The owner said it ended. `valid_until` stays empty when they don't know when.
     pub ended: bool,
     pub replaced_by: Option<String>,
+    /// The owner's own words. Empty when they gave no reason; the app never writes one.
+    pub why: Option<String>,
 }
 ```
 
@@ -59,9 +62,11 @@ One new button, **Changed…**, on each User Record and Constitution card. It op
 - **No longer true:** with an optional end date.
 - **Replaced:** type the new text or pick an existing record, with an optional date of change. The new statement gets a `supersedes` link to the old one and counts as endorsed, because the owner said it.
 
+**No longer true** and **Replaced** also ask "What changed your mind?". The answer is stored word for word. It can stay empty and be added later, and Grafyn never fills in a reason of its own.
+
 Nothing closes without Save. Grafyn shows dates and never closes or replaces a statement because another is newer.
 
-The record filter gets a **No longer true** choice. Closed records appear there with their dates, state and replacement, and leave the other lists and the review count. Closed Constitution items move to a collapsed History section in their tab.
+The record filter gets a **No longer true** choice. Closed records appear there with their dates, reason, state and replacement, and leave the other lists and the review count. Closed Constitution items move to a collapsed History section in their tab.
 
 ### 4. Copies follow
 
@@ -75,6 +80,7 @@ The record filter gets a **No longer true** choice. Closed records appear there 
 - Closing never changes a statement's state. A closed Private or No Train record keeps hiding itself and its copies, because `private_ids` does not look at dates.
 - If the old statement is covered by `private_ids`, a typed replacement starts as Private, or No Train if the old one was. Otherwise the new text could reveal the old. A picked record that is not already Private or No Train is changed the same way.
 - The export drops `supersedes` links and `replaced_by` ids that point to a private statement.
+- A reason can quote both statements. If either is covered by `private_ids`, the reason and the whole change row stay out of the export.
 
 ### 6. Prompts and sealed predictions
 
@@ -82,12 +88,16 @@ The record filter gets a **No longer true** choice. Closed records appear there 
 - The set of records in a prompt changes, so `TWIN_CONTEXT_VERSION` moves to `ctx-v4`, and the harness can keep old and new predictions apart.
 - A sealed prediction stores the ids of what it saw. A replacement is a new record and no text is edited, so an old id always leads to the old text.
 - Each past decision in the prompt gets the date it was recorded, and the prompt says that a newer statement may reflect a change of mind but is not right merely because it is newer.
+- **Open question for the owner:** Grafyn trains no model, so its own twin learns from a change only if the prompt shows it. Proposed: a short "How I changed my mind" section with at most three changes that fit the question and have a reason, written as "I used to think …. Now I think …, because …". The old text is then in the prompt only as the past, never as a current record. Changes with a private or rejected statement on either side are left out. The ids of both statements go into `context_refs`, so a prediction's text is still withheld if one becomes private later. If the owner says no, `why` is stored and exported all the same, and the section can be added later.
 
 ### 7. Export, `bundle_schema_version: 7`
 
 - User Record and Constitution rows carry `valid_from`, `valid_until`, `is_current` and `validity_history`.
 - To know what Grafyn knew at time T, the harness reads the history entries with `recorded_at` up to T. No entry means valid with unknown dates.
-- Proposed, not decided: closed records stay in `approved_user_records.jsonl` with their dates, and are left out of `train`, `eval` and `holdout`. The manifest counts them. A training run that ignores dates then cannot learn an old belief as a current one.
+- Closed records stay in `approved_user_records.jsonl` and in their own `train`, `eval` or `holdout` file, with `is_current: false`. No record ever moves between those files. A training tool must read `is_current`, or it learns old beliefs as current ones; the manifest says so and counts them.
+- A new file, `belief_changes.jsonl`, holds the teaching examples. One row is one change: the old text, the new text if there is one, when it changed, when Grafyn learned it, and `why`. A change without a reason has `why: null`, so the harness can leave it out.
+- A change row names its `split`: `holdout` if either statement is in holdout, else `eval` if either is, else `train`. Otherwise a training row could give away a held-out belief. For the same reason `why` is only in this file and never on the record rows.
+- Exact copies give one row, not one each. Changes of rejected statements are left out.
 
 ## Tests
 
@@ -100,7 +110,10 @@ The record filter gets a **No longer true** choice. Closed records appear there 
 7. A closed Private record hides exactly what it hid before, in prompts and export. Its replacement starts Private, and no id of it leaves through a link.
 8. "Run Constitution" does not bring back a closed item from a note. Removing a Setup line closes its item.
 9. A future end date keeps the statement valid until that day. An end before the start is refused.
-10. Frontend: the form sends empty dates as empty, and closed records leave the review count.
+10. The reason is stored and exported word for word, an empty one stays empty, and it is on no record row.
+11. A change row takes the stricter split of its two statements, and no record changes its split when it is closed.
+12. A change with a private statement on either side has no row and leaks no reason.
+13. Frontend: the form sends empty dates and an empty reason as empty, and closed records leave the review count.
 
 Then all suites, and clippy for both feature sets. The real app is not started.
 
@@ -113,6 +126,7 @@ Then all suites, and clippy for both feature sets. The real app is not started.
 
 ## Limits to know
 
+- A change teaches the thinking only when the owner writes the reason. Changes saved without one show only what changed.
 - Vault notes that state the old belief can still be found and quoted. Notes have no true-until date, and this project does not add one.
 - Dates on past decisions help the model weigh them. They do not guarantee it.
 
