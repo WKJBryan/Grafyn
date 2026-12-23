@@ -233,7 +233,6 @@ impl TwinStore {
         item.state = memory_digest_state_for_action(&request.action);
         item.updated_at = Utc::now();
         items[item_index] = item.clone();
-        self.write_memory_digest_file(&items)?;
 
         for record_id in &item.record_ids {
             if self.get_user_record(record_id).is_err() {
@@ -251,14 +250,14 @@ impl TwinStore {
             };
 
             if let Some(state) = promotion_state {
-                let _ = self.set_user_record_promotion(
+                self.set_user_record_promotion(
                     record_id,
                     state,
                     request
                         .rationale
                         .clone()
                         .or_else(|| Some(format!("Memory digest action: {:?}", request.action))),
-                );
+                )?;
             }
 
             if request.action == MemoryDigestAction::Soften {
@@ -273,6 +272,8 @@ impl TwinStore {
                 }
             }
         }
+        // Last: if a record cannot be saved, the card stays open for another try.
+        self.write_memory_digest_file(&items)?;
 
         Ok(item)
     }
@@ -469,6 +470,58 @@ mod tests {
                 .promotion_state,
             PromotionState::Private
         );
+    }
+
+    #[test]
+    fn a_digest_review_that_cannot_be_saved_can_be_repeated() {
+        let temp_dir = tempdir().expect("temp dir should be created");
+        let mut store = TwinStore::new(temp_dir.path().to_path_buf());
+        let evidence = serde_json::from_value::<EvidenceRef>(serde_json::json!({
+            "trace_id": "session-1",
+            "event_id": "event-1",
+            "session_id": "session-1",
+        }))
+        .expect("evidence ref should parse");
+        let record = store
+            .create_user_record(UserRecordCreate {
+                kind: UserRecordKind::ReasoningPattern,
+                content: "Compares options in debates".to_string(),
+                origin: RecordOrigin::Inferred,
+                evidence_refs: vec![evidence; 3],
+                confidence: 0.8,
+                promotion_state: None,
+                valid_from: None,
+                valid_until: None,
+                links: Vec::new(),
+                metadata: HashMap::new(),
+            })
+            .expect("record should be created");
+        let item = store.list_memory_digest().expect("digest should list")[0].clone();
+        let mut review = || {
+            let request = MemoryDigestReviewRequest {
+                action: MemoryDigestAction::Private,
+                rationale: None,
+            };
+            store.review_memory_digest_item(&item.id, request)
+        };
+
+        // A folder in place of the file makes the write fail on every system.
+        let path = temp_dir
+            .path()
+            .join("records")
+            .join(format!("{}.json", record.id));
+        let blocked = path.with_extension("blocked");
+        std::fs::rename(&path, &blocked).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(review().is_err());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&blocked, &path).unwrap();
+        review().expect("the card should still be there");
+
+        let mut store = TwinStore::new(temp_dir.path().to_path_buf());
+        let saved = store.get_user_record(&record.id).unwrap();
+        assert_eq!(saved.promotion_state, PromotionState::Private);
+        assert!(store.list_memory_digest().unwrap().is_empty());
     }
 
     #[test]
