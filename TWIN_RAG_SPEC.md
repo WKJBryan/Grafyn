@@ -29,6 +29,8 @@ Context assembly:
 - Retrieve relevant vault notes/chunks through Grafyn's existing retrieval service.
 - Include approved twin records: `endorsed` only. Records that older versions approved by themselves (`auto_promoted`) load as `candidate`. The fixed sentences older versions wrote (`local-signal-v1`) are left out of prompts, review and the exported records unless the user endorsed them; their files stay on disk, and old reflection cards and predictions still quote them. A Constitution item copied only from such left-out sentences is left out too, also an Active one, unless the user reviewed the item itself.
 - Include candidate records only when locally relevant to the prompt.
+- Include approved learned cases next to decided decisions, at most five together. A case is a choice the user clicked in a chat (debate side, ranking, Matches Me, Not Me) with a reason they typed. Leave out cases that are not approved, cases from a chat with local answers when the prompt goes to OpenRouter, and, for a decision, cases from its own chat.
+- Leave out a case that holds the words of a private or `no_train` statement, also with other punctuation or as one sentence of a longer text, and a case about an answer that may repeat something private. A private or `no_train` case hides every statement and case that holds its words.
 - Exclude `rejected`, `private`, and `no_train` records from live answer context, together with every Constitution item and action gap copied from them. Marking such a copy `private` or `no_train` hides its source record too, until the copy is taken out of that state. The rule is about the text: while a record or Constitution item is `private` or `no_train`, open or ended, every other one with the same text is hidden too, wherever it came from. A private action gap counts the same way for the sentence it was made from. One exception: a private record that Grafyn wrote itself (a fixed sentence or a ranking) hides no other record or Constitution item that only has the same words. A ranking is only hidden by its own mark or that of a copy made from it.
 - Exclude records and Constitution items that have ended or have not started yet. A statement with unknown dates counts as true.
 - Include at most three changes of mind that fit the prompt and have the user's own reason. The old text appears only there, as the past. Leave out a change whose old text is true again. Leave out a change from or to a private text too, also when only a private fixed sentence has that text, because statements that close together share one reason. A ranking shares its reason with nothing, so only its own mark counts.
@@ -37,7 +39,7 @@ Context assembly:
 The model receives a system prompt with separated sections:
 
 - `Twin Identity`
-- `Past Decision Cases`, each with the day it was recorded
+- `Past Decision Cases` (decisions and approved learned cases), each with the day it was recorded and the reason in the user's words when there is one. A model's words carry its name
 - `How I Changed My Mind`, only when a change is selected
 - `Reviewed Constitution`
 - `Action Gap Risks`
@@ -70,7 +72,7 @@ Twin Mode prompt context includes:
 - approved twin records
 - tentative candidate twin records
 
-Twin Review remains the place to endorse, reject, private, or no-train records. Canvas feedback continues to feed the evidence loop after each answer.
+Twin Review remains the place to endorse, reject, private, or no-train records. Canvas feedback continues to feed the evidence loop after each answer. A click with a typed reason waits in **Learned Cases** instead.
 
 **Changed…** on a record or Constitution item says that it is still true, no longer true, or replaced, with an optional date and the user's own reason. The old statement moves to history and is never overwritten. A newer statement never closes an older one by itself.
 

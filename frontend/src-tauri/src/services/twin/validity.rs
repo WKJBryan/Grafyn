@@ -637,6 +637,10 @@ impl TwinStore {
             if last.removed_from_setup {
                 continue;
             }
+            let why = last.why.as_deref().unwrap_or_default();
+            if private.cases.words_are_in(why) {
+                continue;
+            }
             let new = match validity.replaced_by() {
                 None => None,
                 Some(new_id) => match by_id.get(new_id) {

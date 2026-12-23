@@ -13,6 +13,7 @@ vi.mock('@/api/client', () => ({
     listConstitutionItems: vi.fn().mockResolvedValue([]),
     listActionGaps: vi.fn().mockResolvedValue([]),
     listDecisionEpisodes: vi.fn().mockResolvedValue([]),
+    listLearnedCases: vi.fn().mockResolvedValue([]),
     getConstitutionSetup: vi.fn().mockResolvedValue({}),
     updateDecisionOutcome: vi.fn().mockResolvedValue({})
   }
@@ -161,6 +162,7 @@ describe('TwinReviewView decision predictions', () => {
     expect(twin.updateDecisionOutcome).toHaveBeenCalledWith(
       'episode-1',
       {
+        choice_reason: null,
         outcome: null,
         lesson: null,
         chosen_option: 'Wait a sprint',
@@ -184,6 +186,20 @@ describe('TwinReviewView decision predictions', () => {
     }))
   })
 
+  it('saves the typed reason of a choice and shows it again', async () => {
+    const wrapper = await mountWithDecisions([decisionItem({}, { choice_reason: 'Old reason' })])
+
+    const field = wrapper.find('input.choice-reason')
+    expect(field.element.value).toBe('Old reason')
+    await field.setValue(' The empty states confuse people. ')
+    await wrapper.find('.save-outcome').trigger('click')
+    await flushPromises()
+
+    expect(twin.updateDecisionOutcome).toHaveBeenCalledWith('episode-1', expect.objectContaining({
+      choice_reason: 'The empty states confuse people.'
+    }))
+  })
+
   it('sends an empty string only for text the user cleared', async () => {
     const wrapper = await mountWithDecisions([
       decisionItem({}, { outcome: null, lesson: 'Old lesson', agreement: false, correction_note: 'Old note' })
@@ -195,6 +211,7 @@ describe('TwinReviewView decision predictions', () => {
     await flushPromises()
 
     expect(twin.updateDecisionOutcome).toHaveBeenCalledWith('episode-1', {
+      choice_reason: null,
       outcome: null,
       lesson: '',
       chosen_option: null,

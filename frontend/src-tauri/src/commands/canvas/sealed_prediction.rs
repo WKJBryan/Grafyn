@@ -6,7 +6,7 @@ use super::twin_prompt::{
     has_twin_identity, TwinContextPromptParams, MAX_TWIN_CASE_CONTEXT, TWIN_CONTEXT_TOKEN_BUDGET,
 };
 use crate::models::canvas::{DecisionPromptMetadata, PromptType, TwinAnswerMode};
-use crate::models::twin::ConstitutionSetup;
+use crate::models::twin::{ConstitutionSetup, PromptTarget};
 use crate::services::openrouter::{ChatMessage, OpenRouterChatRequest};
 use crate::services::twin::{parse_twin_prediction, TwinStore};
 use std::sync::Arc;
@@ -84,6 +84,7 @@ pub(super) async fn run_sealed_twin_prediction(
     twin_store: Arc<RwLock<TwinStore>>,
     client: ModelClient,
     prediction_model: String,
+    session_id: String,
     episode_id: String,
     prompt: String,
     decision: String,
@@ -115,7 +116,11 @@ pub(super) async fn run_sealed_twin_prediction(
             let selections = store.select_twin_context(
                 &prompt,
                 &query,
-                Some(&episode_id),
+                PromptTarget {
+                    episode_id: Some(&episode_id),
+                    session_id: Some(&session_id),
+                    runs_locally: client.provider == ModelProviderRoute::Ollama,
+                },
                 MAX_TWIN_CASE_CONTEXT,
             );
             match selections {

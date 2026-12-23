@@ -1,3 +1,4 @@
+use super::cases::texts_in;
 use super::constitution::{normalize_key_text, PrivateIds};
 #[cfg(test)]
 use super::decisions::parse_twin_prediction;
@@ -127,7 +128,7 @@ fn cited_twin_ids(card: &ReflectionCard) -> impl Iterator<Item = &String> {
 
 /// Ids of the twin sources in each tile's prompt and in the answers it follows; `None` when
 /// they are not known.
-fn prompt_sources(traces: &[SessionTrace]) -> HashMap<String, Option<HashSet<String>>> {
+pub(super) fn prompt_sources(traces: &[SessionTrace]) -> HashMap<String, Option<HashSet<String>>> {
     let mut sources = HashMap::<String, Option<HashSet<String>>>::new();
     for trace in traces {
         let mut has_debate = false;
@@ -214,6 +215,7 @@ impl TwinStore {
         let action_gaps_path = output_dir.join("action_gaps.jsonl");
         let decision_episodes_path = output_dir.join("decision_episodes.jsonl");
         let feedback_events_path = output_dir.join("feedback_events.jsonl");
+        let learned_cases_path = output_dir.join("learned_cases.jsonl");
         let manifest_path = output_dir.join("manifest.json");
 
         // Privacy rule: no private text leaves the machine, nor any copy of it, nor model text
@@ -251,6 +253,10 @@ impl TwinStore {
             .cloned()
             .partition(|record| private_ids.contains(&record.id));
         records.sort_by(|a, b| a.id.cmp(&b.id));
+        let (private_cases, learned_cases): (Vec<_>, Vec<_>) = self
+            .list_cases()
+            .into_iter()
+            .partition(|case| private_ids.contains(&case.id));
 
         let traces = self.list_session_traces()?;
         let cards = self.list_reflection_cards()?;
@@ -325,10 +331,24 @@ impl TwinStore {
             .filter(quotes_its_events)
             .flat_map(|record| &record.evidence_refs)
             .map(|evidence| evidence.event_id.as_str())
+            .chain(
+                private_cases
+                    .iter()
+                    .chain(&learned_cases)
+                    .map(|case| case.event_id.as_str()),
+            )
             .collect::<HashSet<_>>();
         let is_lost_insight = |event: &&TraceEvent| {
             damaged_records > 0
                 && event.event_type == TraceEventType::InsightCaptured
+                && !named_event_ids.contains(event.id.as_str())
+        };
+        // Every click makes a record or a case. Without one, such as after its chat was deleted,
+        // the user cannot mark the reason they typed as private.
+        let has_lost_reason = |event: &&TraceEvent| {
+            let reason = event.payload["rationale"].as_str().unwrap_or_default();
+            event.event_type != TraceEventType::InsightCaptured
+                && !reason.trim().is_empty()
                 && !named_event_ids.contains(event.id.as_str())
         };
         let private_event_ids = private_records
@@ -350,9 +370,12 @@ impl TwinStore {
                             .iter()
                             .any(|tile_id| private_tile_ids.contains(tile_id))
                             || is_lost_insight(event)
+                            || has_lost_reason(event)
+                            || private.cases.words_are_in_any(&texts_in([&event.payload]))
                     })
                     .map(|event| event.id.clone()),
             )
+            .chain(private.case_event_ids)
             .collect::<HashSet<_>>();
         let withheld_event_ids = feedback_events()
             .filter(|event| {
@@ -385,7 +408,13 @@ impl TwinStore {
                 .filter(|record| record.promotion_state == PromotionState::Rejected)
                 .filter(quotes_its_events)
                 .flat_map(|record| &record.evidence_refs)
-                .map(|evidence| evidence.event_id.clone()),
+                .map(|evidence| evidence.event_id.clone())
+                .chain(
+                    learned_cases
+                        .iter()
+                        .filter(|case| case.state == PromotionState::Rejected)
+                        .map(|case| case.event_id.clone()),
+                ),
         );
 
         let mut approved_lines = Vec::new();
@@ -585,6 +614,12 @@ impl TwinStore {
         }
         self.write_jsonl_file(&feedback_events_path, &feedback_event_lines)?;
 
+        let learned_case_lines = learned_cases
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        self.write_jsonl_file(&learned_cases_path, &learned_case_lines)?;
+
         let manifest = serde_json::json!({
             // v3: sealed predictions carry option_probabilities, elicitation_prompt,
             // temperature, sealed_payload_hash; episodes carry repeat_of,
@@ -612,7 +647,12 @@ impl TwinStore {
             // its own split. valid_from, valid_until and changed_on are the user's local midnight
             // written in UTC; local_utc_offset is this machine's offset at the time of the
             // export. Lines only taken out of the setup form are left out and counted.
-            "bundle_schema_version": 7,
+            // v8: learned_cases has the choices the user made in a chat with a typed reason, in
+            // every state but Private and No Train. They have no sealed prediction and are no
+            // decision episodes. "picked" and quotes with a speaker are not the user's words.
+            // Such a choice makes no user record any more. Decision episodes carry
+            // "choice_reason". context_refs can name learned cases.
+            "bundle_schema_version": 8,
             "local_utc_offset": Local::now().offset().to_string(),
             // shortcut: split assignments changed once when the hash moved to FNV-1a over
             // record.id; external harnesses must not mix holdouts across split_method values.
@@ -660,6 +700,10 @@ impl TwinStore {
                     "path": feedback_events_path.display().to_string(),
                     "count": feedback_event_lines.len(),
                 },
+                "learned_cases": {
+                    "path": learned_cases_path.display().to_string(),
+                    "count": learned_case_lines.len(),
+                },
             },
             "excluded_counts": {
                 "private_or_no_train": private_records.len(),
@@ -673,6 +717,7 @@ impl TwinStore {
                 "feedback_texts": withheld_feedback_texts,
                 "belief_changes": all_belief_changes.saturating_sub(belief_change_lines.len()),
                 "removed_setup_lines": removed_setup_lines,
+                "learned_cases": private_cases.len(),
             }
         });
         self.write_pretty_json(&manifest_path, &manifest)?;
@@ -714,6 +759,10 @@ impl TwinStore {
             feedback_events: ExportFileSummary {
                 path: feedback_events_path.display().to_string(),
                 count: feedback_event_lines.len(),
+            },
+            learned_cases: ExportFileSummary {
+                path: learned_cases_path.display().to_string(),
+                count: learned_case_lines.len(),
             },
             train: ExportFileSummary {
                 path: train_path.display().to_string(),

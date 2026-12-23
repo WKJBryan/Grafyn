@@ -285,6 +285,14 @@ fn request_provider(
     }
 }
 
+/// Whether any tile of this chat ran on Ollama. What was learned from it then stays local.
+pub(crate) fn has_local_answers(session: &CanvasSession, settings: &UserSettings) -> bool {
+    session
+        .prompt_tiles
+        .iter()
+        .any(|tile| tile_provider(tile, settings) == ModelProviderRoute::Ollama)
+}
+
 /// The provider that answered a saved tile.
 pub(super) fn tile_provider(tile: &PromptTile, settings: &UserSettings) -> ModelProviderRoute {
     provider_or_default(

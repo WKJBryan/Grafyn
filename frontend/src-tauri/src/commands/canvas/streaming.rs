@@ -576,6 +576,7 @@ pub async fn send_prompt(
                     ollama: state.ollama.clone(),
                 },
                 prediction_model,
+                session_id.clone(),
                 episode_id,
                 tile.prompt.clone(),
                 decision,

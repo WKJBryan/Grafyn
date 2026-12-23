@@ -18,16 +18,18 @@
 //! can be tested without a model.
 
 use super::shared::{
-    append_canvas_trace, effective_model_ids, emit_to, route_for_tiles, ModelClient,
-    ModelProviderRoute,
+    append_canvas_trace, effective_model_ids, emit_to, has_local_answers, route_for_tiles,
+    ModelClient, ModelProviderRoute,
 };
+use crate::commands::twin::prompt_quotes;
 use crate::models::canvas::{
-    CanvasSession, CanvasStreamEvent, Debate, DebateContinueRequest, DebateResponse,
-    DebateRound, DebateStartRequest, DebateVerdict, DebateVerdictRequest, TilePosition,
+    CanvasSession, CanvasStreamEvent, Debate, DebateContinueRequest, DebateResponse, DebateRound,
+    DebateStartRequest, DebateVerdict, DebateVerdictRequest, PromptType, TilePosition,
 };
 use crate::models::settings::UserSettings;
 use crate::models::twin::{
-    EvidenceRef, PromotionState, RecordOrigin, TraceEventType, UserRecordCreate, UserRecordKind,
+    CaseQuote, EvidenceRef, PromotionState, RecordOrigin, RecordedChoice, RecordedPick, TraceEvent,
+    TraceEventType, UserRecordCreate, UserRecordKind,
 };
 use crate::services::canvas_store::CanvasStore;
 use crate::services::debate::{self as logic, PositionMove, TurnContext};
@@ -766,7 +768,7 @@ pub async fn continue_debate(
 }
 
 /// Record which side convinced the person, and why. Saved on the debate, as
-/// a trace event, and as a candidate twin record awaiting review.
+/// a trace event, and for review: with a reason as a learned case, else as a twin record.
 #[tauri::command]
 pub async fn record_debate_verdict(
     session_id: String,
@@ -844,45 +846,58 @@ pub async fn record_debate_verdict(
             .map_err(|e| e.to_string())?
     };
 
-    let content = logic::verdict_record_content(
-        debate.question.as_deref(),
-        winner_stance.as_deref(),
-        rationale.as_deref(),
-    );
-    let record = UserRecordCreate {
-        kind: UserRecordKind::ReasoningPattern,
-        content,
-        evidence_refs: vec![EvidenceRef {
-            trace_id: session_id.clone(),
-            event_id: trace_event.id.clone(),
-            session_id: session_id.clone(),
-            tile_id: debate.source_tile_ids.first().cloned(),
-            model_id: winner_model_id.clone(),
-            note: rationale.clone(),
-            source_type: Some("behavior".to_string()),
-            source_id: Some(trace_event.id.clone()),
-            source_label: Some("Debate verdict".to_string()),
-            excerpt: rationale.clone(),
-            speaker_role: Some("user".to_string()),
-        }],
-        confidence: 0.7,
-        origin: RecordOrigin::User,
-        promotion_state: Some(PromotionState::Candidate),
-        valid_from: None,
-        valid_until: None,
-        links: Vec::new(),
-        metadata: [
-            ("debate_id".to_string(), json!(debate.id)),
-            ("question".to_string(), json!(debate.question)),
-            ("crux".to_string(), json!(debate.crux)),
-            ("winner_model_id".to_string(), json!(winner_model_id)),
-            ("winner_stance".to_string(), json!(winner_stance)),
-            ("rationale".to_string(), json!(rationale)),
-        ]
-        .into_iter()
-        .collect(),
-    };
-    let record_id = {
+    // Decision tiles are saved as decisions already, so only other debates make a case.
+    let is_on_decision = session.prompt_tiles.iter().any(|tile| {
+        tile.prompt_type == PromptType::Decision && debate.source_tile_ids.contains(&tile.id)
+    });
+    let record_id = if let Some(reason) = rationale.clone().filter(|_| !is_on_decision) {
+        let picked = winner_name.zip(winner_stance.clone());
+        let local_only = has_local_answers(&session, state.settings_service.read().await.get());
+        let choice =
+            choice_from_verdict(&session, &debate, &trace_event, picked, reason, local_only);
+        if let Err(error) = state.twin_store.write().await.record_choice(choice) {
+            log::error!("Failed to save debate verdict case: {error}");
+        }
+        None
+    } else {
+        let content = logic::verdict_record_content(
+            debate.question.as_deref(),
+            winner_stance.as_deref(),
+            rationale.as_deref(),
+        );
+        let record = UserRecordCreate {
+            kind: UserRecordKind::ReasoningPattern,
+            content,
+            evidence_refs: vec![EvidenceRef {
+                trace_id: session_id.clone(),
+                event_id: trace_event.id.clone(),
+                session_id: session_id.clone(),
+                tile_id: debate.source_tile_ids.first().cloned(),
+                model_id: winner_model_id.clone(),
+                note: rationale.clone(),
+                source_type: Some("behavior".to_string()),
+                source_id: Some(trace_event.id.clone()),
+                source_label: Some("Debate verdict".to_string()),
+                excerpt: rationale.clone(),
+                speaker_role: Some("user".to_string()),
+            }],
+            confidence: 0.7,
+            origin: RecordOrigin::User,
+            promotion_state: Some(PromotionState::Candidate),
+            valid_from: None,
+            valid_until: None,
+            links: Vec::new(),
+            metadata: [
+                ("debate_id".to_string(), json!(debate.id)),
+                ("question".to_string(), json!(debate.question)),
+                ("crux".to_string(), json!(debate.crux)),
+                ("winner_model_id".to_string(), json!(winner_model_id)),
+                ("winner_stance".to_string(), json!(winner_stance)),
+                ("rationale".to_string(), json!(rationale)),
+            ]
+            .into_iter()
+            .collect(),
+        };
         let mut twin_store = state.twin_store.write().await;
         match twin_store.create_user_record(record) {
             Ok(record) => Some(record.id),
@@ -908,6 +923,37 @@ pub async fn record_debate_verdict(
             .map_err(|e| e.to_string())?;
     }
     Ok(debate)
+}
+
+/// The pick as a case. `picked` is the name and the side of the winner, `None` for "neither".
+fn choice_from_verdict(
+    session: &CanvasSession,
+    debate: &Debate,
+    event: &TraceEvent,
+    picked: Option<(String, String)>,
+    reason: String,
+    local_only: bool,
+) -> RecordedChoice {
+    let by = |speaker: &str, text: &str| CaseQuote {
+        text: text.to_string(),
+        speaker: Some(speaker.to_string()),
+    };
+    let mut situation = prompt_quotes(session, &debate.source_tile_ids);
+    // The chair's words, not the user's.
+    situation.extend(debate.question.as_deref().map(|text| by("Moderator", text)));
+    let options = debate.stances.iter();
+    let options = options.map(|side| by(&side.model_name, &side.stance));
+    RecordedChoice {
+        pick: RecordedPick::DebateSide,
+        situation,
+        options: options.collect(),
+        picked: picked.iter().map(|(name, side)| by(name, side)).collect(),
+        reason,
+        session_id: session.id.clone(),
+        tile_ids: debate.source_tile_ids.clone(),
+        event: event.clone(),
+        local_only,
+    }
 }
 
 /// (model id, display name, side) of the picked winner; all `None` for "neither".
@@ -983,6 +1029,38 @@ mod tests {
             ollama_model: "llama3.1:8b".to_string(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_verdict_case_marks_every_word_that_is_not_the_users() {
+        let (session, ids) = source_session(&[("a", ContextMode::None, None)]);
+        let debate = Debate {
+            source_tile_ids: ids,
+            question: Some("Stay or move?".into()),
+            ..debate_with_stances()
+        };
+        let event = TraceEvent {
+            id: "event-1".into(),
+            event_type: TraceEventType::DebateVerdictRecorded,
+            created_at: Utc::now(),
+            payload: json!({}),
+        };
+        let case =
+            |picked| choice_from_verdict(&session, &debate, &event, picked, "Rent.".into(), false);
+        let by = |speaker: Option<&str>, text: &str| CaseQuote {
+            text: text.into(),
+            speaker: speaker.map(str::to_string),
+        };
+
+        let choice = case(Some(("one".into(), "Stay put".into())));
+        assert_eq!(
+            choice.situation,
+            [by(None, "Prompt"), by(Some("Moderator"), "Stay or move?")]
+        );
+        assert_eq!(choice.options, [by(Some("one"), "Stay put")]);
+        assert_eq!(choice.picked, choice.options);
+        assert_eq!(choice.reason, "Rent.");
+        assert!(case(None).picked.is_empty());
     }
 
     #[test]

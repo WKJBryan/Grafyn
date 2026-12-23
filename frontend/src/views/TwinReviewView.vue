@@ -56,6 +56,8 @@
 
         <TwinDecisionsTab v-else-if="twinStore.activeTab === 'decisions'" />
 
+        <TwinCasesTab v-else-if="twinStore.activeTab === 'cases'" />
+
         <TwinMemoryTab v-else-if="twinStore.activeTab === 'memory'" />
 
         <TwinSetupTab v-else-if="twinStore.activeTab === 'setup'" />
@@ -83,6 +85,7 @@ import { useTwinStore } from '@/stores/twin'
 import EvidenceDrawer from '@/components/twin/EvidenceDrawer.vue'
 import TwinOverviewTab from '@/components/twin/TwinOverviewTab.vue'
 import TwinActionGapsTab from '@/components/twin/TwinActionGapsTab.vue'
+import TwinCasesTab from '@/components/twin/TwinCasesTab.vue'
 import TwinConstitutionTab from '@/components/twin/TwinConstitutionTab.vue'
 import TwinDecisionsTab from '@/components/twin/TwinDecisionsTab.vue'
 import TwinMemoryTab from '@/components/twin/TwinMemoryTab.vue'
@@ -107,6 +110,7 @@ const navGroups = computed(() => [
     id: 'review',
     label: 'Review',
     tabs: [
+      { id: 'cases', label: 'Learned Cases', count: twinStore.pendingCaseCount },
       { id: 'memory', label: 'Memory Review', count: twinStore.pendingReviewCount },
       { id: 'constitution', label: 'Constitution', count: twinStore.openConstitutionItems.length },
       { id: 'action_gaps', label: 'Action Gaps', count: twinStore.actionGaps.length }

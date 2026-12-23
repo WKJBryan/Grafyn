@@ -3,7 +3,7 @@ use super::*;
 use crate::models::note::Note;
 use crate::models::twin::{
     ConstitutionReviewRequest, ConstitutionSetup, DecisionEpisodeCreate, DecisionOutcomeUpdate,
-    ExportBundle, MemoryDigestAction, PrimitiveDecisionAssessment, TwinExportRequest,
+    ExportBundle, MemoryDigestAction, PrimitiveDecisionAssessment, PromptTarget, TwinExportRequest,
     UserRecordKind,
 };
 use chrono::{Duration, TimeZone};
@@ -73,7 +73,7 @@ fn replaced_by_id(id: &str, changed_on: Option<DateTime<Utc>>) -> StatementChang
 /// Every id a prompt would use as a current view.
 fn current_ids(store: &mut TwinStore, query: &str) -> Vec<String> {
     let (approved, candidates, items, gaps, ..) = store
-        .select_twin_context(query, query, None, 0)
+        .select_twin_context(query, query, PromptTarget::default(), 0)
         .expect("context");
     let records = approved.into_iter().chain(candidates).map(|r| r.id);
     records
@@ -84,7 +84,7 @@ fn current_ids(store: &mut TwinStore, query: &str) -> Vec<String> {
 
 fn changes_for(store: &mut TwinStore, query: &str) -> Vec<BeliefChange> {
     let (.., changes) = store
-        .select_twin_context(query, query, None, 0)
+        .select_twin_context(query, query, PromptTarget::default(), 0)
         .expect("context");
     changes
 }
@@ -798,7 +798,9 @@ fn add_reason(store: &mut TwinStore, id: &str, why: &str) -> Result<usize> {
 
 /// All that a prompt can hold. It prints no history of an item, so that is left out here.
 fn prompt_parts(store: &mut TwinStore, query: &str) -> String {
-    let mut context = store.select_twin_context(query, query, None, 5).unwrap();
+    let mut context = store
+        .select_twin_context(query, query, PromptTarget::default(), 5)
+        .unwrap();
     for item in &mut context.2 {
         item.validity.validity_history.clear();
     }

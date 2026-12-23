@@ -116,6 +116,11 @@ export const twin = {
   updateDecisionOutcome: (id, update) =>
     invoke('update_decision_outcome', { id, update }),
 
+  listLearnedCases: () => invoke('list_learned_cases', {}),
+
+  reviewLearnedCase: (id, promotionState) =>
+    invoke('review_learned_case', { id, promotionState }),
+
   listMemoryDigest: () => invoke('list_memory_digest', {}),
 
   reviewMemoryDigestItem: (id, request) =>

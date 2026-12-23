@@ -155,6 +155,7 @@ mod tests {
                 ollama: state.ollama.clone(),
             },
             "model".to_string(),
+            "s".to_string(),
             "ep".to_string(),
             "Move?".to_string(),
             "Move?".to_string(),

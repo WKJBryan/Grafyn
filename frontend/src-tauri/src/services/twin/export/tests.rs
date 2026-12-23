@@ -1,5 +1,7 @@
 use super::*;
-use crate::models::twin::{default_record_confidence, PromotionState, UserRecordKind};
+use crate::models::twin::{
+    default_record_confidence, PromotionState, PromptTarget, UserRecordKind,
+};
 use tempfile::tempdir;
 
 #[test]
@@ -212,7 +214,7 @@ fn export_redacts_sealed_predictions_and_filters_private_feedback_events() {
         &std::fs::read_to_string(&bundle.manifest_path).expect("manifest should read"),
     )
     .expect("manifest should parse");
-    assert_eq!(manifest["bundle_schema_version"], 7);
+    assert_eq!(manifest["bundle_schema_version"], 8);
     assert_eq!(manifest["split_method"], "fnv1a64-id");
 
     let episodes_content = std::fs::read_to_string(&bundle.decision_episodes.path)
@@ -626,7 +628,12 @@ fn copies_of_a_damaged_record_stay_private_and_those_of_a_deleted_one_do_not() {
         for start in 1..=2 {
             let mut store = TwinStore::new(temp_dir.path().to_path_buf());
             let (_, _, items, gaps, ..) = store
-                .select_twin_context("secret mornings", "secret mornings", None, 0)
+                .select_twin_context(
+                    "secret mornings",
+                    "secret mornings",
+                    PromptTarget::default(),
+                    0,
+                )
                 .expect("context should select");
             let bundle = store
                 .export_bundle(TwinExportRequest::default())
@@ -702,7 +709,12 @@ fn a_damaged_private_record_still_hides_its_equal_and_its_insight() {
 
     let mut store = TwinStore::new(temp_dir.path().to_path_buf());
     let (approved, _, items, gaps, ..) = store
-        .select_twin_context("secret mornings", "secret mornings", None, 0)
+        .select_twin_context(
+            "secret mornings",
+            "secret mornings",
+            PromptTarget::default(),
+            0,
+        )
         .expect("context should select");
     assert_eq!((approved.len(), items.len(), gaps.len()), (0, 0, 0));
     let bundle = store
@@ -922,7 +934,14 @@ fn export_withholds_feedback_text_about_answers_that_may_quote_a_private_source(
         (TraceEventType::DebateVerdictRecorded, "the winning speech"),
     ] {
         let payload = json!({"evidence": null, "rationale": reason});
-        trace(&mut store, event_type, payload);
+        let event = trace(&mut store, event_type, payload);
+        let named = json!({
+            "kind": "fact",
+            "content": format!("Record of {}", event.id),
+            "evidence_refs": [event_evidence(&event)],
+        });
+        let named = serde_json::from_value(named).expect("record should parse");
+        store.create_user_record(named).expect("record");
     }
 
     let kept = ["tile-plain", "tile-other-card"];

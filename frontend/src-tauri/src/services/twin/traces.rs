@@ -156,6 +156,10 @@ impl TwinStore {
         Ok(event)
     }
 
+    pub(super) fn session_trace(&mut self, session_id: &str) -> Result<SessionTrace> {
+        Ok(self.get_or_create_trace_mut(session_id)?.clone())
+    }
+
     #[cfg(test)]
     pub fn get_session_trace(&mut self, session_id: &str) -> Result<SessionTrace> {
         Ok(self.get_or_create_trace_mut(session_id)?.clone())

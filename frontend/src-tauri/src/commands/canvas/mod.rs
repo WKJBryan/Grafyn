@@ -18,6 +18,7 @@
 //! re-exports below.
 
 mod shared;
+pub(crate) use shared::has_local_answers;
 
 mod working_memory;
 
@@ -39,4 +40,4 @@ mod session;
 pub use session::*;
 
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;

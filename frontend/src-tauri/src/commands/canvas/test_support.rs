@@ -36,7 +36,7 @@ pub(super) fn build_response(model_id: &str, content: &str) -> ModelResponse {
     }
 }
 
-pub(super) fn build_tile(
+pub(crate) fn build_tile(
     id: &str,
     prompt: &str,
     model_id: &str,
@@ -74,7 +74,7 @@ pub(super) fn build_tile(
     }
 }
 
-pub(super) fn build_session(tiles: Vec<PromptTile>) -> CanvasSession {
+pub(crate) fn build_session(tiles: Vec<PromptTile>) -> CanvasSession {
     CanvasSession {
         id: "session-1".to_string(),
         title: "Canvas".to_string(),

@@ -289,7 +289,7 @@ impl TwinStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::models::twin::{PromotionState, UserRecordKind};
+    use crate::models::twin::{PromotionState, PromptTarget, UserRecordKind};
     use tempfile::tempdir;
 
     #[test]
@@ -409,7 +409,12 @@ mod tests {
         assert_eq!(linked_record.promotion_state, PromotionState::NoTrain);
 
         let (approved, candidates, ..) = store
-            .select_twin_context("evidence gates", "evidence gates", None, 0)
+            .select_twin_context(
+                "evidence gates",
+                "evidence gates",
+                PromptTarget::default(),
+                0,
+            )
             .expect("context records should select");
         assert!(!approved
             .iter()

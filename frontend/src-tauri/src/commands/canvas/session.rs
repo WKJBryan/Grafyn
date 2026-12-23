@@ -91,6 +91,9 @@ pub async fn delete_session(id: String, state: State<'_, AppState>) -> Result<()
     let mut store = state.canvas_store.write().await;
     store.delete_session(&id).map_err(|e| e.to_string())?;
     drop(store);
+    if let Err(error) = state.twin_store.write().await.drop_unreviewed_cases(&id) {
+        log::error!("Failed to remove the unreviewed cases of chat {id}: {error}");
+    }
 
     append_canvas_trace(
         state.twin_store.clone(),

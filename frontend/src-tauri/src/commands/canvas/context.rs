@@ -1,3 +1,4 @@
+use super::shared::ModelProviderRoute;
 use super::twin_prompt::{
     apply_twin_context_budget, belief_change_ids, build_twin_context_prompt,
     decision_context_query, prefix_twin_prompt_with_memory,
@@ -12,8 +13,10 @@ use super::working_memory::{
     should_fetch_vault,
 };
 use crate::commands::run_retrieval;
-use crate::models::canvas::{CanvasSession, ContextMode, PromptRequest, TileContextNote};
-use crate::models::twin::{ActionGap, ConstitutionItem, TwinContextRecord};
+use crate::models::canvas::{
+    CanvasSession, ContextMode, PromptRequest, PromptType, TileContextNote,
+};
+use crate::models::twin::{ActionGap, ConstitutionItem, PromptTarget, TwinContextRecord};
 use crate::services::canvas_block;
 use crate::services::knowledge_store::KnowledgeStore;
 use crate::services::openrouter::ChatMessage;
@@ -266,7 +269,13 @@ async fn resolve_twin_prompt_context(
     request: &PromptRequest,
     include_memory: bool,
 ) -> Result<ResolvedPromptContext, String> {
-    let exclude_episode_id = request.decision_episode_id.as_deref();
+    let is_decision = request.prompt_type == PromptType::Decision;
+    let target = PromptTarget {
+        episode_id: request.decision_episode_id.as_deref(),
+        session_id: is_decision.then_some(session.id.as_str()),
+        runs_locally: request.twin_llm_provider.as_deref()
+            == Some(ModelProviderRoute::Ollama.as_str()),
+    };
     let parent_memory = memory_for_follow_up(session, request);
     let retrieval_query = rewrite_retrieval_query(&request.prompt, &parent_memory);
     let (notes, mut context_notes) = resolve_note_context(
@@ -297,7 +306,7 @@ async fn resolve_twin_prompt_context(
             .select_twin_context(
                 &retrieval_query,
                 &constitution_query,
-                exclude_episode_id,
+                target,
                 MAX_TWIN_CASE_CONTEXT,
             )
             .map_err(|error| error.to_string())?;
@@ -319,7 +328,7 @@ async fn resolve_twin_prompt_context(
     let decision_case_ids = selection
         .cases
         .iter()
-        .map(|episode| episode.id.clone())
+        .map(|case| case.id().to_string())
         .collect::<Vec<_>>();
     let belief_change_ids = belief_change_ids(&selection.belief_changes).collect();
     let context_refs = selection.ids();
@@ -499,8 +508,10 @@ mod tests {
         build_request, build_root_request, build_session, build_tile,
     };
     use crate::commands::{commit_note_write_tests::build_test_state, commit_note_writes};
-    use crate::models::canvas::{DecisionPromptMetadata, PromptType, TwinAnswerMode};
-    use crate::models::twin::PrimitiveDecisionAssessment;
+    use crate::models::canvas::{DecisionPromptMetadata, TwinAnswerMode};
+    use crate::models::twin::{
+        PrimitiveDecisionAssessment, PromotionState, RecordedChoice, RecordedPick, TraceEventType,
+    };
     use crate::services::retrieval::{RetrievalConfig, RetrievalService};
     use crate::services::twin::TwinStore;
 
@@ -1083,6 +1094,60 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_prompt_gets_an_approved_case_except_for_a_decision_in_its_chat_or_a_cloud_model() {
+        let (state, _vault_dir, _data_dir) = build_test_state();
+        let mut session = build_session(Vec::new());
+        for (session_id, reason, local_only) in [
+            (session.id.as_str(), "I never drive it", false),
+            ("another-chat", "My street has no parking", true),
+        ] {
+            let mut store = state.twin_store.write().await;
+            let event = store
+                .append_trace_event(
+                    session_id,
+                    TraceEventType::FeedbackRecorded,
+                    serde_json::json!({}),
+                )
+                .unwrap();
+            let choice = RecordedChoice {
+                pick: RecordedPick::NotMe,
+                situation: Vec::new(),
+                options: Vec::new(),
+                picked: Vec::new(),
+                reason: format!("{reason}, so the van can go."),
+                session_id: session_id.to_string(),
+                tile_ids: Vec::new(),
+                event,
+                local_only,
+            };
+            let case = store.record_choice(choice).unwrap();
+            store
+                .review_case(&case.id, PromotionState::Endorsed)
+                .unwrap();
+        }
+
+        for (prompt_type, provider, has_own_chat, has_local) in [
+            (PromptType::Standard, "openrouter", true, false),
+            (PromptType::Standard, "ollama", true, true),
+            (PromptType::Decision, "openrouter", false, false),
+            (PromptType::Decision, "ollama", false, true),
+        ] {
+            let mut request = build_root_request("Sell the van?", ContextMode::Twin);
+            request.prompt_type = prompt_type;
+            request.twin_answer_mode = TwinAnswerMode::Advisor;
+            request.twin_llm_provider = Some(provider.to_string());
+            let context = resolve_prompt_context(&state, &mut session, &request, None)
+                .await
+                .unwrap();
+            let prompt = context.system_prompt.unwrap();
+            assert_eq!(prompt.contains("I never drive it"), has_own_chat);
+            assert_eq!(prompt.contains("My street has no parking"), has_local);
+            let expected_ids = usize::from(has_own_chat) + usize::from(has_local);
+            assert_eq!(context.decision_case_ids.len(), expected_ids);
+        }
     }
 
     #[tokio::test]

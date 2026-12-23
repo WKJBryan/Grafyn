@@ -14,7 +14,7 @@ use chrono::Utc;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
 const MAX_TWIN_CANDIDATE_CONTEXT_RECORDS: usize = 8;
@@ -374,19 +374,26 @@ impl TwinStore {
     /// Ids of record files that are there but did not load: unreadable, or set aside by
     /// `load_or_quarantine`. A record deleted on purpose leaves no file.
     pub(super) fn damaged_record_ids(&self) -> Result<HashSet<String>> {
+        Self::damaged_ids(&self.records_path, |id| {
+            self.record_cache.contains_key(id) || self.retired_record_ids.contains(id)
+        })
+    }
+
+    /// The same for any folder with one file per id.
+    pub(super) fn damaged_ids(
+        folder: &Path,
+        is_loaded: impl Fn(&str) -> bool,
+    ) -> Result<HashSet<String>> {
         let mut ids = HashSet::new();
-        for entry in std::fs::read_dir(&self.records_path)
-            .with_context(|| format!("Failed to list {}", self.records_path.display()))?
+        for entry in std::fs::read_dir(folder)
+            .with_context(|| format!("Failed to list {}", folder.display()))?
         {
             let name = entry?.file_name();
             let name = name.to_string_lossy();
             let Some((id, rest)) = name.split_once(".json") else {
                 continue;
             };
-            if (rest.is_empty() || rest.starts_with(".corrupt-"))
-                && !self.record_cache.contains_key(id)
-                && !self.retired_record_ids.contains(id)
-            {
+            if (rest.is_empty() || rest.starts_with(".corrupt-")) && !is_loaded(id) {
                 ids.insert(id.to_string());
             }
         }
@@ -441,8 +448,8 @@ pub(super) fn fixed_sentence(
 mod tests {
     use super::*;
     use crate::models::twin::{
-        default_record_confidence, PromotionState, RecordLink, RecordLinkType, TraceEventType,
-        UserRecordKind,
+        default_record_confidence, PromotionState, PromptTarget, RecordLink, RecordLinkType,
+        TraceEventType, UserRecordKind,
     };
     use tempfile::tempdir;
 
@@ -681,7 +688,12 @@ mod tests {
         assert_eq!(shown[0].id, "kept");
 
         let (approved, candidates, items, ..) = store
-            .select_twin_context("structured answers", "structured answers", None, 0)
+            .select_twin_context(
+                "structured answers",
+                "structured answers",
+                PromptTarget::default(),
+                0,
+            )
             .expect("context should select");
         assert_eq!(approved.len(), 1);
         assert_eq!(approved[0].id, "endorsed");
@@ -783,7 +795,7 @@ mod tests {
             .select_twin_context(
                 "Need red-team critique for this shipping decision",
                 "Need red-team critique for this shipping decision",
-                None,
+                PromptTarget::default(),
                 0,
             )
             .expect("context records should select");
@@ -820,7 +832,12 @@ mod tests {
         }
 
         let (approved, candidates, ..) = store
-            .select_twin_context("red-team decision", "red-team decision", None, 0)
+            .select_twin_context(
+                "red-team decision",
+                "red-team decision",
+                PromptTarget::default(),
+                0,
+            )
             .expect("context records should select");
 
         assert!(approved.is_empty());
@@ -961,7 +978,7 @@ mod tests {
             .select_twin_context(
                 "Should I accept the relocation offer for more salary?",
                 "Should I accept the relocation offer for more salary?",
-                None,
+                PromptTarget::default(),
                 0,
             )
             .expect("selection should succeed");
@@ -971,7 +988,7 @@ mod tests {
         // No keyword overlap at all: fall back to top-confidence records
         // instead of an empty behavioral context.
         let (fallback, ..) = store
-            .select_twin_context("zzz qqq xyzzy", "zzz qqq xyzzy", None, 0)
+            .select_twin_context("zzz qqq xyzzy", "zzz qqq xyzzy", PromptTarget::default(), 0)
             .expect("fallback selection should succeed");
         assert!(!fallback.is_empty());
         assert!(fallback.len() <= MAX_TWIN_APPROVED_FALLBACK_RECORDS);

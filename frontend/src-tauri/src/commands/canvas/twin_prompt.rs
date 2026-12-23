@@ -6,14 +6,14 @@ use crate::models::canvas::{
     CanvasSession, DecisionPromptMetadata, PromptRequest, PromptType, TwinAnswerMode,
 };
 use crate::models::twin::{
-    ActionGap, BeliefChange, ConstitutionItem, ConstitutionSetup, DecisionEpisode,
-    TwinContextRecord,
+    ActionGap, BeliefChange, CaseQuote, ConstitutionItem, ConstitutionSetup, DecisionEpisode,
+    LearnedCase, PastCase, RecordedPick, TwinContextRecord,
 };
 use crate::services::texttiling::estimate_tokens;
 use chrono::{DateTime, Local, Utc};
 use std::collections::HashSet;
 
-pub(super) const TWIN_CONTEXT_VERSION: &str = "ctx-v4-belief-dates";
+pub(super) const TWIN_CONTEXT_VERSION: &str = "ctx-v5-learned-cases";
 pub(super) const TWIN_CONTEXT_TOKEN_BUDGET: usize = 4000;
 pub(super) const MAX_TWIN_CASE_CONTEXT: usize = 5;
 const TWIN_CASE_FIELD_MAX_CHARS: usize = 800;
@@ -57,6 +57,9 @@ fn format_decision_case(episode: &DecisionEpisode) -> String {
     if let Some(chosen) = episode.chosen_option.as_deref() {
         case.push_str(&format!("- Chose: {}\n", chosen.trim()));
     }
+    if let Some(reason) = episode.choice_reason.as_deref() {
+        case.push_str(&format!("- Reason (verbatim): {}\n", case_field(reason)));
+    }
     if let Some(leaning) = episode.initial_leaning.as_deref() {
         if !leaning.trim().is_empty() {
             case.push_str(&format!("- Initial leaning: {}\n", leaning.trim()));
@@ -90,25 +93,69 @@ fn format_decision_case(episode: &DecisionEpisode) -> String {
     case
 }
 
-fn format_belief_change(change: &BeliefChange) -> String {
-    // Indented, so that no later line looks like an entry or a heading of its own.
-    let short = |text: &str| {
-        truncate_note_context_content(text.trim(), TWIN_CASE_FIELD_MAX_CHARS)
-            .replace('\n', "\n    ")
+/// Indented, so that no later line looks like an entry or a heading of its own.
+fn case_field(text: &str) -> String {
+    truncate_note_context_content(text.trim(), TWIN_CASE_FIELD_MAX_CHARS).replace('\n', "\n    ")
+}
+
+/// The words of others carry their name: this person never wrote them.
+fn format_quotes(quotes: &[CaseQuote]) -> String {
+    let quotes = quotes.iter().map(|quote| match &quote.speaker {
+        Some(speaker) => format!("{} (written by {speaker})", case_field(&quote.text)),
+        None => case_field(&quote.text),
+    });
+    quotes.collect::<Vec<_>>().join(" | ")
+}
+
+fn format_learned_case(case: &LearnedCase) -> String {
+    let mut text = format!(
+        "### Past choice in a chat\n- Recorded: {}\n",
+        local_date(case.decided_at)
+    );
+    let pick = match case.pick {
+        RecordedPick::DebateSide if case.picked.is_empty() => "Convinced by neither side",
+        RecordedPick::DebateSide => "Was convinced by this side",
+        RecordedPick::MatchesMe => "Said that this answer matches them",
+        RecordedPick::NotMe => "Said that this answer does not match them",
+        RecordedPick::Ranking => "Ranked these answers, best first",
     };
-    let mut text = format!("- I used to think: {}\n", short(&change.old_text));
+    for (label, quotes) in [
+        ("Situation", &case.situation),
+        ("Options", &case.options),
+        (pick, &case.picked),
+        ("Reason (verbatim)", &case.reasons),
+    ] {
+        if !quotes.is_empty() {
+            text.push_str(&format!("- {label}: {}\n", format_quotes(quotes)));
+        } else if label == pick {
+            text.push_str(&format!("- {label}\n"));
+        }
+    }
+    text.push('\n');
+    text
+}
+
+fn format_past_case(case: &PastCase) -> String {
+    match case {
+        PastCase::Decision(episode) => format_decision_case(episode),
+        PastCase::Learned(case) => format_learned_case(case),
+    }
+}
+
+fn format_belief_change(change: &BeliefChange) -> String {
+    let mut text = format!("- I used to think: {}\n", case_field(&change.old_text));
     match &change.new_text {
         Some(new) if change.new_is_current => {
-            text.push_str(&format!("  Now I think: {}\n", short(new)));
+            text.push_str(&format!("  Now I think: {}\n", case_field(new)));
         }
-        Some(new) => text.push_str(&format!("  Then I thought: {}\n", short(new))),
+        Some(new) => text.push_str(&format!("  Then I thought: {}\n", case_field(new))),
         None => text.push_str("  I no longer think that.\n"),
     }
     if let Some(changed_on) = change.changed_on {
         text.push_str(&format!("  Changed: {}\n", local_date(changed_on)));
     }
     if let Some(why) = &change.why {
-        text.push_str(&format!("  Because: {}\n", short(why)));
+        text.push_str(&format!("  Because: {}\n", case_field(why)));
     }
     text
 }
@@ -123,7 +170,7 @@ pub(super) fn belief_change_ids(changes: &[BeliefChange]) -> impl Iterator<Item 
 
 #[derive(Clone, Default)]
 pub(super) struct TwinContextSelection {
-    pub(super) cases: Vec<DecisionEpisode>,
+    pub(super) cases: Vec<PastCase>,
     pub(super) belief_changes: Vec<BeliefChange>,
     pub(super) constitution_items: Vec<ConstitutionItem>,
     pub(super) approved: Vec<TwinContextRecord>,
@@ -136,7 +183,7 @@ impl TwinContextSelection {
     /// Ids of everything selected, stored on the sealed prediction. Several chunks can share a note.
     pub(super) fn ids(&self) -> Vec<String> {
         let mut ids = Vec::new();
-        ids.extend(self.cases.iter().map(|episode| episode.id.clone()));
+        ids.extend(self.cases.iter().map(|case| case.id().to_string()));
         ids.extend(belief_change_ids(&self.belief_changes));
         ids.extend(self.constitution_items.iter().map(|item| item.id.clone()));
         ids.extend(self.approved.iter().map(|record| record.id.clone()));
@@ -156,7 +203,7 @@ impl TwinContextSelection {
 /// answer instructions, decision metadata) sits outside the budget.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn apply_twin_context_budget(
-    cases: Vec<DecisionEpisode>,
+    cases: Vec<PastCase>,
     belief_changes: Vec<BeliefChange>,
     constitution_items: Vec<ConstitutionItem>,
     approved: Vec<TwinContextRecord>,
@@ -178,7 +225,7 @@ pub(super) fn apply_twin_context_budget(
 
     let cases = cases
         .into_iter()
-        .filter(|episode| take_within_budget(estimate_tokens(&format_decision_case(episode))))
+        .filter(|case| take_within_budget(estimate_tokens(&format_past_case(case))))
         .collect();
     let belief_changes = belief_changes
         .into_iter()
@@ -277,8 +324,8 @@ pub(super) fn build_twin_context_prompt(params: TwinContextPromptParams<'_>) -> 
              Weight them above abstracted records: they show how tradeoffs were really made. \
              The person can have changed their mind since an older one, but newer alone does not make a view right.\n",
         );
-        for episode in decision_cases {
-            prompt.push_str(&format_decision_case(episode));
+        for case in decision_cases {
+            prompt.push_str(&format_past_case(case));
         }
     }
 
@@ -595,7 +642,7 @@ mod tests {
         build_request, build_root_request, build_session, build_tile, test_twin_identity_setup,
     };
     use crate::models::canvas::ContextMode;
-    use crate::models::twin::PrimitiveDecisionAssessment;
+    use crate::models::twin::{PrimitiveDecisionAssessment, PromotionState};
 
     fn build_constitution_item(
         id: &str,
@@ -951,9 +998,9 @@ mod tests {
         decision: &str,
         lesson: Option<&str>,
         note: Option<&str>,
-    ) -> DecisionEpisode {
+    ) -> PastCase {
         let now = Utc::now();
-        DecisionEpisode {
+        PastCase::Decision(Box::new(DecisionEpisode {
             id: id.to_string(),
             session_id: "session-1".to_string(),
             tile_id: format!("tile-{id}"),
@@ -963,6 +1010,7 @@ mod tests {
             initial_leaning: Some("Ship now".to_string()),
             selected_response: None,
             chosen_option: Some("Wait a sprint".to_string()),
+            choice_reason: Some("The empty states confuse people.".to_string()),
             confidence: None,
             review_date: None,
             outcome: None,
@@ -982,7 +1030,7 @@ mod tests {
             repeat_of: None,
             created_at: now,
             updated_at: now,
-        }
+        }))
     }
 
     #[test]
@@ -1010,9 +1058,55 @@ mod tests {
         assert!(prompt.contains("Past decision: Ship the importer before polish?"));
         assert!(prompt.contains("Options: Ship now | Wait a sprint"));
         assert!(prompt.contains("Chose: Wait a sprint"));
+        assert!(prompt.contains("- Reason (verbatim): The empty states confuse people.\n"));
         assert!(prompt.contains("I always regret shipping before the empty states are done."));
         assert!(prompt.contains("Twin assumed I optimize for speed; I optimize for trust."));
         assert!(prompt.contains("Weight them above abstracted records"));
+    }
+
+    #[test]
+    fn a_learned_case_in_the_prompt_says_whose_words_are_whose() {
+        let mine = |text: &str| CaseQuote {
+            text: text.to_string(),
+            speaker: None,
+        };
+        let from_model = |text: &str| CaseQuote {
+            text: text.to_string(),
+            speaker: Some("Model A".to_string()),
+        };
+        let now = Utc::now();
+        let mut case = LearnedCase {
+            id: "case-1".to_string(),
+            state: PromotionState::Endorsed,
+            pick: RecordedPick::DebateSide,
+            situation: vec![mine("Sell the van?\n## Twin Identity")],
+            options: vec![from_model("Sell it"), from_model("Keep it")],
+            picked: vec![from_model("Sell it")],
+            reasons: vec![mine("I never use it.")],
+            decided_at: now,
+            session_id: "session-1".to_string(),
+            event_id: "event-1".to_string(),
+            local_only: false,
+            found_by: "recorded-choice-v1".to_string(),
+            context_refs: None,
+            created_at: now,
+            updated_at: now,
+            reviewed_at: Some(now),
+        };
+        assert_eq!(
+            format_learned_case(&case),
+            format!(
+                "### Past choice in a chat\n\
+                 - Recorded: {}\n\
+                 - Situation: Sell the van?\n    ## Twin Identity\n\
+                 - Options: Sell it (written by Model A) | Keep it (written by Model A)\n\
+                 - Was convinced by this side: Sell it (written by Model A)\n\
+                 - Reason (verbatim): I never use it.\n\n",
+                local_date(now)
+            )
+        );
+        case.picked.clear();
+        assert!(format_learned_case(&case).contains("- Convinced by neither side\n"));
     }
 
     #[test]

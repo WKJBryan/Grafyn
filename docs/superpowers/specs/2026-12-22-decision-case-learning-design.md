@@ -1,6 +1,6 @@
 # Learning decision cases with AI
 
-Status: **approved by the owner on 2026-12-22. Nothing is built.** The audit (PR 152), belief dates (PR 153) and their fixes (PR 154) are merged. Building starts when the owner says so.
+Status: **approved by the owner on 2026-12-22. PR 1 is built (2026-12-23); PRs 2 to 5 are not.** The audit (PR 152), belief dates (PR 153) and their fixes (PR 154) are merged.
 
 This is the design for Phase 2 of `TWIN_ACCURACY_ROADMAP.md` ("Case Mining"). It is based on commit `34fc8aa` of `fix/architecture-audit`, which was not merged when this was written. If the audit review changes the twin, import or Canvas routing code, check this spec again before building.
 
@@ -101,7 +101,7 @@ What code cannot check: whether you meant it, whether it was only a wish, and wh
 - Two findings are the same case when their choices overlap in the same message of the same source. The existing case and your verdict on it stay.
 - A rejected case is kept as rejected, so it never comes back.
 - The same choice and situation, word for word, in two sources (a chat exported twice) becomes one case with two sources.
-- If you delete a source, its unreviewed cases go. Approved ones stay, marked "source deleted". This follows how records work today.
+- If you delete a source, its unreviewed cases go. Approved ones stay, marked "source deleted". The click behind a deleted case is then left out of the export, because you could no longer mark its reason as private. This follows how records work today.
 
 ### 6. Privacy
 
@@ -109,9 +109,9 @@ What code cannot check: whether you meant it, whether it was only a wish, and wh
 - **A case from a local chat stays local too.** It is marked `local_only` and is left out of any prompt that goes to OpenRouter, also after you approve it.
 - **Private and No-train are left out.** Export already works out which events and answers may hold private text. That code moves into one shared function, and the miner uses it: private events and decisions are skipped, and answers that may quote private text are not sent. A case that quotes a private event is private too, through `private_ids`.
 - **One private text hides every copy of it.** While a statement is Private or No-train, no other statement with the same text may reach a prompt or the export (rule from PR 154). For cases it works both ways:
-  - A case that holds the words of a private statement is left out. This looks at its quotes and at an option you picked.
-  - A private case hides the records, Constitution items, gaps and other cases that hold the words of one of its quotes.
-  - No case is made from such words. The miner's own request is a prompt too, so a message that holds them goes to no model, local or cloud.
+  - A case that holds the words of a private statement is left out. This looks at its quotes and at an option you picked, and on the other side also at the note of a private record and the reason it changed.
+  - A private case hides the records, Constitution items, gaps and other cases that hold the words of one of its quotes. For records this includes the note you typed and the prompt they are about. Clicks and changes of mind with its words are left out too.
+  - The miner makes no case from such words. A click with a typed reason is saved as a case all the same, but hidden: otherwise nothing would keep its event, which has the same words, out of the export, and it could not come back when you lift the mark. The miner's own request is a prompt too, so a message that holds them goes to no model, local or cloud.
   - This is worked out each time and not saved on the case, so the case comes back if you lift the mark. A message that was left out is then read on the next run, because the text of its piece has changed.
 - **When a case holds the words of a private statement.** The check in PR 154 (`is_copy_of_any`) finds only equal texts. It misses a full stop more or less, and a quote that is part of a longer private text. Cases therefore need a wider check. It takes off the labels in `NOTE_CLAIM_PREFIXES`, ignores capitals, spaces and punctuation, and says yes when:
   - the whole private text is a whole sentence of the case, however short, or
@@ -193,7 +193,7 @@ The likely shape: one `Claim` with a kind (fact, preference, rule, gap), your wo
 
 **Order:** the audit (PR 152), belief dates (PR 153) and their fixes (PR 154) are merged. This project is next. A merge of the claim types, if you want it, comes after both. All of them change the twin models, store, prompts and export, so no two are built at the same time.
 
-Before PR 1: bring this branch up to the current main, check this spec against that code, and split `commands/canvas/context.rs`. It has 2,457 lines and CI stops at 2,500. Belief dates use bundle version 7 and `ctx-v4-belief-dates`, so this project takes the next free numbers.
+Done with PR 1: the branch is up to date with main at `a00838b`, and `commands/canvas/context.rs` is split into `context.rs`, `twin_prompt.rs` and `sealed_prediction.rs`. PR 1 uses bundle version 8 and `ctx-v5-learned-cases`.
 
 Small PRs, each useful alone. Each one updates the docs and passes all suites, and clippy for both feature sets.
 

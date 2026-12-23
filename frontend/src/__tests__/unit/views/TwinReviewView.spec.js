@@ -15,6 +15,8 @@ const api = vi.hoisted(() => ({
   listActionGaps: vi.fn(),
   reviewActionGap: vi.fn(),
   listDecisionEpisodes: vi.fn(),
+  listLearnedCases: vi.fn(),
+  reviewLearnedCase: vi.fn(),
   updateDecisionOutcome: vi.fn(),
   getConstitutionSetup: vi.fn(),
   saveConstitutionSetup: vi.fn(),
@@ -106,6 +108,7 @@ describe('TwinReviewView', () => {
         evidence_refs: [{ event_id: 'evt-2' }]
       }
     ])
+    api.listLearnedCases.mockResolvedValue([])
     api.listDecisionEpisodes.mockResolvedValue([
       {
         episode: {
@@ -334,6 +337,48 @@ describe('TwinReviewView', () => {
     expect(wrapper.text()).toContain('The end date is before the start date')
     expect(wrapper.find('.changed-form textarea').element.value).toBe(' Prefers a working demo ')
     expect(newText.exists()).toBe(true)
+  })
+
+  it('shows whose words a learned case has and lets the user approve it', async () => {
+    const item = {
+      id: 'case-1',
+      state: 'candidate',
+      pick: 'debate_side',
+      situation: [{ text: 'Sell the van?', speaker: null }],
+      options: [],
+      picked: [{ text: 'Sell it while it runs', speaker: 'Model A' }],
+      reasons: [{ text: 'I never use it.', speaker: null }],
+      decided_at: '2026-03-04T12:00:00Z',
+      local_only: false,
+      is_hidden: false,
+      source_title: 'Van repair'
+    }
+    api.listLearnedCases.mockResolvedValue([
+      item,
+      { ...item, id: 'case-2', picked: [], local_only: true, is_hidden: true, source_title: null },
+      { ...item, id: 'case-3', state: 'endorsed' }
+    ])
+    api.reviewLearnedCase.mockResolvedValue({})
+    const wrapper = mountView()
+    await openTab(wrapper, 'Learned Cases')
+
+    const [first, second, ...others] = wrapper.findAll('.case-card')
+    expect(others).toEqual([])
+    expect(first.find('h3').text()).toBe('Sell it while it runs written by Model A')
+    expect(first.text()).toContain('Van repair')
+    expect(first.findAll('dd').map(quote => quote.text())).toEqual(['I never use it.', 'Sell the van?'])
+    expect(first.findAll('.chip')).toEqual([])
+    for (const text of ['You picked neither side', 'Deleted chat', 'Local only', 'Held back for privacy']) {
+      expect(second.text()).toContain(text)
+    }
+
+    await button(first, 'Approve').trigger('click')
+    await flushPromises()
+    expect(api.reviewLearnedCase).toHaveBeenCalledWith('case-1', 'endorsed')
+
+    await wrapper.find('.panel-header select').setValue('endorsed')
+    expect(wrapper.findAll('.case-card')).toHaveLength(1)
+    expect(button(wrapper.find('.case-card'), 'Approve')).toBeUndefined()
   })
 
   it('offers Private on a closed principle', async () => {

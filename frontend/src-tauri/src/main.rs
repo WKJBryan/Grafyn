@@ -284,6 +284,8 @@ fn main() {
             commands::twin::export_twin_data,
             commands::twin::list_decision_episodes,
             commands::twin::update_decision_outcome,
+            commands::twin::list_learned_cases,
+            commands::twin::review_learned_case,
             commands::twin::list_memory_digest,
             commands::twin::review_memory_digest_item,
             commands::twin::list_constitution_items,
