@@ -330,8 +330,7 @@ impl TwinStore {
                 .insert("revert_reason".to_string(), json!(rationale));
         }
 
-        self.cache_record(record.clone());
-        self.write_record_file(&record)?;
+        self.save_record(record.clone())?;
 
         Ok(record)
     }
