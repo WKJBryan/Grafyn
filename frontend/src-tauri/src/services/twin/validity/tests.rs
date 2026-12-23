@@ -2,9 +2,9 @@ use super::super::decisions::parse_twin_prediction;
 use super::*;
 use crate::models::note::Note;
 use crate::models::twin::{
-    ConstitutionReviewRequest, ConstitutionSetup, DecisionEpisodeCreate, DecisionOutcomeUpdate,
-    ExportBundle, MemoryDigestAction, PrimitiveDecisionAssessment, PromptTarget, TwinExportRequest,
-    UserRecordKind,
+    CaseQuote, ConstitutionReviewRequest, ConstitutionSetup, DecisionEpisodeCreate,
+    DecisionOutcomeUpdate, ExportBundle, MemoryDigestAction, PrimitiveDecisionAssessment,
+    PromptTarget, RecordedChoice, RecordedPick, TraceEventType, TwinExportRequest, UserRecordKind,
 };
 use chrono::{Duration, TimeZone};
 use serde_json::Value;
@@ -2782,4 +2782,154 @@ fn a_replaced_fact_keeps_its_line_in_every_list() {
         .unwrap();
     save_setup_again(&mut store);
     assert_eq!(items_with(&store, "Beta rule").len(), 2);
+}
+
+/// A private case whose reason holds this text among other words. Returns its id.
+fn private_case_with(store: &mut TwinStore, text: &str) -> String {
+    let quote = |text: String| CaseQuote {
+        text,
+        speaker: None,
+    };
+    let event = store
+        .append_trace_event("chat-9", TraceEventType::FeedbackRecorded, Value::Null)
+        .unwrap();
+    let case = store
+        .record_choice(RecordedChoice {
+            pick: RecordedPick::MatchesMe,
+            situation: vec![quote("Which way do I go to Berlin?".to_string())],
+            options: Vec::new(),
+            picked: Vec::new(),
+            reason: format!("{text}. My doctor told me so."),
+            session_id: "chat-9".to_string(),
+            tile_ids: Vec::new(),
+            event,
+            local_only: false,
+        })
+        .unwrap();
+    let state = PromotionState::Private;
+    store.review_case(&case.id, state).unwrap().id
+}
+
+#[test]
+fn a_replacement_that_a_private_case_hides_counts_again_when_the_mark_is_lifted() {
+    // With a record, the line in the other list waits for its principle until the mark is lifted.
+    for (has_record, count) in [(true, 1), (false, 2)] {
+        let (_dir, mut store) = new_store();
+        if has_record {
+            add_record(&mut store, "Alpha rule", PromotionState::Endorsed);
+        }
+        let alpha = setup_with(&mut store, "Alpha rule", 2);
+        let new = "I prefer trains over planes";
+        store
+            .change_statement(&alpha, replaced_by_text(new, None, None))
+            .unwrap();
+        let case = private_case_with(&mut store, new);
+        for _ in 0..2 {
+            save_setup_again(&mut store);
+            assert_stays_in(&mut store, new, "a private case has it");
+            assert_eq!(items_with(&store, new).len(), count, "{has_record}");
+        }
+
+        store.review_case(&case, PromotionState::Endorsed).unwrap();
+        assert!(prompt_has(&mut store, new), "{has_record}");
+        save_setup_again(&mut store);
+        assert_eq!(items_with(&store, new).len(), 2, "{has_record}");
+        assert!(prompt_has(&mut store, new), "{has_record}");
+    }
+}
+
+#[test]
+fn what_a_private_case_hides_is_not_made_twice() {
+    let (_dir, mut store) = new_store();
+    let line = "I prefer trains over planes";
+    let sentence = "I prefer quiet hotels near the station.";
+    let claim = "Note-backed preference: I prefer quiet hotels near the station.";
+    let notes = [note("n1", sentence)];
+    save_lines(&mut store, &[line]);
+    store
+        .record_decision_episode(DecisionEpisodeCreate {
+            id: "decision-1".to_string(),
+            session_id: "chat-1".to_string(),
+            tile_id: "tile-1".to_string(),
+            decision: "How do I travel?".to_string(),
+            options: Vec::new(),
+            stakes: None,
+            initial_leaning: Some("Take the slow night train".to_string()),
+            review_date: None,
+            primitive_assessment: PrimitiveDecisionAssessment::default(),
+            context_version: None,
+            repeat_of: None,
+        })
+        .unwrap();
+    let outcome = serde_json::json!({"chosen_option": "Book the early flight"});
+    let outcome = serde_json::from_value::<DecisionOutcomeUpdate>(outcome).unwrap();
+    store
+        .update_decision_outcome("decision-1", outcome)
+        .unwrap();
+    store.run_constitution_inference_with_notes(&notes).unwrap();
+    let counts = |store: &TwinStore| {
+        let gaps = store.list_action_gaps().unwrap().len();
+        (
+            items_with(store, line).len(),
+            items_with(store, claim).len(),
+            gaps,
+        )
+    };
+    assert_eq!(counts(&store), (1, 1, 1));
+
+    let cases = [line, sentence, "Take the slow night train"]
+        .map(|text| private_case_with(&mut store, text));
+    for _ in 0..2 {
+        save_setup_again(&mut store);
+        store.run_constitution_inference_with_notes(&notes).unwrap();
+        assert_eq!(counts(&store), (1, 1, 1));
+    }
+    assert_stays_in(&mut store, line, "a private case has it");
+    for case in cases {
+        store.review_case(&case, PromotionState::Endorsed).unwrap();
+    }
+    assert!(prompt_has(&mut store, line));
+}
+
+#[test]
+fn keeping_a_rejected_principle_does_not_show_what_a_private_case_hides() {
+    for action in [MemoryDigestAction::Keep, MemoryDigestAction::Soften] {
+        let (_dir, mut store) = new_store();
+        add_record(&mut store, "Alpha rule", PromotionState::Endorsed);
+        let alpha = setup_with(&mut store, "Alpha rule", 1);
+        let new = "I prefer trains over planes";
+        store
+            .change_statement(&alpha, replaced_by_text(new, None, None))
+            .unwrap();
+        let record = record_with(&mut store, new);
+        promote(&mut store, &record, PromotionState::Rejected);
+        let case = private_case_with(&mut store, new);
+        let item = items_with(&store, new).remove(0).id;
+        review(&mut store, &item, action.clone());
+        let kept = store.get_user_record(&record).unwrap().promotion_state;
+        assert_ne!(kept, PromotionState::Rejected);
+        assert_stays_in(&mut store, new, "a private case has it");
+        // The user kept it, so it counts as soon as the case is not private any more.
+        store.review_case(&case, PromotionState::Endorsed).unwrap();
+        assert!(prompt_has(&mut store, new), "{action:?}");
+    }
+}
+
+#[test]
+fn a_typed_replacement_that_failed_is_not_made_twice_when_a_private_case_has_it() {
+    let new = "I prefer trains over planes";
+    let (dir, mut store) = new_store();
+    let id = add_record(&mut store, "Alpha rule", PromotionState::Endorsed);
+    let case = private_case_with(&mut store, new);
+    let change = || replaced_by_text(new, None, None);
+    let result = while_blocked(&record_path(&dir, &id), || {
+        store.change_statement(&id, change())
+    });
+    assert!(result.is_err());
+    store.change_statement(&id, change()).unwrap();
+    let records = store.list_user_records().unwrap();
+    assert_eq!(records.iter().filter(|r| r.content == new).count(), 1);
+    assert_stays_in(&mut store, new, "a private case has it");
+    store.review_case(&case, PromotionState::Endorsed).unwrap();
+    assert!(prompt_has(&mut store, new));
 }

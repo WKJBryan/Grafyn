@@ -475,3 +475,33 @@ fn notes_prompts_and_reasons_of_changes_count_as_words_too() {
         assert!(is_in_prompt(&mut store, &case.id), "{id}");
     }
 }
+
+#[test]
+fn a_review_that_cannot_be_saved_is_an_error_and_can_be_repeated() {
+    let (mut store, dir) = new_store();
+    let case = approved_case(&mut store, "chat-1", "My knees hurt when I drive it.");
+    let path = dir.path().join("cases").join(format!("{}.json", case.id));
+    // The name fits a file but not its temporary copy, so it can be read and not written.
+    let id = "c".repeat(240);
+    let long = path.with_file_name(format!("{id}.json"));
+    let mut saved = serde_json::to_value(&case).unwrap();
+    saved["id"] = json!(id);
+    std::fs::write(&long, saved.to_string()).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    for state in [
+        PromotionState::Private,
+        PromotionState::NoTrain,
+        PromotionState::Rejected,
+    ] {
+        assert!(store.review_case(&id, state.clone()).is_err(), "{state:?}");
+        let cases = store.list_cases();
+        assert_eq!(cases.len(), 1);
+        assert_eq!(cases[0].state, PromotionState::Endorsed, "{state:?}");
+    }
+
+    std::fs::remove_file(&long).unwrap();
+    std::fs::write(&path, serde_json::to_string(&case).unwrap()).unwrap();
+    let marked = store.review_case(&case.id, PromotionState::Private);
+    assert_eq!(marked.unwrap().state, PromotionState::Private);
+    assert!(!is_in_prompt(&mut store, &case.id));
+}

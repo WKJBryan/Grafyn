@@ -132,9 +132,9 @@ fn constitution_status_is_private(status: &ConstitutionStatus) -> bool {
 }
 
 /// Whether this item or gap keeps another with the same text from being made. A copy the
-/// twin cannot see does not; one the user closed by review does.
-fn blocks_same_text(status: &ConstitutionStatus, id: &str, hidden_ids: &HashSet<String>) -> bool {
-    !constitution_context_allowed(status) || !hidden_ids.contains(id)
+/// twin does not use does not (`unused_ids`); one the user closed by review does.
+fn blocks_same_text(status: &ConstitutionStatus, id: &str, unused_ids: &HashSet<String>) -> bool {
+    !constitution_context_allowed(status) || !unused_ids.contains(id)
 }
 
 /// Note inference stores the sentence under one of these prefixes.
@@ -607,6 +607,8 @@ pub(super) struct PrivateIds {
     /// such a record hides no other statement that only has the same words.
     pub(super) user_texts: HashSet<String>,
     pub(super) cases: CasePrivacy,
+    /// The statements that hold the words of a private case.
+    case_copies: HashSet<String>,
     /// The clicks behind the learned cases that hold private words.
     pub(super) case_event_ids: HashSet<String>,
 }
@@ -950,6 +952,7 @@ impl TwinStore {
         let existing_gaps = self.list_action_gaps()?;
         let private = self.private_ids(&existing_items, &existing_gaps)?;
         let hidden_ids = self.hidden_ids(&private, &existing_items, &existing_gaps);
+        let unused_ids = self.unused_ids(&private, &existing_items, &existing_gaps);
         let now = Utc::now();
         let records = self
             .record_cache
@@ -984,7 +987,7 @@ impl TwinStore {
         };
         let mut item_keys = existing_items
             .iter()
-            .filter(|item| blocks_same_text(&item.status, &item.id, &hidden_ids))
+            .filter(|item| blocks_same_text(&item.status, &item.id, &unused_ids))
             .filter(|item| {
                 !constitution_context_allowed(&item.status) || !item.validity.has_ended(now)
             })
@@ -992,7 +995,7 @@ impl TwinStore {
             .collect::<HashSet<_>>();
         let mut gap_keys = existing_gaps
             .iter()
-            .filter(|gap| blocks_same_text(&gap.status, &gap.id, &hidden_ids))
+            .filter(|gap| blocks_same_text(&gap.status, &gap.id, &unused_ids))
             .map(|gap| action_gap_key(&gap.stated_value, &gap.revealed_behavior))
             .collect::<HashSet<_>>();
 
@@ -1418,10 +1421,12 @@ impl TwinStore {
                 let texts = vec![gap.stated_value.as_str(), &gap.revealed_behavior];
                 (&gap.id, texts)
             }));
-        let with_case_words = records
+        let case_copies = records
             .chain(items_and_gaps)
-            .filter(|(_, texts)| cases.words_are_in_any(texts));
-        ids.extend(with_case_words.map(|(id, _)| id.clone()));
+            .filter(|(_, texts)| cases.words_are_in_any(texts))
+            .map(|(id, _)| id.clone())
+            .collect::<HashSet<_>>();
+        ids.extend(case_copies.iter().cloned());
         let decisions = if private_gaps.is_empty() {
             Vec::new()
         } else {
@@ -1469,6 +1474,7 @@ impl TwinStore {
             texts,
             user_texts,
             cases,
+            case_copies,
             case_event_ids,
         })
     }
@@ -1481,21 +1487,38 @@ impl TwinStore {
         items: &[ConstitutionItem],
         gaps: &[ActionGap],
     ) -> HashSet<String> {
-        let mut ids = private.ids.clone();
+        let mut ids = self.rejected_ids(items, gaps);
+        ids.extend(private.ids.iter().cloned());
+        ids
+    }
+
+    /// The hidden ids that a new statement with the same text does not continue. What only a
+    /// private case hides counts again when that mark is lifted, so it gets no second copy.
+    pub(super) fn unused_ids(
+        &self,
+        private: &PrivateIds,
+        items: &[ConstitutionItem],
+        gaps: &[ActionGap],
+    ) -> HashSet<String> {
+        let mut ids = self.rejected_ids(items, gaps);
+        ids.extend(private.ids.difference(&private.case_copies).cloned());
+        ids
+    }
+
+    fn rejected_ids(&self, items: &[ConstitutionItem], gaps: &[ActionGap]) -> HashSet<String> {
         let rejected = self
             .record_cache
             .values()
             .filter(|record| record.promotion_state == PromotionState::Rejected)
             .map(|record| record.id.clone())
             .collect::<HashSet<_>>();
-        ids.extend(
-            linked_records(items, gaps)
-                .filter(|(_, linked_record_ids)| {
-                    !linked_record_ids.is_empty()
-                        && linked_record_ids.iter().all(|id| rejected.contains(id))
-                })
-                .map(|(id, _)| id.clone()),
-        );
+        let mut ids = linked_records(items, gaps)
+            .filter(|(_, linked_record_ids)| {
+                !linked_record_ids.is_empty()
+                    && linked_record_ids.iter().all(|id| rejected.contains(id))
+            })
+            .map(|(id, _)| id.clone())
+            .collect::<HashSet<_>>();
         ids.extend(rejected);
         let retired_copies = items.iter().filter(|item| self.is_retired_copy(item));
         ids.extend(retired_copies.map(|item| item.id.clone()));
@@ -1638,11 +1661,12 @@ impl TwinStore {
         let gaps = self.list_action_gaps()?;
         let private = self.private_ids(&items, &gaps)?;
         let hidden_ids = self.hidden_ids(&private, &items, &gaps);
+        let unused_ids = self.unused_ids(&private, &items, &gaps);
         // A line for something that has an end means the user says it is true again. Closing
         // does not undo a review: what is private or rejected still keeps its line out.
         let mut created_keys = items
             .iter()
-            .filter(|item| blocks_same_text(&item.status, &item.id, &hidden_ids))
+            .filter(|item| blocks_same_text(&item.status, &item.id, &unused_ids))
             .filter(|item| !constitution_context_allowed(&item.status) || !item.validity.has_end())
             .map(|item| constitution_key(&item.dimension, &item.claim))
             .collect::<HashSet<_>>();

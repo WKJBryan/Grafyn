@@ -133,13 +133,17 @@ impl TwinStore {
     /// The statements that typed text does not continue, because the twin does not use them:
     /// it would be saved and have no effect. If the text itself is private there are none, so
     /// that a retry finds its first copy.
-    fn unused_ids(&mut self, text: &str, items: &[ConstitutionItem]) -> Result<HashSet<String>> {
+    fn unused_ids_for(
+        &mut self,
+        text: &str,
+        items: &[ConstitutionItem],
+    ) -> Result<HashSet<String>> {
         let gaps = self.list_action_gaps()?;
         let private = self.private_ids(items, &gaps)?;
         if is_copy_of_any(text, &private.user_texts) {
             return Ok(HashSet::new());
         }
-        Ok(self.hidden_ids(&private, items, &gaps))
+        Ok(self.unused_ids(&private, items, &gaps))
     }
 
     /// An open statement with the text that the user typed as the new one. A save that failed
@@ -150,7 +154,7 @@ impl TwinStore {
         items: &[ConstitutionItem],
         changed_on: Option<DateTime<Utc>>,
     ) -> Result<Option<String>> {
-        let unused_ids = self.unused_ids(text, items)?;
+        let unused_ids = self.unused_ids_for(text, items)?;
         let now = Utc::now();
         let key = normalize_key_text(text);
         let is_app_text = |id: &str| self.record_cache.get(id).is_some_and(is_fixed_sentence);
