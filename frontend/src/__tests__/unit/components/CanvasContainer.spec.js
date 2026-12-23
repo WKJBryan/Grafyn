@@ -45,7 +45,8 @@ const { store, getOpenRouterStatus, getStatus, getSettings, updateSettings, list
     exportTwinData: vi.fn().mockResolvedValue({
       approved_user_records: { count: 1 },
       candidate_user_records: { count: 0 },
-      rejected_user_records: { count: 0 }
+      rejected_user_records: { count: 0 },
+      learned_cases: { count: 0 }
     })
   },
   getOpenRouterStatus: vi.fn(),
@@ -1083,6 +1084,11 @@ describe('CanvasContainer', () => {
       null
     )
     expect(wrapper.find('.twin-feedback-form').exists()).toBe(false)
+    // Only a typed reason makes a case, which counts after a review.
+    expect(toastSuccess.mock.calls.map(([text]) => text)).toEqual([
+      'Recorded that GPT-4o matches you. Your reason is waiting for review in the Twin workspace.',
+      'Recorded that GPT-4o does not match you.'
+    ])
   })
 
   it('records nothing when the feedback form is cancelled', async () => {
@@ -1220,6 +1226,7 @@ describe('CanvasContainer', () => {
       ],
       'A is closer to my thinking'
     )
+    expect(toastSuccess.mock.calls[0][0]).toContain('waiting for review')
   })
 
   function promptTile(id, modelIds = ['openai/gpt-4o']) {

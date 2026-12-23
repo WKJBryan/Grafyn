@@ -33,6 +33,14 @@
         <strong>{{ twinStore.pendingReviewCount }}</strong>
         <small>digest plus candidate records</small>
       </button>
+      <button
+        class="metric-tile"
+        @click="twinStore.activeTab = 'cases'"
+      >
+        <span>Learned Cases</span>
+        <strong>{{ twinStore.pendingCaseCount }}</strong>
+        <small>waiting for your approval</small>
+      </button>
     </div>
 
     <section

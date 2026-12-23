@@ -99,11 +99,31 @@ fn case_field(text: &str) -> String {
 }
 
 /// The words of others carry their name: this person never wrote them.
-fn format_quotes(quotes: &[CaseQuote]) -> String {
-    let quotes = quotes.iter().map(|quote| match &quote.speaker {
-        Some(speaker) => format!("{} (written by {speaker})", case_field(&quote.text)),
-        None => case_field(&quote.text),
+fn format_quote(quote: &CaseQuote) -> String {
+    let text = case_field(&quote.text);
+    let text = match &quote.speaker {
+        Some(speaker) => format!("{text} (written by {speaker})"),
+        None => text,
+    };
+    match quote.question {
+        Some(index) => format!("Answer to question {}: {text}", index + 1),
+        None => text,
+    }
+}
+
+/// With numbers when the answers of a ranking are to different questions.
+fn format_situation(case: &LearnedCase) -> String {
+    let is_numbered = case.picked.iter().any(|quote| quote.question.is_some());
+    let quotes = case.situation.iter().map(format_quote).enumerate();
+    let quotes = quotes.map(|(index, quote)| match is_numbered {
+        true => format!("Question {}: {quote}", index + 1),
+        false => quote,
     });
+    quotes.collect::<Vec<_>>().join(" | ")
+}
+
+fn format_quotes(quotes: &[CaseQuote]) -> String {
+    let quotes = quotes.iter().map(format_quote);
     quotes.collect::<Vec<_>>().join(" | ")
 }
 
@@ -119,8 +139,10 @@ fn format_learned_case(case: &LearnedCase) -> String {
         RecordedPick::NotMe => "Said that this answer does not match them",
         RecordedPick::Ranking => "Ranked these answers, best first",
     };
+    if !case.situation.is_empty() {
+        text.push_str(&format!("- Situation: {}\n", format_situation(case)));
+    }
     for (label, quotes) in [
-        ("Situation", &case.situation),
         ("Options", &case.options),
         (pick, &case.picked),
         ("Reason (verbatim)", &case.reasons),
@@ -1069,10 +1091,12 @@ mod tests {
         let mine = |text: &str| CaseQuote {
             text: text.to_string(),
             speaker: None,
+            ..Default::default()
         };
         let from_model = |text: &str| CaseQuote {
             text: text.to_string(),
             speaker: Some("Model A".to_string()),
+            ..Default::default()
         };
         let now = Utc::now();
         let mut case = LearnedCase {
@@ -1085,6 +1109,7 @@ mod tests {
             reasons: vec![mine("I never use it.")],
             decided_at: now,
             session_id: "session-1".to_string(),
+            tile_ids: Vec::new(),
             event_id: "event-1".to_string(),
             local_only: false,
             found_by: "recorded-choice-v1".to_string(),

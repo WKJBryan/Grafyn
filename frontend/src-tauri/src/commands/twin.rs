@@ -235,6 +235,14 @@ pub async fn record_canvas_feedback(
     request: CanvasFeedbackRequest,
     state: State<'_, AppState>,
 ) -> Result<CanvasFeedbackResult, String> {
+    save_feedback(state.inner(), session_id, request).await
+}
+
+async fn save_feedback(
+    state: &AppState,
+    session_id: String,
+    request: CanvasFeedbackRequest,
+) -> Result<CanvasFeedbackResult, String> {
     let session = {
         let mut canvas_store = state.canvas_store.write().await;
         canvas_store
@@ -313,17 +321,23 @@ fn choice_from_feedback(
         .iter()
         .map(|(tile, _)| tile.id.clone())
         .collect::<Vec<_>>();
+    let situation = prompt_quotes(session, &tile_ids);
+    // Which question each answer is to, when there is more than one.
+    let question = |tile: &PromptTile| {
+        let text = asked_question(session, tile).filter(|_| situation.len() > 1)?;
+        situation.iter().position(|quote| quote.text == text)
+    };
+    let picked = answers.iter().map(|(tile, response)| CaseQuote {
+        text: excerpt(&response.content),
+        speaker: Some(response.model_name.clone()),
+        question: question(tile),
+    });
+    let picked = picked.collect();
     Ok(Some(RecordedChoice {
         pick,
-        situation: prompt_quotes(session, &tile_ids),
+        situation,
         options: Vec::new(),
-        picked: answers
-            .iter()
-            .map(|(_, response)| CaseQuote {
-                text: excerpt(&response.content),
-                speaker: Some(response.model_name.clone()),
-            })
-            .collect(),
+        picked,
         reason: reason.to_string(),
         session_id: session.id.clone(),
         tile_ids,
@@ -335,21 +349,25 @@ fn choice_from_feedback(
 /// `THINK_HARDER_PROMPT` in `stores/canvas.js`.
 const THINK_HARDER_PROMPT: &str = "Think harder and improve your previous answer.";
 
-/// The user's prompts on these tiles, each once. The app wrote the prompt of "Think harder", so
-/// there the question is the one it was asked to think about again.
+/// What the user asked on a tile. The app wrote the prompt of "Think harder", so there it is the
+/// question that was asked to be thought about again.
+fn asked_question<'a>(session: &'a CanvasSession, tile: &'a PromptTile) -> Option<&'a str> {
+    let parents = session.ancestors(tile.parent_tile_id.as_deref(), None);
+    std::iter::once(tile)
+        .chain(parents)
+        .map(|tile| tile.prompt.as_str())
+        .find(|prompt| *prompt != THINK_HARDER_PROMPT)
+}
+
+/// The user's prompts on these tiles, each once and in the order of the tiles.
 pub(super) fn prompt_quotes(session: &CanvasSession, tile_ids: &[String]) -> Vec<CaseQuote> {
     let mut quotes = Vec::<CaseQuote>::new();
-    for tile in &session.prompt_tiles {
-        if !tile_ids.contains(&tile.id) {
-            continue;
-        }
-        let parents = session.ancestors(tile.parent_tile_id.as_deref(), None);
-        let question = std::iter::once(tile)
-            .chain(parents)
-            .find(|tile| tile.prompt != THINK_HARDER_PROMPT);
-        let quote = question.map(|tile| CaseQuote {
-            text: tile.prompt.clone(),
-            speaker: None,
+    for tile_id in tile_ids {
+        let tile = session.prompt_tiles.iter().find(|tile| tile.id == *tile_id);
+        let quote = tile.and_then(|tile| asked_question(session, tile));
+        let quote = quote.map(|text| CaseQuote {
+            text: text.to_string(),
+            ..Default::default()
         });
         quotes.extend(quote.filter(|quote| !quotes.contains(quote)));
     }
@@ -658,7 +676,9 @@ fn find_response<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::canvas::remove_session;
     use crate::commands::canvas::test_support::{build_session, build_tile};
+    use crate::commands::commit_note_write_tests::build_test_state;
 
     fn request(kind: CanvasFeedbackType, tiles: &[&str], reason: &str) -> CanvasFeedbackRequest {
         let refs = tiles.iter().map(|tile_id| CanvasResponseRef {
@@ -735,6 +755,19 @@ mod tests {
             ]
         );
 
+        // Each answer names its question, in any order and with two answers to one of them.
+        let numbers = |choice: &RecordedChoice| {
+            let picked = choice.picked.iter();
+            picked.map(|quote| quote.question).collect::<Vec<_>>()
+        };
+        assert_eq!(texts(&ranked.situation)[0].0, "And the bike?");
+        assert_eq!(numbers(&ranked), [Some(0), Some(1)]);
+        let three = choice(request(Ranking, &["a", "b", "again"], "Clear")).unwrap();
+        assert_eq!(three.situation.len(), 2);
+        assert_eq!(numbers(&three), [Some(0), Some(1), Some(0)]);
+        let same = choice(request(Ranking, &["a", "again"], "Clear")).unwrap();
+        assert_eq!(numbers(&same), [None, None]);
+
         // The app wrote the prompt of "Think harder", so the user's question is its parent's.
         let again = prompt_quotes(&session, &["again".to_string()]);
         assert_eq!(texts(&again), [("Sell the van?".to_string(), None)]);
@@ -755,5 +788,38 @@ mod tests {
         ] {
             assert!(choice(request(kind, &tiles, reason)).is_none(), "{reason}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_click_is_saved_once_and_leaves_with_its_chat_unless_approved() {
+        let (state, _vault, _data) = build_test_state();
+        let session = build_session(vec![build_tile("a", "Sell?", "model", "Yes.", None, None)]);
+        let saved = state.canvas_store.write().await.save_session(&session);
+        saved.unwrap();
+        for reason in ["It is loud.", "It is old.", " "] {
+            let click = request(CanvasFeedbackType::Accept, &["a"], reason);
+            let result = save_feedback(&state, session.id.clone(), click).await;
+            // A case makes no record.
+            let records = result.unwrap().created_record_ids;
+            assert_eq!(records.len(), usize::from(reason == " "));
+        }
+        let reasons = || async {
+            let mut store = state.twin_store.write().await;
+            let cases = store.list_cases_for_review().unwrap().into_iter();
+            let reasons = cases.map(|(case, _)| (case.id, case.reasons[0].text.clone()));
+            let mut reasons = reasons.collect::<Vec<_>>();
+            reasons.sort_by(|a, b| a.1.cmp(&b.1));
+            reasons
+        };
+        let cases = reasons().await;
+        assert_eq!(cases.len(), 2);
+        let mut store = state.twin_store.write().await;
+        store
+            .review_case(&cases[0].0, PromotionState::Endorsed)
+            .unwrap();
+        drop(store);
+
+        remove_session(&state, session.id.clone()).await.unwrap();
+        assert_eq!(reasons().await, cases[..1]);
     }
 }

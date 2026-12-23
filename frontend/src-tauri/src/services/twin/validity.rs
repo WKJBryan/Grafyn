@@ -5,7 +5,7 @@ use super::constitution::{
     constitution_context_allowed, is_copy_of_any, is_ranking, normalize_key_text, PrivateIds,
 };
 use super::records::is_fixed_sentence;
-use super::shared::shared_terms;
+use super::shared::{count_terms, shared_terms};
 use super::TwinStore;
 use crate::models::twin::{
     default_record_confidence, BeliefChange, ConstitutionItem, ConstitutionItemCreate,
@@ -352,7 +352,10 @@ impl TwinStore {
         }
         let mut state = if private.ids.contains(old_id) && no_train {
             PromotionState::NoTrain
-        } else if private.ids.contains(old_id) || is_copy_of_any(&text, &private.user_texts) {
+        } else if private.ids.contains(old_id)
+            // What a private case says stays hidden while that mark is on, and no longer.
+            || is_copy_of_any(&text, &private.user_texts) && !private.cases.words_are_in(&text)
+        {
             PromotionState::Private
         } else {
             PromotionState::Endorsed
@@ -642,7 +645,13 @@ impl TwinStore {
                 continue;
             }
             let why = last.why.as_deref().unwrap_or_default();
-            if private.cases.words_are_in(why) {
+            // Many changes have the reason "I changed my mind.".
+            let is_private = if count_terms(why) < 3 {
+                private.cases.words_are_in(why) || is_copy_of_any(why, &private.user_texts)
+            } else {
+                private.words_are_in(why)
+            };
+            if is_private {
                 continue;
             }
             let new = match validity.replaced_by() {

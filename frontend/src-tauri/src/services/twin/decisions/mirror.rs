@@ -43,9 +43,10 @@ impl TwinStore {
             return Ok(Vec::new());
         }
 
-        let decisions = self
+        let mut decisions = self
             .list_decision_episodes()?
             .into_iter()
+            .filter(|episode| !hidden_ids.contains(&episode.id))
             .filter(|episode| episode.chosen_option.is_some())
             .filter(|episode| target.episode_id != Some(episode.id.as_str()))
             .map(|episode| {
@@ -53,38 +54,38 @@ impl TwinStore {
                 let has_note = episode.correction_note.is_some();
                 let time = episode.updated_at;
                 (score, has_note, time, PastCase::Decision(Box::new(episode)))
-            });
-        let learned = self
+            })
+            .collect::<Vec<_>>();
+        let mut learned = self
             .list_cases()
             .into_iter()
+            .filter(|case| !hidden_ids.contains(&case.id))
             .filter(|case| case.state == PromotionState::Endorsed)
             .filter(|case| target.runs_locally || !case.local_only)
             .filter(|case| target.session_id != Some(case.session_id.as_str()))
             .map(|case| {
                 let text = case_texts(&case).collect::<Vec<_>>().join(" ");
-                let score = shared_terms(query, &text);
-                (
-                    score,
-                    false,
-                    case.decided_at,
-                    PastCase::Learned(Box::new(case)),
-                )
-            });
-        let mut found = decisions
-            .chain(learned)
-            .filter(|(.., case)| !hidden_ids.contains(case.id()))
+                (shared_terms(query, &text), case)
+            })
+            .filter(|(score, _)| *score > 0)
             .collect::<Vec<_>>();
 
-        let max = if found.iter().all(|(score, ..)| *score == 0) {
-            // No keyword overlap at all: include the most recent cases rather than an empty
+        if decisions.iter().all(|(score, ..)| *score == 0) {
+            // No keyword overlap at all: include the most recent decisions rather than an empty
             // behavioral context.
-            found.sort_by_key(|(_, _, time, _)| Reverse(*time));
-            max.min(2)
+            decisions.sort_by_key(|(_, _, time, _)| Reverse(*time));
+            decisions.truncate(2);
         } else {
-            found.retain(|(score, ..)| *score > 0);
-            found.sort_by_key(|(score, has_note, time, _)| Reverse((*score, *has_note, *time)));
-            max
-        };
-        Ok(found.into_iter().take(max).map(|(.., case)| case).collect())
+            decisions.retain(|(score, ..)| *score > 0);
+            decisions.sort_by_key(|(score, has_note, time, _)| Reverse((*score, *has_note, *time)));
+        }
+        // Real decisions come first. A chat prompt can be long, so it shares words with nearly
+        // every question, and its score says little next to theirs.
+        learned.sort_by_key(|(score, case)| Reverse((*score, case.decided_at)));
+        let learned = learned
+            .into_iter()
+            .map(|(_, case)| PastCase::Learned(Box::new(case)));
+        let decisions = decisions.into_iter().map(|(.., case)| case);
+        Ok(decisions.chain(learned).take(max).collect())
     }
 }

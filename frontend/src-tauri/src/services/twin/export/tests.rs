@@ -933,7 +933,10 @@ fn export_withholds_feedback_text_about_answers_that_may_quote_a_private_source(
         (TraceEventType::InsightCaptured, "my own reason"),
         (TraceEventType::DebateVerdictRecorded, "the winning speech"),
     ] {
-        let payload = json!({"evidence": null, "rationale": reason});
+        let mut payload = json!({"evidence": null, "rationale": reason});
+        if event_type == TraceEventType::DebateVerdictRecorded {
+            payload["debate_id"] = json!("debate-1");
+        }
         let event = trace(&mut store, event_type, payload);
         let named = json!({
             "kind": "fact",

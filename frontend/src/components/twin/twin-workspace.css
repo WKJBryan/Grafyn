@@ -157,7 +157,7 @@
 
 .twin-workspace .overview-stats {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: var(--spacing-md);
 }
 
@@ -430,6 +430,10 @@
   overflow-wrap: anywhere;
 }
 
+.twin-workspace .case-card .muted {
+  color: var(--text-secondary);
+}
+
 .twin-workspace .case-card dl {
   margin: var(--spacing-sm) 0 0;
 }
@@ -440,7 +444,9 @@
 }
 
 .twin-workspace .case-card dd {
+  max-height: 12rem;
   margin: 0 0 var(--spacing-sm);
+  overflow-y: auto;
 }
 
 .twin-workspace .card-topline {

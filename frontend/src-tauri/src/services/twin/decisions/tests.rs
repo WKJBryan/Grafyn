@@ -1,5 +1,8 @@
 use super::*;
-use crate::models::twin::{ConstitutionReviewRequest, MemoryDigestAction, PromptTarget};
+use crate::models::twin::{
+    ConstitutionReviewRequest, MemoryDigestAction, PastCase, PromotionState, PromptTarget,
+    RecordedChoice, RecordedPick, TraceEventType,
+};
 use crate::services::debate::extract_json_object;
 use std::collections::HashSet;
 use tempfile::tempdir;
@@ -1326,4 +1329,51 @@ fn attach_prediction_seals_shadows_and_refuses_duplicates_and_late_arrivals() {
     assert_eq!(late.shadow_predictions.len(), 1);
     assert_eq!(late.agreement, Some(true));
     assert_eq!(late.prediction_status.as_deref(), Some("sealed"));
+}
+
+#[test]
+fn decisions_and_learned_cases_share_one_limit() {
+    let temp_dir = tempdir().expect("temp dir should be created");
+    let mut store = TwinStore::new(temp_dir.path().to_path_buf());
+    for index in 0..3 {
+        decided_episode(
+            &mut store,
+            &format!("decision-{index}"),
+            "Sell the van?",
+            "Option A",
+            None,
+        );
+        let event = store
+            .append_trace_event(
+                "chat",
+                TraceEventType::FeedbackRecorded,
+                serde_json::json!({}),
+            )
+            .expect("event should append");
+        let choice = RecordedChoice {
+            pick: RecordedPick::MatchesMe,
+            situation: Vec::new(),
+            options: Vec::new(),
+            picked: Vec::new(),
+            reason: "I sell the van because I never drive.".to_string(),
+            session_id: "chat".to_string(),
+            tile_ids: Vec::new(),
+            event,
+            local_only: false,
+        };
+        let case = store.record_choice(choice).expect("case should save");
+        store
+            .review_case(&case.id, PromotionState::Endorsed)
+            .expect("case should be approved");
+    }
+    let found = |query| {
+        let cases = store
+            .select_decision_cases(query, PromptTarget::default(), 5, &HashSet::new())
+            .expect("cases should select");
+        let learned = |case: &&PastCase| matches!(case, PastCase::Learned(_));
+        (cases.len(), cases.iter().filter(learned).count())
+    };
+    assert_eq!(found("sell van drive").0, 5);
+    // With no word in common, the latest two decisions and no case.
+    assert_eq!(found("zzz qqq xyzzy"), (2, 0));
 }

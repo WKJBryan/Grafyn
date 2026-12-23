@@ -11,6 +11,7 @@ use crate::models::canvas::{
 };
 use crate::models::twin::{
     DecisionEpisodeCreate, PrimitiveDecisionAssessment, ReflectionCardCreate, TraceEventType,
+    TwinContextRecord,
 };
 use crate::services::canvas_store::{CanvasStore, TileResponseUpdate};
 use crate::services::openrouter::{ChatMessage, OpenRouterChatRequest};
@@ -18,7 +19,7 @@ use crate::services::twin::TwinStore;
 use crate::AppState;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
-use serde_json::json;
+use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -431,32 +432,29 @@ pub async fn send_prompt(
         }
     }
 
+    let mut prompt_payload = payload(json!({
+        "tile_id": tile.id.clone(),
+        "prompt_type": tile.prompt_type.clone(),
+        "decision_episode_id": tile.decision_episode_id.clone(),
+        "decision_metadata": tile.decision_metadata.clone(),
+        "prompt": tile.prompt.clone(),
+        "models": tile.models.clone(),
+        "context_mode": tile.context_mode.clone(),
+        "parent_tile_id": tile.parent_tile_id.clone(),
+        "parent_model_id": tile.parent_model_id.clone(),
+        "parent_debate_id": tile.parent_debate_id.clone(),
+        "context_note_ids": tile.context_notes.iter().map(|note| note.id.clone()).collect::<Vec<_>>(),
+        "twin_answer_mode": tile.twin_answer_mode.clone(),
+        "context_version": resolved_context.context_version.clone(),
+        "web_search": tile.web_search,
+        "web_search_max_results": tile.web_search_max_results,
+    }));
+    prompt_payload.extend(twin_source_ids(&resolved_context));
     append_canvas_trace(
         state.twin_store.clone(),
         &session_id,
         TraceEventType::PromptSubmitted,
-        json!({
-            "tile_id": tile.id.clone(),
-            "prompt_type": tile.prompt_type.clone(),
-            "decision_episode_id": tile.decision_episode_id.clone(),
-            "decision_metadata": tile.decision_metadata.clone(),
-            "prompt": tile.prompt.clone(),
-            "models": tile.models.clone(),
-            "context_mode": tile.context_mode.clone(),
-            "parent_tile_id": tile.parent_tile_id.clone(),
-            "parent_model_id": tile.parent_model_id.clone(),
-            "context_note_ids": tile.context_notes.iter().map(|note| note.id.clone()).collect::<Vec<_>>(),
-            "twin_answer_mode": tile.twin_answer_mode.clone(),
-            "approved_twin_record_ids": tile.approved_twin_records.iter().map(|record| record.id.clone()).collect::<Vec<_>>(),
-            "candidate_twin_record_ids": tile.candidate_twin_records.iter().map(|record| record.id.clone()).collect::<Vec<_>>(),
-            "constitution_item_ids": resolved_context.constitution_items.iter().map(|item| item.id.clone()).collect::<Vec<_>>(),
-            "action_gap_ids": resolved_context.action_gaps.iter().map(|gap| gap.id.clone()).collect::<Vec<_>>(),
-            "context_version": resolved_context.context_version.clone(),
-            "decision_case_ids": resolved_context.decision_case_ids.clone(),
-            "belief_change_ids": resolved_context.belief_change_ids.clone(),
-            "web_search": tile.web_search,
-            "web_search_max_results": tile.web_search_max_results,
-        }),
+        Value::Object(prompt_payload),
     )
     .await;
 
@@ -639,6 +637,20 @@ pub async fn add_models_to_tile(
         responses: new_responses,
     });
 
+    // Before any answer: a click on one reads the sources of its prompt from this event.
+    let mut added = payload(json!({
+        "tile_id": tile_id.clone(),
+        "model_ids": model_ids.clone(),
+    }));
+    added.extend(twin_source_ids(&resolved_context));
+    append_canvas_trace(
+        state.twin_store.clone(),
+        &session_id,
+        TraceEventType::ModelsAdded,
+        Value::Object(added),
+    )
+    .await;
+
     // Spawn streaming task
     let tile_stream = TileStream::new(
         state.inner(),
@@ -657,16 +669,6 @@ pub async fn add_models_to_tile(
             .stream_models(model_ids, &canvas_store_arc, emit)
             .await;
 
-        append_canvas_trace(
-            twin_store_arc.clone(),
-            &session_id,
-            TraceEventType::ModelsAdded,
-            json!({
-                "tile_id": tile_id.clone(),
-                "model_ids": results.iter().map(|update| update.model_id.clone()).collect::<Vec<_>>(),
-            }),
-        )
-        .await;
         append_model_result_traces(
             twin_store_arc.clone(),
             &session_id,
@@ -721,6 +723,7 @@ pub async fn regenerate_response(
     let canvas_store_arc = state.canvas_store.clone();
     let twin_store_arc = state.twin_store.clone();
     let decision_episode_id = tile.decision_episode_id.clone();
+    let source_ids = twin_source_ids(&resolved_context);
 
     tauri::async_runtime::spawn(async move {
         let (results, first_completed_at) = tile_stream
@@ -728,18 +731,20 @@ pub async fn regenerate_response(
             .await;
 
         for update in &results {
+            let mut regenerated = payload(json!({
+                "tile_id": tile_id.clone(),
+                "model_id": update.model_id.clone(),
+                "model_name": update.model_name.clone(),
+                "status": update.status.clone(),
+                "error": update.error.clone(),
+                "content": update.content.clone(),
+            }));
+            regenerated.extend(source_ids.clone());
             append_canvas_trace(
                 twin_store_arc.clone(),
                 &session_id,
                 TraceEventType::ResponseRegenerated,
-                json!({
-                    "tile_id": tile_id.clone(),
-                    "model_id": update.model_id.clone(),
-                    "model_name": update.model_name.clone(),
-                    "status": update.status.clone(),
-                    "error": update.error.clone(),
-                    "content": update.content.clone(),
-                }),
+                Value::Object(regenerated),
             )
             .await;
         }
@@ -753,6 +758,32 @@ pub async fn regenerate_response(
     });
 
     Ok(())
+}
+
+fn payload(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(fields) => fields,
+        _ => Map::new(),
+    }
+}
+
+/// The ids of a prompt's twin sources, for its event. `prompt_sources` in
+/// `services/twin/export.rs` reads them: what is private later must not leave through an answer.
+fn twin_source_ids(context: &ResolvedPromptContext) -> Map<String, Value> {
+    let ids_of = |records: &[TwinContextRecord]| {
+        let ids = records.iter().map(|record| record.id.clone());
+        ids.collect::<Vec<_>>()
+    };
+    let items = context.constitution_items.iter();
+    let gaps = context.action_gaps.iter();
+    payload(json!({
+        "approved_twin_record_ids": ids_of(&context.approved_twin_records),
+        "candidate_twin_record_ids": ids_of(&context.candidate_twin_records),
+        "constitution_item_ids": items.map(|item| item.id.clone()).collect::<Vec<_>>(),
+        "action_gap_ids": gaps.map(|gap| gap.id.clone()).collect::<Vec<_>>(),
+        "decision_case_ids": context.decision_case_ids.clone(),
+        "belief_change_ids": context.belief_change_ids.clone(),
+    }))
 }
 
 fn prompt_request_from_tile(tile: &PromptTile, models: Vec<String>) -> PromptRequest {
@@ -811,10 +842,27 @@ async fn append_model_result_traces(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::canvas::test_support::{build_tile, ollama_client};
+    use crate::commands::canvas::test_support::{
+        build_root_request, build_session, build_tile, ollama_client,
+    };
     use crate::commands::commit_note_write_tests::build_test_state;
     use crate::models::canvas::{ContextMode, TwinAnswerMode};
     use crate::services::openrouter::test_http;
+    use crate::services::twin::shared::TWIN_SOURCE_KEYS;
+
+    /// `prompt_sources` reads each of these; one it misses would let a private source out.
+    #[tokio::test]
+    async fn a_prompt_event_names_the_sources_the_export_looks_for() {
+        let (state, _vault, _data) = build_test_state();
+        let mut session = build_session(Vec::new());
+        let request = build_root_request("Move?", ContextMode::None);
+        let context = resolve_prompt_context(&state, &mut session, &request, None)
+            .await
+            .unwrap();
+        let ids = twin_source_ids(&context);
+        assert_eq!(ids.len(), TWIN_SOURCE_KEYS.len());
+        assert!(TWIN_SOURCE_KEYS.iter().all(|key| ids[*key].is_array()));
+    }
 
     fn tile_stream(url: String) -> TileStream {
         TileStream {

@@ -1057,6 +1057,8 @@ async function submitTwinForm(values) {
   }
 }
 
+const REASON_WAITS = ' Your reason is waiting for review in the Twin workspace.'
+
 function handleRecordFeedback(feedbackType) {
   if (!selectedSingleCompleted.value) return
 
@@ -1072,7 +1074,7 @@ function handleRecordFeedback(feedbackType) {
     run: async ({ note }) => {
       await canvasStore.recordPreferenceFeedback(selectedNode.tileId, selectedNode.modelId, feedbackType, note)
       clearSelection()
-      toast.success(`Recorded that ${label} ${matches} you`, 2500)
+      toast.success(`Recorded that ${label} ${matches} you.${note ? REASON_WAITS : ''}`, note ? 5000 : 2500)
     }
   }
 }
@@ -1098,7 +1100,7 @@ function handleRankSelection() {
         note
       )
       clearSelection()
-      toast.success('Recorded preference ranking', 2500)
+      toast.success(`Recorded preference ranking.${note ? REASON_WAITS : ''}`, note ? 5000 : 2500)
     }
   }
 }
@@ -1152,7 +1154,7 @@ async function handleExportTwinData() {
   try {
     const bundle = await canvasStore.exportTwinData()
     toast.success(
-      `Twin export ready: ${bundle.approved_user_records.count} approved / ${bundle.candidate_user_records.count} candidate / ${bundle.rejected_user_records.count} rejected`,
+      `Twin export ready: ${bundle.approved_user_records.count} approved / ${bundle.candidate_user_records.count} candidate / ${bundle.rejected_user_records.count} rejected records, ${bundle.learned_cases.count} learned cases`,
       5000
     )
   } catch (err) {

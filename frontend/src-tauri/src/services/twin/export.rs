@@ -1,11 +1,13 @@
-use super::cases::texts_in;
-use super::constitution::{normalize_key_text, PrivateIds};
+use super::cases::{is_app_field, texts_in};
+use super::constitution::{
+    decision_texts, is_from_pick, is_ranking, linked_ids, normalize_key_text, PrivateIds,
+};
 #[cfg(test)]
 use super::decisions::parse_twin_prediction;
 #[cfg(test)]
 use super::records::fixed_sentence;
 use super::records::is_fixed_sentence;
-use super::shared::{fnv1a64, payload_string};
+use super::shared::{fnv1a64, payload_string, TWIN_SOURCE_KEYS};
 use super::TwinStore;
 use crate::models::twin::{
     ConstitutionItem, DecisionEpisode, EvidenceRef, ExportBundle, ExportFileSummary,
@@ -78,9 +80,13 @@ fn withhold_prediction_text(episode: &mut DecisionEpisode) -> usize {
 
 /// Removes model text, and the reasons given about it, from a feedback event's payload or
 /// from the metadata of the record made from it.
-fn withhold_feedback_text(value: &mut Value) {
+fn withhold_feedback_text(value: &mut Value, is_private: &impl Fn(&str) -> bool) {
     match value {
-        Value::Array(items) => items.iter_mut().for_each(withhold_feedback_text),
+        Value::Array(items) => {
+            for item in items {
+                withhold_feedback_text(item, is_private);
+            }
+        }
         Value::Object(fields) => {
             for key in [
                 "response_content",
@@ -93,7 +99,12 @@ fn withhold_feedback_text(value: &mut Value) {
             ] {
                 fields.remove(key);
             }
-            fields.values_mut().for_each(withhold_feedback_text);
+            // Such as the prompt.
+            fields
+                .retain(|key, value| is_app_field(key) || !value.as_str().is_some_and(is_private));
+            for value in fields.values_mut() {
+                withhold_feedback_text(value, is_private);
+            }
         }
         _ => {}
     }
@@ -109,13 +120,15 @@ fn is_feedback(event_type: &TraceEventType) -> bool {
     )
 }
 
-/// The tiles whose answers a feedback event is about.
+/// The tiles whose answers a feedback event is about, or the debate of a verdict.
 fn feedback_tile_ids(payload: &Value) -> Vec<&str> {
     let ranked = payload["ranked_responses"].as_array().into_iter().flatten();
     [payload, &payload["response"], &payload["evidence"]]
         .into_iter()
         .chain(ranked.map(|entry| &entry["response"]))
-        .filter_map(|answer| answer["tile_id"].as_str())
+        .map(|answer| &answer["tile_id"])
+        .chain([&payload["debate_id"]])
+        .filter_map(Value::as_str)
         .collect()
 }
 
@@ -126,52 +139,120 @@ fn cited_twin_ids(card: &ReflectionCard) -> impl Iterator<Item = &String> {
         .chain(&card.cited_action_gap_ids)
 }
 
-/// Ids of the twin sources in each tile's prompt and in the answers it follows; `None` when
-/// they are not known.
-pub(super) fn prompt_sources(traces: &[SessionTrace]) -> HashMap<String, Option<HashSet<String>>> {
-    let mut sources = HashMap::<String, Option<HashSet<String>>>::new();
+/// Stands for the sources that are not known, among those that are.
+pub(super) const UNKNOWN_SOURCE: &str = "";
+
+/// Ids of the twin sources that a prompt event names. Older events do not name them.
+fn twin_sources(payload: &Value) -> Option<HashSet<String>> {
+    payload.get("action_gap_ids")?;
+    let ids = TWIN_SOURCE_KEYS
+        .iter()
+        .flat_map(|key| payload[key].as_array().into_iter().flatten())
+        .filter_map(Value::as_str);
+    Some(ids.map(str::to_string).collect())
+}
+
+/// The tiles whose answers a debate is about.
+pub(super) fn debate_tile_ids(started: &Value) -> Vec<String> {
+    let tile_ids = started["source_tile_ids"].as_array().into_iter().flatten();
+    let tile_ids = tile_ids.filter_map(Value::as_str);
+    tile_ids.map(str::to_string).collect()
+}
+
+/// Ids of what the answers of each tile and debate can repeat: the twin sources in their
+/// prompts, their own tile or debate, which a private click can be about, and the same for the
+/// answers they follow. `UNKNOWN_SOURCE` is one of them when some are not known, or when the
+/// user's own prompt is private.
+pub(super) fn prompt_sources(
+    traces: &[SessionTrace],
+    is_private: impl Fn(&str) -> bool,
+) -> HashMap<String, HashSet<String>> {
+    let unknown = || HashSet::from([UNKNOWN_SOURCE.to_string()]);
+    let mut sources = HashMap::<String, HashSet<String>>::new();
     for trace in traces {
         let mut has_debate = false;
+        let mut debate_tiles = HashMap::<String, Vec<String>>::new();
+        // What each tile follows, and whether it ran outside Twin mode.
+        let mut tiles = HashMap::<String, (Option<String>, bool)>::new();
+        // The tiles and debates with new answers after the first ones.
+        let mut changed = HashSet::new();
         for event in &trace.events {
             let payload = &event.payload;
-            match event.event_type {
-                TraceEventType::DebateStarted => has_debate = true,
-                // These answers got a new context, which no event records.
-                TraceEventType::ModelsAdded | TraceEventType::ResponseRegenerated => {
-                    if let Some(tile_id) = payload_string(payload, &["tile_id"]) {
-                        sources.insert(tile_id, None);
+            let of = |id: &str| sources.get(id).cloned().unwrap_or_else(unknown);
+            // The prompt of a reply has every answer above it, as each is then.
+            let chain = |parent_id: &str| {
+                let above = |id: &&str| tiles.get(*id)?.0.as_deref();
+                std::iter::successors(Some(parent_id), above)
+                    .take(tiles.len() + 1)
+                    .filter(|id| *id == parent_id || changed.contains(*id))
+                    .flat_map(of)
+                    .collect::<HashSet<_>>()
+            };
+            let (key, mut ids) = match event.event_type {
+                TraceEventType::DebateStarted | TraceEventType::DebateContinued => {
+                    has_debate = true;
+                    let Some(debate_id) = payload_string(payload, &["debate_id"]) else {
+                        continue;
+                    };
+                    let mut ids = HashSet::from([debate_id.clone()]);
+                    if event.event_type == TraceEventType::DebateStarted {
+                        debate_tiles.insert(debate_id.clone(), debate_tile_ids(payload));
+                    } else {
+                        ids.extend(of(&debate_id));
                     }
+                    // Each start quotes the answers as they are then.
+                    for tile_id in debate_tiles.get(&debate_id).into_iter().flatten() {
+                        ids.extend(of(tile_id));
+                    }
+                    (debate_id, ids)
+                }
+                // The new answers had a context of their own.
+                TraceEventType::ModelsAdded | TraceEventType::ResponseRegenerated => {
+                    let Some(tile_id) = payload_string(payload, &["tile_id"]) else {
+                        continue;
+                    };
+                    let mut ids = of(&tile_id);
+                    let (parent_id, is_plain) =
+                        tiles.get(&tile_id).cloned().unwrap_or((None, false));
+                    match twin_sources(payload) {
+                        Some(new_ids) => ids.extend(new_ids),
+                        // An older event does not name them. Outside Twin mode there are none.
+                        None if is_plain => {}
+                        None => ids.extend(unknown()),
+                    }
+                    ids.extend(parent_id.iter().flat_map(|parent_id| chain(parent_id)));
+                    (tile_id, ids)
                 }
                 TraceEventType::PromptSubmitted => {
                     let Some(tile_id) = payload_string(payload, &["tile_id"]) else {
                         continue;
                     };
-                    let inherited = match payload_string(payload, &["parent_tile_id"]) {
-                        Some(parent_id) => sources.get(&parent_id).cloned().flatten(),
-                        // A reply to a debate looks the same as a first prompt.
-                        None => (!has_debate).then(HashSet::new),
-                    };
-                    // Events without this key are older than the ids.
-                    let known = inherited.filter(|_| payload.get("action_gap_ids").is_some());
-                    let ids = known.map(|mut ids| {
-                        // The prompt states the decision and the user's leaning.
-                        ids.extend(payload_string(payload, &["decision_episode_id"]));
-                        for key in [
-                            "approved_twin_record_ids",
-                            "candidate_twin_record_ids",
-                            "constitution_item_ids",
-                            "action_gap_ids",
-                            "decision_case_ids",
-                            "belief_change_ids",
-                        ] {
-                            let values = payload[key].as_array().into_iter().flatten();
-                            ids.extend(values.filter_map(Value::as_str).map(str::to_string));
+                    let parent_id = payload_string(payload, &["parent_tile_id"])
+                        .or_else(|| payload_string(payload, &["parent_debate_id"]));
+                    let mut ids = match &parent_id {
+                        Some(parent_id) => chain(parent_id),
+                        // In an older event a reply to a debate looks the same as a first prompt.
+                        None if has_debate && payload.get("parent_debate_id").is_none() => {
+                            unknown()
                         }
-                        ids
-                    });
-                    sources.insert(tile_id, ids);
+                        None => HashSet::new(),
+                    };
+                    ids.extend(twin_sources(payload).unwrap_or_else(unknown));
+                    // The prompt states the decision and the user's leaning.
+                    ids.extend(payload_string(payload, &["decision_episode_id"]));
+                    ids.insert(tile_id.clone());
+                    let mode = payload["context_mode"].as_str();
+                    let is_plain = mode.is_some_and(|mode| mode != "twin");
+                    tiles.insert(tile_id.clone(), (parent_id, is_plain));
+                    (tile_id, ids)
                 }
-                _ => {}
+                _ => continue,
+            };
+            if payload["prompt"].as_str().is_some_and(&is_private) {
+                ids.extend(unknown());
+            }
+            if sources.insert(key.clone(), ids).is_some() {
+                changed.insert(key);
             }
         }
     }
@@ -222,17 +303,47 @@ impl TwinStore {
         // that may quote it. Unknown sources count as private ones.
         let items = self.list_constitution_items()?;
         let gaps = self.list_action_gaps()?;
-        let private = self.private_ids(&items, &gaps)?;
+        let mut private = self.private_ids(&items, &gaps)?;
+        // In prompts only an equal text is a copy of a private record. A file stays with others,
+        // so here every statement with its words goes, but for the app's text of a click: that
+        // is replaced below.
+        let picks = self.record_cache.values().filter(|r| is_from_pick(r));
+        let picks = picks.map(|record| &record.id).collect::<HashSet<_>>();
+        let is_typed = |item: &&ConstitutionItem| {
+            let mut linked_record_ids = item.linked_record_ids.iter();
+            !linked_record_ids.any(|id| picks.contains(id))
+        };
+        let items_typed = items.iter().filter(is_typed);
+        let decisions = self.list_decision_episodes()?;
+        let decision_texts = decisions
+            .iter()
+            .flat_map(|decision| decision_texts(decision).map(|text| (&decision.id, text)));
+        let copies = self
+            .record_cache
+            .values()
+            .filter(|record| !is_from_pick(record) && !is_fixed_sentence(record))
+            .map(|record| (&record.id, record.content.as_str()))
+            .chain(items_typed.map(|item| (&item.id, item.claim.as_str())))
+            .chain(decision_texts)
+            .filter(|(_, text)| private.words_are_in(text))
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        private.ids.extend(copies);
+        let made_from_copies = linked_ids(&items, &gaps)
+            .filter(|(_, linked_ids)| linked_ids.iter().any(|id| private.ids.contains(*id)))
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        private.ids.extend(made_from_copies);
         // From every item, because a private copy, or a rejected record that the item was made
         // from, speaks for the whole change.
         let hidden_ids = self.hidden_ids(&private, &items, &gaps);
-        let belief_changes = self.belief_changes(&items, &hidden_ids, &private);
+        let mut belief_changes = self.belief_changes(&items, &hidden_ids, &private);
         // Only what privacy leaves out is counted, so a rejected change is in neither.
         let not_private = &hidden_ids - &private.ids;
         let all_belief_changes = self
             .belief_changes(&items, &not_private, &PrivateIds::default())
             .len();
-        let private_ids = private.ids;
+        let private_ids = private.ids.clone();
         let (private_items, mut constitution_items): (Vec<_>, Vec<_>) = items
             .into_iter()
             .partition(|item| private_ids.contains(&item.id));
@@ -240,11 +351,10 @@ impl TwinStore {
         let listed_items = constitution_items.len();
         constitution_items.retain(|item| !item.validity.was_removed_from_setup());
         let removed_setup_lines = listed_items - constitution_items.len();
-        let (private_gaps, mut action_gaps): (Vec<_>, Vec<_>) = gaps
+        let (private_gaps, action_gaps): (Vec<_>, Vec<_>) = gaps
             .into_iter()
             .partition(|gap| private_ids.contains(&gap.id));
-        let (private_episodes, episodes): (Vec<_>, Vec<_>) = self
-            .list_decision_episodes()?
+        let (private_episodes, episodes): (Vec<_>, Vec<_>) = decisions
             .into_iter()
             .partition(|episode| private_ids.contains(&episode.id));
         let (private_records, mut records): (Vec<UserRecord>, Vec<UserRecord>) = self
@@ -260,19 +370,28 @@ impl TwinStore {
 
         let traces = self.list_session_traces()?;
         let cards = self.list_reflection_cards()?;
-        let may_quote_private = |ids: &Option<HashSet<String>>| {
+        // A click with private words stays, reworded, but a prompt had it with these words.
+        let clicks = records.iter().filter(|r| is_from_pick(r) && !is_ranking(r));
+        let clicks = clicks.filter(|record| private.words_are_in(&record.content));
+        let clicks = clicks.map(|record| &record.id).collect::<HashSet<_>>();
+        let click_copies = linked_ids(&constitution_items, &action_gaps)
+            .filter(|(_, linked_ids)| linked_ids.iter().any(|id| clicks.contains(*id)))
+            .map(|(id, _)| id);
+        let mut quoted_ids = private_ids.clone();
+        quoted_ids.extend(clicks.iter().copied().chain(click_copies).cloned());
+        let may_quote_private = |ids: &HashSet<String>| {
             !private_ids.is_empty()
-                && ids
-                    .as_ref()
-                    .is_none_or(|ids| !ids.is_disjoint(&private_ids))
+                && (ids.contains(UNKNOWN_SOURCE) || !ids.is_disjoint(&quoted_ids))
         };
-        let mut tile_sources = prompt_sources(&traces);
+        let mut tile_sources = prompt_sources(&traces, |prompt| private.words_are_in(prompt));
         // The card's text can quote what it cites, so the whole card goes.
-        let private_card_ids = cards
+        let mut private_card_ids = cards
             .iter()
             .filter(|card| {
                 private_ids.contains(&card.decision_episode_id)
                     || cited_twin_ids(card).any(|id| private_ids.contains(id))
+                    // A vault note can have the words too, and no mark can name it.
+                    || private.words_are_in(&card.content)
                     || tile_sources
                         .get(&card.tile_id)
                         .is_some_and(may_quote_private)
@@ -280,16 +399,14 @@ impl TwinStore {
             .map(|card| card.id.clone())
             .collect::<HashSet<_>>();
         for card in &cards {
-            let sources = tile_sources
-                .entry(card.tile_id.clone())
-                .or_insert_with(|| Some(HashSet::new()));
-            if let Some(ids) = sources {
-                ids.insert(card.decision_episode_id.clone());
-                ids.extend(cited_twin_ids(card).cloned());
-            }
+            let ids = tile_sources.entry(card.tile_id.clone()).or_default();
+            ids.insert(card.decision_episode_id.clone());
+            ids.extend(cited_twin_ids(card).cloned());
         }
-        let tile_may_quote_private =
-            |tile_id: &str| may_quote_private(tile_sources.get(tile_id).unwrap_or(&None));
+        let tile_may_quote_private = |tile_id: &str| match tile_sources.get(tile_id) {
+            Some(ids) => may_quote_private(ids),
+            None => !private_ids.is_empty(),
+        };
         // A seal without context_refs held what its tile's answer cites. When that is nothing,
         // the seal had a context of its own, which was not recorded.
         let citing_episode_ids = cards
@@ -298,9 +415,23 @@ impl TwinStore {
             .map(|card| card.decision_episode_id.as_str())
             .collect::<HashSet<_>>();
         let prediction_may_quote_private = |episode: &DecisionEpisode| {
+            let has_private_words = |prediction: &TwinPrediction| {
+                let texts = [
+                    prediction.rationale.as_ref(),
+                    Some(&prediction.predicted_option),
+                ];
+                texts.into_iter().flatten().any(|t| private.words_are_in(t))
+            };
+            let mut predictions = episode
+                .twin_prediction
+                .iter()
+                .chain(&episode.shadow_predictions);
+            if predictions.any(has_private_words) {
+                return true;
+            }
             let refs = episode.twin_prediction.as_ref().map(|p| &p.context_refs);
             match refs.filter(|refs| !refs.is_empty()) {
-                Some(refs) => refs.iter().any(|id| private_ids.contains(id)),
+                Some(refs) => refs.iter().any(|id| quoted_ids.contains(id)),
                 None if citing_episode_ids.contains(episode.id.as_str()) => {
                     tile_may_quote_private(&episode.tile_id)
                 }
@@ -375,20 +506,57 @@ impl TwinStore {
                     })
                     .map(|event| event.id.clone()),
             )
-            .chain(private.case_event_ids)
+            .chain(private.case_event_ids.iter().cloned())
             .collect::<HashSet<_>>();
+        let holds_private_words = |text: &str| private.words_are_in(text);
+        // An insight about no answer names no tile: it is the user's own.
         let withheld_event_ids = feedback_events()
             .filter(|event| {
                 let tile_ids = feedback_tile_ids(&event.payload);
-                if tile_ids.is_empty() {
-                    // A verdict quotes the debate; an insight about no answer is the user's own.
-                    return !private_ids.is_empty()
-                        && event.event_type == TraceEventType::DebateVerdictRecorded;
-                }
                 tile_ids.into_iter().any(&tile_may_quote_private)
+                    || texts_in([&event.payload])
+                        .into_iter()
+                        .any(holds_private_words)
             })
             .map(|event| event.id.clone())
             .collect::<HashSet<_>>();
+        // The app's text of a verdict quotes the debate, that of another click the question. The
+        // record stays, with other words; what was copied from it goes. A ranking has only the
+        // names of models.
+        let reworded_ids = records
+            .iter()
+            .filter(|record| is_from_pick(record) && !is_ranking(record))
+            .filter(|record| {
+                let debate_id = record.metadata.get("debate_id").and_then(Value::as_str);
+                clicks.contains(&record.id) || debate_id.is_some_and(tile_may_quote_private)
+            })
+            .map(|record| record.id.clone())
+            .collect::<HashSet<_>>();
+        let is_copy = |linked_record_ids: &[String]| {
+            linked_record_ids.iter().any(|id| reworded_ids.contains(id))
+        };
+        let (item_copies, mut constitution_items): (Vec<_>, Vec<_>) = constitution_items
+            .into_iter()
+            .partition(|item| is_copy(&item.linked_record_ids));
+        let (gap_copies, mut action_gaps): (Vec<_>, Vec<_>) = action_gaps
+            .into_iter()
+            .partition(|gap| is_copy(&gap.linked_record_ids));
+        // A card has the text of what it cites.
+        let copy_ids = reworded_ids
+            .iter()
+            .chain(item_copies.iter().map(|item| &item.id))
+            .chain(gap_copies.iter().map(|gap| &gap.id))
+            .collect::<HashSet<_>>();
+        private_card_ids.extend(
+            cards
+                .iter()
+                .filter(|card| cited_twin_ids(card).any(|id| copy_ids.contains(id)))
+                .map(|card| card.id.clone()),
+        );
+        belief_changes.retain(|change| {
+            let mut ids = std::iter::once(&change.old_id).chain(&change.new_id);
+            !ids.any(|id| copy_ids.contains(id))
+        });
         let clean_evidence = |evidence_refs: &mut Vec<EvidenceRef>| {
             evidence_refs.retain(|evidence| !private_event_ids.contains(&evidence.event_id));
             for evidence in evidence_refs {
@@ -396,6 +564,9 @@ impl TwinStore {
                     evidence.note = None;
                     evidence.excerpt = None;
                 }
+                // The title and excerpt of a vault note have no click that could be private.
+                evidence.note.take_if(|text| holds_private_words(text));
+                evidence.excerpt.take_if(|text| holds_private_words(text));
             }
         };
         // Ranking / Matches-Me / insight raw material. Privacy rule: skip
@@ -446,7 +617,10 @@ impl TwinStore {
             value["is_current"] = json!(record.validity.is_current(now));
             value["validity_history"] = json!(record.validity.validity_history);
             if withheld {
-                withhold_feedback_text(&mut value["metadata"]);
+                withhold_feedback_text(&mut value["metadata"], &holds_private_words);
+            }
+            if reworded_ids.contains(&record.id) {
+                value["content"] = json!("Judged an answer or a debate.");
             }
             let line = serde_json::to_string(&value)?;
 
@@ -602,7 +776,7 @@ impl TwinStore {
                 let mut event = serde_json::to_value(event)?;
                 if text_withheld {
                     withheld_feedback_texts += 1;
-                    withhold_feedback_text(&mut event["payload"]);
+                    withhold_feedback_text(&mut event["payload"], &holds_private_words);
                 }
                 feedback_event_lines.push(serde_json::to_string(&json!({
                     "session_id": trace.session_id,
@@ -614,8 +788,11 @@ impl TwinStore {
         }
         self.write_jsonl_file(&feedback_events_path, &feedback_event_lines)?;
 
+        let all_learned_cases = private_cases.len() + learned_cases.len();
         let learned_case_lines = learned_cases
             .iter()
+            // Its excerpt is of the answer that the event leaves out.
+            .filter(|case| !withheld_event_ids.contains(&case.event_id))
             .map(serde_json::to_string)
             .collect::<std::result::Result<Vec<_>, _>>()?;
         self.write_jsonl_file(&learned_cases_path, &learned_case_lines)?;
@@ -708,8 +885,8 @@ impl TwinStore {
             "excluded_counts": {
                 "private_or_no_train": private_records.len(),
                 "damaged_records": damaged_records,
-                "constitution_items": private_items.len(),
-                "action_gaps": private_gaps.len(),
+                "constitution_items": private_items.len() + item_copies.len(),
+                "action_gaps": private_gaps.len() + gap_copies.len(),
                 "reflection_cards": private_card_ids.len(),
                 "decision_episodes": private_episodes.len(),
                 "feedback_events": excluded_feedback_events,
@@ -717,7 +894,7 @@ impl TwinStore {
                 "feedback_texts": withheld_feedback_texts,
                 "belief_changes": all_belief_changes.saturating_sub(belief_change_lines.len()),
                 "removed_setup_lines": removed_setup_lines,
-                "learned_cases": private_cases.len(),
+                "learned_cases": all_learned_cases - learned_case_lines.len(),
             }
         });
         self.write_pretty_json(&manifest_path, &manifest)?;

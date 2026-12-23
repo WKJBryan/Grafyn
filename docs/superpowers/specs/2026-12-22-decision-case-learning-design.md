@@ -110,14 +110,15 @@ What code cannot check: whether you meant it, whether it was only a wish, and wh
 - **Private and No-train are left out.** Export already works out which events and answers may hold private text. That code moves into one shared function, and the miner uses it: private events and decisions are skipped, and answers that may quote private text are not sent. A case that quotes a private event is private too, through `private_ids`.
 - **One private text hides every copy of it.** While a statement is Private or No-train, no other statement with the same text may reach a prompt or the export (rule from PR 154). For cases it works both ways:
   - A case that holds the words of a private statement is left out. This looks at its quotes and at an option you picked, and on the other side also at the note of a private record and the reason it changed.
-  - A private case hides the records, Constitution items, gaps and other cases that hold the words of one of its quotes. For records this includes the note you typed and the prompt they are about. Clicks and changes of mind with its words are left out too.
+  - A private case hides the records, Constitution items, gaps, decisions and other cases that hold the words of its question or its reason. For records this includes the note you typed and the prompt they are about. Clicks and changes of mind with its words are left out too. Its options and the answer you picked do not count here: a model or the app wrote them, and other answers can have the same sentence.
+  - What follows a private choice in its branch, also through a debate, is left out with it, because those answers can repeat it. The same goes for a private click without a reason, and for what follows the same private question asked again.
   - What only a private case hides is not made a second time by Save Setup, Run Constitution or a repeated "Changed…". The first copy counts again when the mark is lifted.
   - The miner makes no case from such words. A click with a typed reason is saved as a case all the same, but hidden: otherwise nothing would keep its event, which has the same words, out of the export, and it could not come back when you lift the mark. The miner's own request is a prompt too, so a message that holds them goes to no model, local or cloud.
   - This is worked out each time and not saved on the case, so the case comes back if you lift the mark. A message that was left out is then read on the next run, because the text of its piece has changed.
 - **When a case holds the words of a private statement.** The check in PR 154 (`is_copy_of_any`) finds only equal texts. It misses a full stop more or less, and a quote that is part of a longer private text. Cases therefore need a wider check. It takes off the labels in `NOTE_CLAIM_PREFIXES`, ignores capitals, spaces and punctuation, and says yes when:
   - the whole private text is a whole sentence of the case, however short, or
-  - a sentence of either one is found inside the other, from word edge to word edge, and has at least three words, or four Chinese, Japanese or Korean letters. Without this limit a private "Yes." would hide every case with a "yes" in it.
-- **What this check cannot find:** the same thing in other words, or two texts that share only part of a sentence. A quote from the very message a private record came from is still caught, because the whole message counts as private.
+  - a sentence of either one is found inside the other, from word edge to word edge, and has at least three words, or four Chinese, Japanese or Korean letters. Without this limit a private "Yes." would hide every case with a "yes" in it. A sentence that is only a part of both texts needs five words or seven letters: many questions end in "What do you think?".
+- **What this check cannot find:** the same thing in other words, two texts that share only part of a sentence, or a sentence of three or four words in two longer texts. A quote from the very message a private record came from is still caught, because the whole message counts as private.
 - **Quotes are stored without a label.** "Reason (verbatim)" and "you picked: ..." are added when a case is shown or put in a prompt, and are never part of the saved text. A label in the text would make a private sentence look like a different one.
 - Marking a case Private or No-train also stops its messages from being sent again.
 - Any source can be set to "Never read". This is the No-train switch that notes lack today.
@@ -132,7 +133,7 @@ Cases get their own folder, `cases/`, beside `decisions/`, with the existing sta
 
 They do not go into `decisions/`, because everything there with a chosen option already counts as your real decision, in prompts, in the Constitution step and in the export. In a separate folder, code that does not know about cases cannot use an unapproved one by accident.
 
-- `select_decision_cases` also offers approved cases, up to the same limit of five and inside the same token budget. The prompt line gets "Reason (verbatim)" and the date.
+- `select_decision_cases` also offers approved cases, inside the same limit of five and the same token budget. Real decisions come first, and a case gets a free place only when it shares a word with the question: a chat prompt is long and would share words with nearly every question. The prompt line gets "Reason (verbatim)" and the date.
 - A decision never sees cases from its own Canvas chat, so your own answer cannot leak into a sealed prediction.
 - `TWIN_CONTEXT_VERSION` changes, and the prediction's `context_refs` list the cases it saw.
 - Decisions get an optional **"Why?"** field in Record outcome. Your typed reason is saved as it is.
@@ -166,7 +167,7 @@ The 20,000 characters are an assumption, not a measurement of your data. The app
 
 ### 10. Export
 
-- New file `learned_cases.jsonl`: every case that is not private, with its state, quotes, source kind, `decided_at`, `reviewed_at`, `local_only`, and `found_by` (`case-miner-v1` plus the model, or `recorded-choice-v1` for cases made by code).
+- New file `learned_cases.jsonl`: every case that is not private and not about an answer that may repeat something private, with its state, quotes, source kind, `decided_at`, `reviewed_at`, `local_only`, and `found_by` (`case-miner-v1` plus the model, or `recorded-choice-v1` for cases made by code).
 - Cases are never mixed into `decision_episodes.jsonl`. They have no sealed prediction, so they must not enter an accuracy count.
 - The bundle version goes up by one. The belief-dates project changes the export too, so whichever merges second takes the next number.
 - For a fair replay, the harness should use only cases reviewed before the prediction was sealed.

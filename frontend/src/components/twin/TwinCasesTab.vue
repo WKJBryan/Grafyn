@@ -5,7 +5,10 @@
         <h2>Learned Cases</h2>
         <span>Choices you made with a reason in your own words. The twin uses a case only after you approve it.</span>
       </div>
-      <select v-model="twinStore.selectedCaseState">
+      <select
+        v-model="twinStore.selectedCaseState"
+        aria-label="Show cases"
+      >
         <option
           v-for="state in caseStates"
           :key="state"
@@ -19,7 +22,7 @@
       v-if="twinStore.filteredCases.length === 0"
       class="empty-panel"
     >
-      No cases in this state. In Canvas, pick a debate side, rank answers, or use Matches Me or Not Me, and type why.
+      No cases in this state. In Canvas, pick a debate side, rank answers, or use Matches Me or Not Me, and type why. On a Decision tile this makes a record instead.
     </div>
     <article
       v-for="item in twinStore.filteredCases"
@@ -45,7 +48,10 @@
         v-for="(quote, index) in item.picked"
         :key="index"
       >
-        {{ quote.text }} <small class="muted">written by {{ quote.speaker }}</small>
+        <small
+          v-if="quote.question != null"
+          class="muted"
+        >Question {{ quote.question + 1 }}:</small> {{ quote.text }} <small class="muted">written by {{ quote.speaker }}</small>
       </h3>
       <dl>
         <template
@@ -57,7 +63,10 @@
             v-for="(quote, index) in part.quotes"
             :key="index"
           >
-            {{ quote.text }} <small
+            <small
+              v-if="part.isNumbered"
+              class="muted"
+            >Question {{ index + 1 }}:</small> {{ quote.text }} <small
               v-if="quote.speaker"
               class="muted"
             >{{ quote.speaker }}</small>
@@ -104,9 +113,11 @@ function pickLabel(item) {
 }
 
 function parts(item) {
+  // A ranking of answers to several questions names the question of each answer
+  const isNumbered = item.picked.some(quote => quote.question != null)
   return [
     { label: 'Your reason', quotes: item.reasons },
-    { label: 'Situation', quotes: item.situation },
+    { label: 'Situation', quotes: item.situation, isNumbered },
     { label: 'Options', quotes: item.options }
   ].filter(part => part.quotes.length > 0)
 }

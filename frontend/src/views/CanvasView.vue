@@ -178,7 +178,7 @@
     <ConfirmDialog
       :visible="showDeleteConfirm"
       title="Delete Canvas Session"
-      message="Are you sure you want to delete this canvas session? This cannot be undone."
+      message="Are you sure you want to delete this canvas session? Learned cases from it that you have not reviewed are deleted too. This cannot be undone."
       confirm-label="Delete"
       cancel-label="Cancel"
       variant="danger"

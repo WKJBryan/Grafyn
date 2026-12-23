@@ -643,13 +643,17 @@ pub struct DecisionOutcomeUpdate {
     pub correction_note: Option<String>,
 }
 
-/// A passage as it was written, never shortened inside or reworded.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// A passage as it was written, never reworded. A model's answer is cut at its end, with "...".
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CaseQuote {
     pub text: String,
     /// Who wrote it. `None` is the user.
     #[serde(default)]
     pub speaker: Option<String>,
+    /// In a ranking of answers to several questions: the index in `situation` of the one that
+    /// this answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<usize>,
 }
 
 /// What the user clicked. The text of what they picked is a model's, not theirs.
@@ -694,11 +698,15 @@ pub struct LearnedCase {
     pub reasons: Vec<CaseQuote>,
     pub decided_at: DateTime<Utc>,
     pub session_id: String,
+    /// The tiles whose answers the case is about.
+    #[serde(default)]
+    pub tile_ids: Vec<String>,
     pub event_id: String,
     /// The chat has answers from Ollama, so this never goes to OpenRouter.
     pub local_only: bool,
     pub found_by: String,
-    /// Ids of the twin sources in the prompts of the answers shown. `None` when not known.
+    /// Ids of what the answers can repeat: the twin sources in their prompts, their own tiles
+    /// or debate, and what these follow. `None` when not known.
     #[serde(default)]
     pub context_refs: Option<Vec<String>>,
     pub created_at: DateTime<Utc>,

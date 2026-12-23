@@ -28,8 +28,8 @@ pub(crate) mod shared;
 mod traces;
 mod validity;
 // The mcp binary (grafyn-mcp) compiles this whole module tree but has no
-// caller for this re-export -- only the desktop app's commands/canvas/context.rs
-// imports `crate::services::twin::parse_twin_prediction`.
+// caller for this re-export -- only sealed_prediction.rs and shadow_predictions.rs in
+// the desktop app's commands/canvas/ import it.
 #[allow(unused_imports)]
 pub use decisions::parse_twin_prediction;
 mod digest;

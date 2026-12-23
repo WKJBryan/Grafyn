@@ -2786,9 +2786,14 @@ fn a_replaced_fact_keeps_its_line_in_every_list() {
 
 /// A private case whose reason holds this text among other words. Returns its id.
 fn private_case_with(store: &mut TwinStore, text: &str) -> String {
+    private_case(store, format!("{text}. My doctor told me so."))
+}
+
+fn private_case(store: &mut TwinStore, reason: String) -> String {
     let quote = |text: String| CaseQuote {
         text,
         speaker: None,
+        ..Default::default()
     };
     let event = store
         .append_trace_event("chat-9", TraceEventType::FeedbackRecorded, Value::Null)
@@ -2799,7 +2804,7 @@ fn private_case_with(store: &mut TwinStore, text: &str) -> String {
             situation: vec![quote("Which way do I go to Berlin?".to_string())],
             options: Vec::new(),
             picked: Vec::new(),
-            reason: format!("{text}. My doctor told me so."),
+            reason,
             session_id: "chat-9".to_string(),
             tile_ids: Vec::new(),
             event,
@@ -2930,6 +2935,38 @@ fn a_typed_replacement_that_failed_is_not_made_twice_when_a_private_case_has_it(
     let records = store.list_user_records().unwrap();
     assert_eq!(records.iter().filter(|r| r.content == new).count(), 1);
     assert_stays_in(&mut store, new, "a private case has it");
+    store.review_case(&case, PromotionState::Endorsed).unwrap();
+    assert!(prompt_has(&mut store, new));
+}
+
+#[test]
+fn a_principle_hidden_with_its_record_gets_no_second_one() {
+    let (_dir, mut store) = new_store();
+    let id = add_record(&mut store, "I value honesty", PromotionState::Endorsed);
+    let mut record = store.get_user_record(&id).unwrap();
+    let note = Value::from("I told him a lie");
+    record.metadata.insert("rationale".to_string(), note);
+    store.save_record(record).unwrap();
+    store.run_constitution_inference().unwrap();
+    assert_eq!(items_with(&store, "I value honesty").len(), 1);
+
+    let case = private_case_with(&mut store, "I told him a lie");
+    save_lines(&mut store, &["I value honesty"]);
+    store.review_case(&case, PromotionState::Endorsed).unwrap();
+    assert_eq!(items_with(&store, "I value honesty").len(), 1);
+    assert!(prompt_has(&mut store, "I value honesty"));
+}
+
+#[test]
+fn a_new_statement_with_the_words_of_a_private_case_counts_when_the_mark_is_lifted() {
+    let (_dir, mut store) = new_store();
+    let old = setup_with(&mut store, "My family comes first", 1);
+    let new = "I told him a lie";
+    let case = private_case(&mut store, new.to_string());
+    store
+        .change_statement(&old, replaced_by_text(new, None, None))
+        .unwrap();
+    assert!(!prompt_has(&mut store, new));
     store.review_case(&case, PromotionState::Endorsed).unwrap();
     assert!(prompt_has(&mut store, new));
 }

@@ -92,7 +92,7 @@ It shares the vault and indexes with the app. While the app is running, notes sa
 
 The long-term bet: the hardest part of a personal AI isn't the model — it's the evidence. Grafyn is built to capture that evidence as a side effect of work you're doing anyway.
 
-As you use the canvas, feedback controls (`Matches Me`, `Not Me`, `Correct`, `Rank`, `Capture Insight`) become **evidence-linked records** of your facts, preferences, and reasoning patterns — specific claims you can trace back to the exact prompts and sessions that support them, never broad personality labels. A debate pick, ranking, `Matches Me` or `Not Me` with a typed reason is kept as a **learned case**: a past choice in your exact words, which the twin uses only after you approve it. Passive signals (what you branch from, promote, export) are kept in an event log on your computer. You review everything in the **Twin Workspace** (`/twin`): endorse, reject, mark private or no-train.
+As you use the canvas, feedback controls (`Matches Me`, `Not Me`, `Correct`, `Rank`, `Capture Insight`) become **evidence-linked records** of your facts, preferences, and reasoning patterns — specific claims you can trace back to the exact prompts and sessions that support them, never broad personality labels. A debate pick, ranking, `Matches Me` or `Not Me` with a typed reason is kept as a **learned case** (on a Decision tile it stays a record): a past choice in your exact words, which the twin uses only after you approve it. Passive signals (what you branch from, promote, export) are kept in an event log on your computer. You review everything in the **Twin Workspace** (`/twin`): endorse, reject, mark private or no-train.
 
 What that enables today, all **experimental**:
 

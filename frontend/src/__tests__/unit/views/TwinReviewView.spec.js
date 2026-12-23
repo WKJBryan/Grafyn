@@ -381,6 +381,38 @@ describe('TwinReviewView', () => {
     expect(button(wrapper.find('.case-card'), 'Approve')).toBeUndefined()
   })
 
+  it('counts waiting cases on the overview and names the question of each ranked answer', async () => {
+    const quote = (text, speaker = null, question) => ({ text, speaker, question })
+    api.listLearnedCases.mockResolvedValue([{
+      id: 'case-1',
+      state: 'candidate',
+      pick: 'ranking',
+      situation: [quote('And the bike?'), quote('Sell the van?')],
+      options: [],
+      picked: [quote('Keep it.', 'Model A', 0), quote('Sell it.', 'Model A', 1), quote('No.', 'Model B', 0)],
+      reasons: [quote('The bike is worth more.')],
+      decided_at: '2026-03-04T12:00:00Z',
+      local_only: false,
+      is_hidden: false,
+      source_title: 'Van repair'
+    }])
+    const wrapper = mountView()
+    await flushPromises()
+    const tile = wrapper.findAll('.metric-tile').find(item => item.text().includes('Learned Cases'))
+    expect(tile.find('strong').text()).toBe('1')
+    await tile.trigger('click')
+
+    const card = wrapper.find('.case-card')
+    expect(card.findAll('h3').map(quote => quote.text())).toEqual([
+      'Question 1: Keep it. written by Model A',
+      'Question 2: Sell it. written by Model A',
+      'Question 1: No. written by Model B'
+    ])
+    expect(card.findAll('dd').map(quote => quote.text())).toEqual([
+      'The bike is worth more.', 'Question 1: And the bike?', 'Question 2: Sell the van?'
+    ])
+  })
+
   it('offers Private on a closed principle', async () => {
     const [item] = await api.listConstitutionItems()
     api.listConstitutionItems.mockResolvedValue([{ ...item, has_ended: true }])

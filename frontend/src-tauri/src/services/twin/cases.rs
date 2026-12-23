@@ -1,7 +1,7 @@
 //! Learned cases: past choices with the user's own reason, kept apart from the decisions of the
 //! Decision Mirror. Nothing here counts for the twin before the user approves it.
 
-use super::export::prompt_sources;
+use super::export::{prompt_sources, UNKNOWN_SOURCE};
 use super::private_text::Words;
 use super::shared::load_or_quarantine;
 use super::TwinStore;
@@ -9,7 +9,7 @@ use crate::models::twin::{CaseQuote, LearnedCase, PromotionState, RecordedChoice
 use anyhow::{Context, Result};
 use chrono::Utc;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::PathBuf;
 use walkdir::WalkDir;
 
@@ -25,7 +25,30 @@ pub(super) fn case_texts(case: &LearnedCase) -> impl Iterator<Item = &str> {
         .map(|quote| quote.text.as_str())
 }
 
-/// Every text anywhere in these values.
+/// The question and the user's reasons. An option or a picked answer is a model's text or a side
+/// the app wrote, which unrelated debates and answers can share.
+fn private_case_texts(case: &LearnedCase) -> impl Iterator<Item = &str> {
+    let quotes = case.situation.iter().chain(&case.reasons);
+    quotes.map(|quote| quote.text.as_str())
+}
+
+/// Whether the app wrote the value: a private reason can name a model or say "Completed".
+pub(super) fn is_app_field(key: &str) -> bool {
+    key.ends_with("_id")
+        || matches!(
+            key,
+            "feedback_type"
+                | "kind"
+                | "status"
+                | "stop_reason"
+                | "model_name"
+                | "winner_model_name"
+                | "from"
+                | "to"
+        )
+}
+
+/// Every text of a person or a model anywhere in these values.
 pub(super) fn texts_in<'a>(values: impl IntoIterator<Item = &'a Value>) -> Vec<&'a str> {
     let mut values = values.into_iter().collect::<Vec<_>>();
     let mut texts = Vec::new();
@@ -33,7 +56,10 @@ pub(super) fn texts_in<'a>(values: impl IntoIterator<Item = &'a Value>) -> Vec<&
         match value {
             Value::String(text) => texts.push(text.as_str()),
             Value::Array(items) => values.extend(items),
-            Value::Object(fields) => values.extend(fields.values()),
+            Value::Object(fields) => {
+                let fields = fields.iter().filter(|(key, _)| !is_app_field(key));
+                values.extend(fields.map(|(_, value)| value));
+            }
             _ => {}
         }
     }
@@ -52,19 +78,37 @@ fn is_private(case: &LearnedCase) -> bool {
 pub(super) struct CasePrivacy {
     cases: Vec<LearnedCase>,
     damaged_ids: HashSet<String>,
-    /// What the user marked: the words of every quote of a private case.
-    private_words: Vec<Words>,
+    /// The words of the question and the reasons of every private case.
+    pub(super) private_words: Vec<Words>,
 }
 
 impl CasePrivacy {
+    /// The chats with a case.
+    pub(super) fn session_ids(&self) -> impl Iterator<Item = &String> {
+        self.cases.iter().map(|case| &case.session_id)
+    }
+
+    pub(super) fn ids_of_chats<'a>(
+        &'a self,
+        session_ids: &'a HashSet<String>,
+    ) -> impl Iterator<Item = &'a String> {
+        let cases = self.cases.iter();
+        cases
+            .filter(|case| session_ids.contains(&case.session_id))
+            .map(|case| &case.id)
+    }
+
+    /// The private and the damaged cases, and the tiles whose answers the private ones are about.
     pub(super) fn ids(&self) -> impl Iterator<Item = &String> {
         let private = self.cases.iter().filter(|case| is_private(case));
-        private.map(|case| &case.id).chain(&self.damaged_ids)
+        private
+            .flat_map(|case| std::iter::once(&case.id).chain(&case.tile_ids))
+            .chain(&self.damaged_ids)
     }
 
     pub(super) fn private_texts(&self) -> impl Iterator<Item = &str> {
         let private = self.cases.iter().filter(|case| is_private(case));
-        private.flat_map(case_texts)
+        private.flat_map(private_case_texts)
     }
 
     /// Whether a text holds the words of a private case.
@@ -108,6 +152,11 @@ impl CasePrivacy {
                 event_ids.insert(case.event_id.clone());
             }
         }
+        event_ids
+    }
+
+    /// Adds the cases about answers that may repeat one of `ids`.
+    pub(super) fn hide_followers(&self, ids: &mut HashSet<String>) {
         // An answer can come from a prompt that held another case, so repeat until none is added.
         loop {
             let hidden = self
@@ -121,7 +170,7 @@ impl CasePrivacy {
                 .map(|case| case.id.clone())
                 .collect::<Vec<_>>();
             if hidden.is_empty() {
-                return event_ids;
+                return;
             }
             ids.extend(hidden);
         }
@@ -132,19 +181,20 @@ impl TwinStore {
     /// Saves what the user clicked, with the reason they typed, for them to review.
     pub fn record_choice(&mut self, choice: RecordedChoice) -> Result<LearnedCase> {
         let trace = self.session_trace(&choice.session_id)?;
-        let sources = prompt_sources(std::slice::from_ref(&trace));
-        // One answer with unknown sources makes them unknown for the case.
-        let context_refs = choice
+        let sources = prompt_sources(std::slice::from_ref(&trace), |_| false);
+        let ids = choice
             .tile_ids
             .iter()
-            .map(|tile_id| sources.get(tile_id).cloned().flatten())
-            .collect::<Option<Vec<_>>>()
-            .map(|sources| {
-                let ids = sources.into_iter().flatten().collect::<HashSet<_>>();
-                let mut ids = ids.into_iter().collect::<Vec<_>>();
-                ids.sort();
-                ids
-            });
+            .map(String::as_str)
+            // A debate also has what the user typed to continue it.
+            .chain(choice.event.payload["debate_id"].as_str())
+            .map(|id| sources.get(id).cloned())
+            .collect::<Option<Vec<_>>>();
+        let ids = ids.map(|ids| ids.into_iter().flatten().collect::<BTreeSet<_>>());
+        // One answer with unknown sources makes them unknown for the case.
+        let context_refs = ids
+            .filter(|ids| !ids.contains(UNKNOWN_SOURCE))
+            .map(|ids| ids.into_iter().collect());
         let now = Utc::now();
         let case = LearnedCase {
             id: format!("{RECORDED_CASE_PREFIX}{}", choice.event.id),
@@ -155,10 +205,11 @@ impl TwinStore {
             picked: choice.picked,
             reasons: vec![CaseQuote {
                 text: choice.reason,
-                speaker: None,
+                ..Default::default()
             }],
             decided_at: choice.event.created_at,
             session_id: choice.session_id,
+            tile_ids: choice.tile_ids,
             event_id: choice.event.id,
             local_only: choice.local_only,
             found_by: FOUND_BY_RECORDED_CHOICE.to_string(),
@@ -214,15 +265,19 @@ impl TwinStore {
     }
 
     /// Removes the unreviewed cases of a deleted chat. The export then leaves their clicks out.
+    /// One that cannot be removed does not keep the others.
     pub fn drop_unreviewed_cases(&mut self, session_id: &str) -> Result<()> {
+        let mut result = Ok(());
         for case in self.list_cases() {
             if case.session_id == session_id && case.state == PromotionState::Candidate {
                 let path = self.case_file_path(&case.id);
-                std::fs::remove_file(&path)
-                    .with_context(|| format!("Failed to remove {}", path.display()))?;
+                if let Err(error) = std::fs::remove_file(&path) {
+                    result =
+                        Err(error).with_context(|| format!("Failed to remove {}", path.display()));
+                }
             }
         }
-        Ok(())
+        result
     }
 
     pub(super) fn case_privacy(&self) -> Result<CasePrivacy> {
@@ -234,7 +289,10 @@ impl TwinStore {
         let damaged_ids = Self::damaged_ids(&self.cases_path, |id| known.contains(id))?;
         let private = cases.iter().filter(|case| is_private(case));
         Ok(CasePrivacy {
-            private_words: private.flat_map(case_texts).map(Words::new).collect(),
+            private_words: private
+                .flat_map(private_case_texts)
+                .map(Words::new)
+                .collect(),
             damaged_ids,
             cases,
         })
