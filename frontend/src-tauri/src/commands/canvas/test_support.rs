@@ -7,6 +7,7 @@ use crate::models::canvas::{
     ResponseStatus, TilePosition, TwinAnswerMode,
 };
 use super::shared::{ModelClient, ModelProviderRoute};
+use crate::models::twin::ConstitutionSetup;
 use crate::services::ollama::OllamaService;
 use crate::services::openrouter::OpenRouterService;
 use std::collections::HashMap;
@@ -114,5 +115,22 @@ pub(super) fn build_request(
         web_search: false,
         web_search_max_results: 5,
         reasoning_effort: "none".to_string(),
+    }
+}
+
+pub(super) fn build_root_request(prompt: &str, context_mode: ContextMode) -> PromptRequest {
+    PromptRequest {
+        parent_tile_id: None,
+        parent_model_id: None,
+        ..build_request(prompt, "", "", context_mode)
+    }
+}
+
+pub(super) fn test_twin_identity_setup() -> ConstitutionSetup {
+    ConstitutionSetup {
+        twin_name: Some("Alex Chen".into()),
+        twin_role: Some("founder deciding from product evidence".into()),
+        source_boundaries: vec!["Use reviewed notes and uploaded interviews only.".into()],
+        ..ConstitutionSetup::default()
     }
 }

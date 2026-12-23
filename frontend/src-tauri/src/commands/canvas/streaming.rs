@@ -1,10 +1,10 @@
-use super::context::{
-    resolve_prompt_context, run_sealed_twin_prediction, ResolvedPromptContext, TWIN_CONTEXT_VERSION,
-};
+use super::context::{resolve_prompt_context, ResolvedPromptContext};
+use super::sealed_prediction::run_sealed_twin_prediction;
 use super::shared::{
     append_canvas_trace, effective_model_ids, emit_to, resolve_model_route, route_prompt,
     ModelClient, ModelProviderRoute, ModelRoute,
 };
+use super::twin_prompt::TWIN_CONTEXT_VERSION;
 use crate::models::canvas::{
     AddModelsRequest, CanvasSession, CanvasStreamEvent, ModelResponse, PromptRequest, PromptTile,
     PromptType, ResponseStatus, TileContextNote, TilePosition,

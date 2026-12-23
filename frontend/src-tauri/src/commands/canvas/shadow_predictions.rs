@@ -3,7 +3,7 @@
 //! exist only so the external evaluation harness can measure skill above
 //! baseline; nothing in-app reads them.
 
-use super::context::{SEALED_PREDICTION_MAX_TOKENS, SEALED_PREDICTION_TEMPERATURE};
+use super::sealed_prediction::{SEALED_PREDICTION_MAX_TOKENS, SEALED_PREDICTION_TEMPERATURE};
 use super::shared::{ModelClient, ModelProviderRoute};
 use crate::services::openrouter::{ChatCompletion, ChatMessage, OpenRouterChatRequest};
 use crate::services::twin::{parse_twin_prediction, TwinStore};
@@ -122,7 +122,7 @@ async fn seal_shadow(
 
 #[cfg(test)]
 mod tests {
-    use super::super::context::run_sealed_twin_prediction;
+    use super::super::sealed_prediction::run_sealed_twin_prediction;
     use super::*;
     use crate::commands::commit_note_write_tests::build_test_state;
     use crate::models::twin::DecisionEpisode;

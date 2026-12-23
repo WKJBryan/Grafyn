@@ -4,8 +4,10 @@
 //! Submodules:
 //! - `shared` — model-routing helpers, the provider client (`ModelClient`),
 //!   and the trace-append helper used by every command handler below.
-//! - `context` — note/twin context-prompt assembly, including the twin
-//!   Simulation identity gate.
+//! - `context` — which notes and twin sources a prompt gets.
+//! - `twin_prompt` — the text of the twin prompt, including the Simulation
+//!   identity gate.
+//! - `sealed_prediction` — the hidden prediction sealed before the choice.
 //! - `streaming` — `send_prompt`, `add_models_to_tile`, `regenerate_response`
 //!   and their per-model stream task helpers.
 //! - `debate` — `start_debate`, `continue_debate`, and debate streaming.
@@ -20,6 +22,10 @@ mod shared;
 mod working_memory;
 
 mod context;
+
+mod twin_prompt;
+
+mod sealed_prediction;
 
 mod shadow_predictions;
 
