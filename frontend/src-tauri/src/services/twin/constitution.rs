@@ -48,6 +48,17 @@ fn constitution_setup_groups(setup: &ConstitutionSetup) -> [(&'static str, &[Str
     ]
 }
 
+fn constitution_setup_keys(setup: &ConstitutionSetup) -> HashSet<String> {
+    constitution_setup_groups(setup)
+        .into_iter()
+        .flat_map(|(dimension, entries)| {
+            entries
+                .iter()
+                .map(move |entry| constitution_key(dimension, entry))
+        })
+        .collect()
+}
+
 fn constitution_key(dimension: &str, claim: &str) -> String {
     format!(
         "{}::{}",
@@ -753,8 +764,29 @@ impl TwinStore {
         request: ConstitutionReviewRequest,
     ) -> Result<ConstitutionItem> {
         Self::validate_file_id(id)?;
+        self.ensure_record_cache()?;
         let mut item = self.read_constitution_file(&self.constitution_file_path(id))?;
         item.status = constitution_status_for_action(&request.action);
+        // A principle does not count while its records are rejected, so keeping it takes that
+        // back, with the states that the memory digest gives. A closed one stays the past.
+        let is_rejected = |id: &String| {
+            let record = self.record_cache.get(id);
+            record.is_some_and(|record| {
+                record.promotion_state == PromotionState::Rejected && !record.validity.has_end()
+            })
+        };
+        let state = match request.action {
+            MemoryDigestAction::Keep => Some(PromotionState::Endorsed),
+            MemoryDigestAction::Soften => Some(PromotionState::Candidate),
+            _ => None,
+        };
+        let is_hidden = !item.validity.has_end() && item.linked_record_ids.iter().all(is_rejected);
+        if let Some(state) = state.filter(|_| is_hidden) {
+            for record_id in &item.linked_record_ids {
+                let rationale = request.rationale.clone();
+                self.set_user_record_promotion(record_id, state.clone(), rationale)?;
+            }
+        }
         item.updated_at = Utc::now();
         self.write_constitution_file(&item)?;
         self.append_trace_event(
@@ -861,10 +893,6 @@ impl TwinStore {
         setup.somatic_cues = clean_setup_entries(setup.somatic_cues);
         setup.action_tendencies = clean_setup_entries(setup.action_tendencies);
         setup.updated_at = Some(Utc::now());
-        // Before the write: if this fails, the saved setup still lists the lines to retry.
-        self.end_dropped_setup_items(&self.get_constitution_setup()?, &setup)?;
-        self.write_pretty_json(&self.setup_path, &setup)?;
-
         let event = self.append_trace_event(
             "constitution-setup",
             TraceEventType::ConstitutionSetupSaved,
@@ -879,6 +907,10 @@ impl TwinStore {
                 "action_tendencies": setup.action_tendencies,
             }),
         )?;
+        let previous = constitution_setup_keys(&self.get_constitution_setup()?);
+        // Before the write: if this fails, the saved setup still lists the lines to retry.
+        self.end_dropped_setup_items(&previous, &setup)?;
+        self.write_pretty_json(&self.setup_path, &setup)?;
         let evidence_ref = EvidenceRef {
             trace_id: "constitution-setup".to_string(),
             event_id: event.id,
@@ -893,7 +925,7 @@ impl TwinStore {
             speaker_role: None,
         };
 
-        self.seed_constitution_setup_items(&setup, evidence_ref)?;
+        self.seed_constitution_setup_items(&previous, &setup, evidence_ref)?;
         Ok(setup)
     }
 
@@ -1551,21 +1583,10 @@ impl TwinStore {
     /// stopped being true is not known.
     fn end_dropped_setup_items(
         &self,
-        previous: &ConstitutionSetup,
+        previous: &HashSet<String>,
         setup: &ConstitutionSetup,
     ) -> Result<()> {
-        let keys = |setup: &ConstitutionSetup| {
-            constitution_setup_groups(setup)
-                .into_iter()
-                .flat_map(|(dimension, entries)| {
-                    entries
-                        .iter()
-                        .map(move |entry| constitution_key(dimension, entry))
-                })
-                .collect::<HashSet<_>>()
-        };
-        let kept = keys(setup);
-        let previous = keys(previous);
+        let kept = constitution_setup_keys(setup);
         let now = Utc::now();
         for mut item in self.list_constitution_items()? {
             let key = constitution_key(&item.dimension, &item.claim);
@@ -1592,8 +1613,24 @@ impl TwinStore {
         Ok(())
     }
 
+    /// The statements that replaced another one, with the records behind them.
+    fn replacement_ids(&self, items: &[ConstitutionItem]) -> HashSet<String> {
+        let records = self.record_cache.values();
+        let mut ids = records
+            .map(|record| &record.validity)
+            .chain(items.iter().map(|item| &item.validity))
+            .flat_map(|validity| &validity.validity_history)
+            .filter_map(|change| change.replaced_by.clone())
+            .collect::<HashSet<_>>();
+        let replacements = items.iter().filter(|item| ids.contains(&item.id));
+        let linked = replacements.flat_map(|item| item.linked_record_ids.clone());
+        ids.extend(linked.collect::<Vec<_>>());
+        ids
+    }
+
     fn seed_constitution_setup_items(
         &mut self,
+        previous: &HashSet<String>,
         setup: &ConstitutionSetup,
         evidence_ref: EvidenceRef,
     ) -> Result<()> {
@@ -1609,17 +1646,51 @@ impl TwinStore {
             .filter(|item| !constitution_context_allowed(&item.status) || !item.validity.has_end())
             .map(|item| constitution_key(&item.dimension, &item.claim))
             .collect::<HashSet<_>>();
+        let replacement_ids = self.replacement_ids(&items);
 
         for (dimension, entries) in constitution_setup_groups(setup) {
             for entry in entries.iter().filter(|entry| !entry.trim().is_empty()) {
                 let claim = entry.trim().to_string();
                 let key = constitution_key(dimension, &claim);
+                let text = normalize_key_text(&claim);
+                // The line of a replacement is in Setup already. Once the user rejects that,
+                // saving the line unchanged does not bring it back, unless they confirmed the
+                // same text elsewhere. A Candidate is only the app's guess.
+                let mut linked_record_ids = Vec::new();
+                if previous.contains(&key) {
+                    let (mut is_closed, mut is_confirmed) = (false, false);
+                    for item in &items {
+                        if normalize_key_text(&item.claim) != text {
+                            continue;
+                        }
+                        if !constitution_context_allowed(&item.status) {
+                            is_closed |= replacement_ids.contains(&item.id);
+                        } else if item.status != ConstitutionStatus::Candidate {
+                            is_confirmed |=
+                                !hidden_ids.contains(&item.id) && !item.validity.has_end();
+                        }
+                    }
+                    for record in self.record_cache.values() {
+                        if !replacement_ids.contains(&record.id)
+                            || normalize_key_text(&record.content) != text
+                        {
+                            continue;
+                        }
+                        if hidden_ids.contains(&record.id) {
+                            is_closed = true;
+                        } else if !record.validity.has_end() {
+                            linked_record_ids.push(record.id.clone());
+                        }
+                    }
+                    if is_closed && !is_confirmed {
+                        continue;
+                    }
+                }
                 if is_copy_of_any(&claim, &private.user_texts) || !created_keys.insert(key) {
                     continue;
                 }
                 // The same belief can be in another dimension already, for example picked as a
                 // replacement from a planned day on. Then the line starts on that day too.
-                let text = normalize_key_text(&claim);
                 let dated_item = items.iter().find(|item| {
                     normalize_key_text(&item.claim) == text
                         && constitution_context_allowed(&item.status)
@@ -1646,7 +1717,7 @@ impl TwinStore {
                     status: ConstitutionStatus::Active,
                     evidence_refs: vec![evidence_ref.clone()],
                     tensions: Vec::new(),
-                    linked_record_ids: Vec::new(),
+                    linked_record_ids,
                     source: Some("guided_setup".to_string()),
                 })?;
                 if let Some(validity) = dated_copy {

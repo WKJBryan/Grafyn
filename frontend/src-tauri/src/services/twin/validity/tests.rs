@@ -2352,3 +2352,434 @@ fn a_ranking_does_not_tell_the_reason_of_a_private_principle() {
     // The other ranking ended in a change of its own.
     assert_eq!(export(&mut store).belief_changes.count, 1);
 }
+
+#[test]
+fn saving_setup_does_not_bring_back_a_rejected_replacement() {
+    for (typed, lists) in [(true, 1), (false, 1), (true, 2)] {
+        let case = format!("typed: {typed}, lists: {lists}");
+        let (_dir, mut store) = new_store();
+        add_record(&mut store, "Alpha rule", PromotionState::Endorsed);
+        let mut setup = store.get_constitution_setup().unwrap();
+        setup.values = vec!["Alpha rule".to_string(), "Other".to_string()];
+        if lists == 2 {
+            setup.tastes = vec!["Alpha rule".to_string()];
+        }
+        store.save_constitution_setup(setup).unwrap();
+        let alpha = items_with(&store, "Alpha rule").remove(0).id;
+        let change = if typed {
+            replaced_by_text("Beta rule", None, None)
+        } else {
+            let beta = add_record(&mut store, "Beta rule", PromotionState::Candidate);
+            replaced_by_id(&beta, None)
+        };
+        store.change_statement(&alpha, change).unwrap();
+        let records = store.list_user_records().unwrap();
+        let beta = records.iter().find(|r| r.content == "Beta rule").unwrap();
+        let beta = beta.id.clone();
+        promote(&mut store, &beta, PromotionState::Rejected);
+
+        save_setup_again(&mut store);
+        save_setup_again(&mut store);
+        assert!(!prompt_has(&mut store, "Beta rule"), "{case}");
+        assert_eq!(items_with(&store, "Beta rule").len(), 1, "{case}");
+
+        // The user can still change their mind: by endorsing it, or by typing the line again.
+        promote(&mut store, &beta, PromotionState::Endorsed);
+        assert!(prompt_has(&mut store, "Beta rule"), "{case}");
+        promote(&mut store, &beta, PromotionState::Rejected);
+        save_lines(&mut store, &["Other"]);
+        assert!(!prompt_has(&mut store, "Beta rule"), "{case}");
+        save_lines(&mut store, &["Other", "Beta rule"]);
+        assert!(prompt_has(&mut store, "Beta rule"), "{case}");
+    }
+}
+
+#[test]
+fn saving_setup_does_not_bring_back_a_picked_sentence_that_became_private() {
+    use super::super::records::fixed_sentence;
+    let sentence = "Captures durable facts";
+    let (_dir, mut store) = new_store();
+    save_lines(&mut store, &["Alpha rule"]);
+    let app = fixed_sentence(&mut store, sentence, PromotionState::Endorsed, Vec::new()).id;
+    let alpha = items_with(&store, "Alpha rule").remove(0).id;
+    store
+        .change_statement(&alpha, replaced_by_id(&app, None))
+        .unwrap();
+    promote(&mut store, &app, PromotionState::Private);
+    save_setup_again(&mut store);
+    assert_stays_in(&mut store, sentence, "the picked sentence");
+}
+
+/// Setup with one line in one or two lists, and the id of its principle.
+fn setup_with(store: &mut TwinStore, line: &str, lists: usize) -> String {
+    let mut setup = store.get_constitution_setup().unwrap();
+    setup.values = vec![line.to_string(), "Other".to_string()];
+    if lists == 2 {
+        setup.tastes = vec![line.to_string()];
+    }
+    store.save_constitution_setup(setup).unwrap();
+    items_with(store, line).remove(0).id
+}
+
+fn record_with(store: &mut TwinStore, content: &str) -> String {
+    let mut records = store.list_user_records().unwrap();
+    records.retain(|record| record.content == content);
+    records.remove(0).id
+}
+
+#[test]
+fn a_rejected_replacement_stays_out_wherever_its_principle_came_from() {
+    // Run Constitution had made a principle from the picked record, in no list of Setup.
+    for saved_first in [false, true] {
+        let (_dir, mut store) = new_store();
+        add_record(&mut store, "Alpha rule", PromotionState::Endorsed);
+        let alpha = setup_with(&mut store, "Alpha rule", 1);
+        let beta = add_record(&mut store, "Beta rule", PromotionState::Candidate);
+        store.run_constitution_inference().unwrap();
+        store
+            .change_statement(&alpha, replaced_by_id(&beta, None))
+            .unwrap();
+        if saved_first {
+            save_setup_again(&mut store);
+            assert_eq!(items_with(&store, "Beta rule").len(), 2);
+        }
+        promote(&mut store, &beta, PromotionState::Rejected);
+        save_setup_again(&mut store);
+        let case = format!("saved first: {saved_first}");
+        assert!(!prompt_has(&mut store, "Beta rule"), "{case}");
+    }
+
+    // Run Constitution had made the principle of the old line.
+    let (_dir, mut store) = new_store();
+    add_record(&mut store, "I value trains", PromotionState::Endorsed);
+    store.run_constitution_inference().unwrap();
+    let old = setup_with(&mut store, "I value trains", 1);
+    store
+        .change_statement(&old, replaced_by_text("I value planes", None, None))
+        .unwrap();
+    let planes = record_with(&mut store, "I value planes");
+    promote(&mut store, &planes, PromotionState::Rejected);
+    save_setup_again(&mut store);
+    assert!(!prompt_has(&mut store, "I value planes"));
+
+    // Two lists: saved before the rejection, and taken out of one list after it.
+    let (_dir, mut store) = new_store();
+    add_record(&mut store, "Alpha rule", PromotionState::Endorsed);
+    let alpha = setup_with(&mut store, "Alpha rule", 2);
+    store
+        .change_statement(&alpha, replaced_by_text("Beta rule", None, None))
+        .unwrap();
+    save_setup_again(&mut store);
+    assert_eq!(items_with(&store, "Beta rule").len(), 2);
+    let beta = record_with(&mut store, "Beta rule");
+    promote(&mut store, &beta, PromotionState::Rejected);
+    assert!(!prompt_has(&mut store, "Beta rule"));
+    for lines in [["Other"].as_slice(), &["Other", "Third"]] {
+        save_lines(&mut store, lines);
+        assert!(!prompt_has(&mut store, "Beta rule"), "{lines:?}");
+    }
+}
+
+#[test]
+fn a_replacement_rejected_on_its_card_does_not_return_through_another_list() {
+    let (_dir, mut store) = new_store();
+    let alpha = setup_with(&mut store, "Alpha rule", 2);
+    store
+        .change_statement(&alpha, replaced_by_text("Beta rule", None, None))
+        .unwrap();
+    let beta = items_with(&store, "Beta rule").remove(0).id;
+    review(&mut store, &beta, MemoryDigestAction::NotMe);
+    save_setup_again(&mut store);
+    assert!(!prompt_has(&mut store, "Beta rule"));
+
+    // One from a note is in no list of Setup.
+    let trains = "Note-backed preference: I prefer trains over planes.";
+    let (_dir, mut store) = new_store();
+    let alpha = setup_with(&mut store, "Alpha rule", 1);
+    let notes = [note("n1", "I prefer trains over planes.")];
+    store.run_constitution_inference_with_notes(&notes).unwrap();
+    let picked = items_with(&store, trains).remove(0).id;
+    store
+        .change_statement(&alpha, replaced_by_id(&picked, None))
+        .unwrap();
+    review(&mut store, &picked, MemoryDigestAction::NotMe);
+    save_setup_again(&mut store);
+    assert!(!prompt_has(&mut store, "I prefer trains over planes."));
+}
+
+#[test]
+fn a_principle_kept_after_its_record_was_rejected_counts() {
+    for (action, state) in [
+        (MemoryDigestAction::Keep, PromotionState::Endorsed),
+        (MemoryDigestAction::Soften, PromotionState::Candidate),
+    ] {
+        let (dir, mut store) = new_store();
+        add_record(&mut store, "Alpha rule", PromotionState::Endorsed);
+        let alpha = setup_with(&mut store, "Alpha rule", 1);
+        store
+            .change_statement(&alpha, replaced_by_text("Beta rule", None, None))
+            .unwrap();
+        let record = record_with(&mut store, "Beta rule");
+        promote(&mut store, &record, PromotionState::Rejected);
+        let beta = items_with(&store, "Beta rule").remove(0).id;
+        // Again after a failed write.
+        let request = || ConstitutionReviewRequest {
+            action: action.clone(),
+            rationale: Some("I was tired".to_string()),
+        };
+        let path = record_path(&dir, &record);
+        let failed = while_blocked(&path, || store.review_constitution_item(&beta, request()));
+        assert!(failed.is_err());
+        store.review_constitution_item(&beta, request()).unwrap();
+        let mut store = TwinStore::new(dir.path().to_path_buf());
+        assert!(prompt_has(&mut store, "Beta rule"), "{action:?}");
+        let kept = store.get_user_record(&record).unwrap();
+        assert_eq!(kept.promotion_state, state);
+        let history = serde_json::to_string(&kept.metadata).unwrap();
+        assert!(history.contains("I was tired"), "{history}");
+        save_setup_again(&mut store);
+        assert!(prompt_has(&mut store, "Beta rule"), "{action:?}");
+        // The last decision counts, on the record or on the card.
+        promote(&mut store, &record, PromotionState::Rejected);
+        save_setup_again(&mut store);
+        assert!(!prompt_has(&mut store, "Beta rule"), "{action:?}");
+        // Right after a start.
+        let mut store = TwinStore::new(dir.path().to_path_buf());
+        review(&mut store, &beta, action.clone());
+        assert!(prompt_has(&mut store, "Beta rule"), "{action:?}");
+        review(&mut store, &beta, MemoryDigestAction::NotMe);
+        promote(&mut store, &record, PromotionState::Rejected);
+        save_setup_again(&mut store);
+        assert!(!prompt_has(&mut store, "Beta rule"), "{action:?}");
+    }
+
+    // One made from a private sentence stays hidden.
+    let (_dir, mut store) = new_store();
+    let id = add_record(&mut store, "Beta rule", PromotionState::Endorsed);
+    store.run_constitution_inference().unwrap();
+    promote(&mut store, &id, PromotionState::Private);
+    let beta = items_with(&store, "Beta rule").remove(0).id;
+    review(&mut store, &beta, MemoryDigestAction::Keep);
+    assert_stays_in(&mut store, "Beta rule", "kept");
+
+    // One that still counts through another record leaves the rejected one alone.
+    let (_dir, mut store) = new_store();
+    let rejected = add_record(&mut store, "Beta rule", PromotionState::Endorsed);
+    let other = add_record(&mut store, "Beta rule", PromotionState::Candidate);
+    store.run_constitution_inference().unwrap();
+    let beta = items_with(&store, "Beta rule").remove(0);
+    assert_eq!(beta.linked_record_ids.len(), 2);
+    promote(&mut store, &rejected, PromotionState::Rejected);
+    review(&mut store, &beta.id, MemoryDigestAction::Keep);
+    let state = |store: &mut TwinStore, id| store.get_user_record(id).unwrap().promotion_state;
+    assert_eq!(state(&mut store, &rejected), PromotionState::Rejected);
+    assert_eq!(state(&mut store, &other), PromotionState::Candidate);
+}
+
+#[test]
+fn keeping_a_closed_principle_does_not_bring_back_its_rejected_record() {
+    for closed_by in ["replaced", "ended", "dropped", "record ended"] {
+        for action in [MemoryDigestAction::Keep, MemoryDigestAction::Soften] {
+            let (_dir, mut store) = new_store();
+            add_record(&mut store, "Alpha rule", PromotionState::Endorsed);
+            let alpha = setup_with(&mut store, "Alpha rule", 1);
+            store
+                .change_statement(&alpha, replaced_by_text("Beta rule", None, None))
+                .unwrap();
+            let record = record_with(&mut store, "Beta rule");
+            promote(&mut store, &record, PromotionState::Rejected);
+            let beta = items_with(&store, "Beta rule").remove(0).id;
+            match closed_by {
+                "replaced" => {
+                    let change = replaced_by_text("Gamma rule", None, None);
+                    store.change_statement(&beta, change).unwrap();
+                }
+                "ended" => {
+                    store.change_statement(&beta, ended(None, None)).unwrap();
+                }
+                "record ended" => {
+                    // A card that was rejected stays open when its record is closed.
+                    review(&mut store, &beta, MemoryDigestAction::NotMe);
+                    promote(&mut store, &record, PromotionState::Endorsed);
+                    store.change_statement(&record, ended(None, None)).unwrap();
+                    promote(&mut store, &record, PromotionState::Rejected);
+                }
+                _ => save_lines(&mut store, &["Other"]),
+            }
+            review(&mut store, &beta, action.clone());
+            let kept = store.get_user_record(&record).unwrap();
+            assert_eq!(kept.promotion_state, PromotionState::Rejected);
+            let ids = current_ids(&mut store, "Beta rule");
+            assert!(!ids.contains(&record), "{closed_by}");
+            assert!(!ids.contains(&beta), "{closed_by}");
+        }
+    }
+}
+
+#[test]
+fn a_guess_of_the_app_does_not_bring_back_a_rejected_replacement() {
+    // Another record has the same text, but the user never confirmed it.
+    let (_dir, mut store) = new_store();
+    add_record(&mut store, "Alpha rule", PromotionState::Endorsed);
+    let alpha = setup_with(&mut store, "Alpha rule", 2);
+    store
+        .change_statement(&alpha, replaced_by_text("Beta rule", None, None))
+        .unwrap();
+    let beta = record_with(&mut store, "Beta rule");
+    add_record(&mut store, "Beta rule", PromotionState::Candidate);
+    promote(&mut store, &beta, PromotionState::Rejected);
+    save_setup_again(&mut store);
+    assert_eq!(items_with(&store, "Beta rule").len(), 1);
+
+    // Run Constitution guesses the principle again after it was rejected on its card.
+    let (_dir, mut store) = new_store();
+    add_record(&mut store, "Alpha rule", PromotionState::Endorsed);
+    let alpha = setup_with(&mut store, "Alpha rule", 2);
+    store
+        .change_statement(&alpha, replaced_by_text("Beta rule", None, None))
+        .unwrap();
+    let card = items_with(&store, "Beta rule").remove(0).id;
+    review(&mut store, &card, MemoryDigestAction::NotMe);
+    store.run_constitution_inference().unwrap();
+    save_setup_again(&mut store);
+    let items = items_with(&store, "Beta rule");
+    assert!(items.iter().all(|i| i.status != ConstitutionStatus::Active));
+}
+
+#[test]
+fn a_rejected_replacement_is_known_after_later_changes() {
+    // Written another way, and the old statement is true again.
+    let (_dir, mut store) = new_store();
+    add_record(&mut store, "Alpha rule", PromotionState::Endorsed);
+    let alpha = setup_with(&mut store, "Alpha rule", 2);
+    store
+        .change_statement(&alpha, replaced_by_text("Beta\nRULE ", None, None))
+        .unwrap();
+    let mut records = store.list_user_records().unwrap();
+    records.retain(|record| record.content.contains("RULE"));
+    promote(&mut store, &records[0].id, PromotionState::Rejected);
+    let still_true = StatementChange::StillTrue { valid_from: None };
+    store.change_statement(&alpha, still_true).unwrap();
+    save_setup_again(&mut store);
+    assert!(!prompt_has(&mut store, "RULE"));
+
+    // The same without a record, rejected on its card.
+    let (_dir, mut store) = new_store();
+    let alpha = setup_with(&mut store, "Alpha rule", 2);
+    store
+        .change_statement(&alpha, replaced_by_text("Beta\nRULE ", None, None))
+        .unwrap();
+    let mut items = store.list_constitution_items().unwrap();
+    items.retain(|item| item.claim.contains("RULE"));
+    review(&mut store, &items[0].id, MemoryDigestAction::NotMe);
+    save_setup_again(&mut store);
+    assert!(!prompt_has(&mut store, "RULE"));
+
+    // The old principle was rejected before its record was replaced.
+    let (_dir, mut store) = new_store();
+    let record = add_record(&mut store, "Alpha rule", PromotionState::Endorsed);
+    let alpha = setup_with(&mut store, "Alpha rule", 1);
+    review(&mut store, &alpha, MemoryDigestAction::NotMe);
+    store
+        .change_statement(&record, replaced_by_text("Beta rule", None, None))
+        .unwrap();
+    let beta = record_with(&mut store, "Beta rule");
+    promote(&mut store, &beta, PromotionState::Rejected);
+    let mut setup = store.get_constitution_setup().unwrap();
+    assert!(setup.values.contains(&"Beta rule".to_string()));
+    save_setup_again(&mut store);
+    assert!(!prompt_has(&mut store, "Beta rule"));
+
+    // Typed in another list it counts, and taking it out there leaves the rejection.
+    setup.tastes = vec!["Beta rule".to_string()];
+    store.save_constitution_setup(setup.clone()).unwrap();
+    assert!(prompt_has(&mut store, "Beta rule"));
+    setup.tastes.clear();
+    store.save_constitution_setup(setup).unwrap();
+    assert!(!prompt_has(&mut store, "Beta rule"));
+}
+
+#[test]
+fn a_typed_line_stays_when_a_suggestion_with_its_text_is_rejected() {
+    let (_dir, mut store) = new_store();
+    let id = add_record(&mut store, "I value trains", PromotionState::Candidate);
+    // Its principle was there before the line, so the line got none of its own.
+    store.run_constitution_inference().unwrap();
+    save_lines(&mut store, &["I value trains"]);
+    assert_eq!(items_with(&store, "I value trains").len(), 1);
+    promote(&mut store, &id, PromotionState::Rejected);
+    save_setup_again(&mut store);
+    assert!(prompt_has(&mut store, "I value trains"));
+}
+
+#[test]
+fn a_text_chosen_again_gets_a_principle_in_its_new_list() {
+    for rejected in [false, true] {
+        let (_dir, mut store) = new_store();
+        add_record(&mut store, "Alpha rule", PromotionState::Endorsed);
+        let mut setup = store.get_constitution_setup().unwrap();
+        setup.values = vec!["Alpha rule".to_string()];
+        setup.tastes = vec!["Gamma rule".to_string()];
+        store.save_constitution_setup(setup).unwrap();
+        let alpha = items_with(&store, "Alpha rule").remove(0).id;
+        store
+            .change_statement(&alpha, replaced_by_text("Beta rule", None, None))
+            .unwrap();
+        let beta = record_with(&mut store, "Beta rule");
+        if rejected {
+            promote(&mut store, &beta, PromotionState::Rejected);
+            save_lines(&mut store, &[]);
+        } else {
+            store.change_statement(&beta, ended(None, None)).unwrap();
+        }
+        save_lines(&mut store, &["Beta rule"]);
+
+        let gamma = items_with(&store, "Gamma rule").remove(0).id;
+        store
+            .change_statement(&gamma, replaced_by_text("Beta rule", None, None))
+            .unwrap();
+        save_setup_again(&mut store);
+        save_lines(&mut store, &[]);
+        let setup = store.get_constitution_setup().unwrap();
+        assert_eq!(setup.tastes, ["Beta rule"], "rejected: {rejected}");
+        let has_it = prompt_has(&mut store, "Beta rule");
+        assert!(has_it, "rejected: {rejected}");
+    }
+}
+
+#[test]
+fn a_rejected_line_typed_again_counts_after_a_failed_save() {
+    let (_dir, mut store) = new_store();
+    add_record(&mut store, "Alpha rule", PromotionState::Endorsed);
+    let alpha = setup_with(&mut store, "Alpha rule", 1);
+    store
+        .change_statement(&alpha, replaced_by_text("Beta rule", None, None))
+        .unwrap();
+    let beta = record_with(&mut store, "Beta rule");
+    promote(&mut store, &beta, PromotionState::Rejected);
+    save_lines(&mut store, &["Other"]);
+
+    let mut setup = store.get_constitution_setup().unwrap();
+    setup.values = vec!["Beta rule".to_string()];
+    let trace = store.trace_file_path("constitution-setup");
+    let failed = while_blocked(&trace, || store.save_constitution_setup(setup.clone()));
+    assert!(failed.is_err());
+    assert!(prompt_has(&mut store, "Other"));
+    store.save_constitution_setup(setup).unwrap();
+    assert!(prompt_has(&mut store, "Beta rule"));
+}
+
+#[test]
+fn a_replaced_fact_keeps_its_line_in_every_list() {
+    let (_dir, mut store) = new_store();
+    let fact = add_record(&mut store, "Alpha rule", PromotionState::Endorsed);
+    let mut record = store.get_user_record(&fact).unwrap();
+    record.kind = UserRecordKind::Fact;
+    store.save_record(record).unwrap();
+    let alpha = setup_with(&mut store, "Alpha rule", 2);
+    store
+        .change_statement(&alpha, replaced_by_text("Beta rule", None, None))
+        .unwrap();
+    save_setup_again(&mut store);
+    assert_eq!(items_with(&store, "Beta rule").len(), 2);
+}
