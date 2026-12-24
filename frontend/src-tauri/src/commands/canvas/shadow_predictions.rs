@@ -3,7 +3,7 @@
 //! exist only so the external evaluation harness can measure skill above
 //! baseline; nothing in-app reads them.
 
-use super::context::{SEALED_PREDICTION_MAX_TOKENS, SEALED_PREDICTION_TEMPERATURE};
+use super::sealed_prediction::{SEALED_PREDICTION_MAX_TOKENS, SEALED_PREDICTION_TEMPERATURE};
 use super::shared::{ModelClient, ModelProviderRoute};
 use crate::services::openrouter::{ChatCompletion, ChatMessage, OpenRouterChatRequest};
 use crate::services::twin::{parse_twin_prediction, TwinStore};
@@ -122,10 +122,12 @@ async fn seal_shadow(
 
 #[cfg(test)]
 mod tests {
-    use super::super::context::run_sealed_twin_prediction;
+    use super::super::sealed_prediction::run_sealed_twin_prediction;
     use super::*;
     use crate::commands::commit_note_write_tests::build_test_state;
-    use crate::models::twin::DecisionEpisode;
+    use crate::models::twin::{
+        DecisionEpisode, PromotionState, RecordedChoice, RecordedPick, TraceEventType,
+    };
     use crate::services::openrouter::{test_http, OpenRouterService};
     use serde_json::{json, Value};
 
@@ -155,6 +157,7 @@ mod tests {
                 ollama: state.ollama.clone(),
             },
             "model".to_string(),
+            "s".to_string(),
             "ep".to_string(),
             "Move?".to_string(),
             "Move?".to_string(),
@@ -219,5 +222,66 @@ mod tests {
             assert!(episode.twin_prediction.is_none());
             assert!(episode.shadow_predictions.is_empty());
         }
+    }
+
+    /// A decision outside Twin mode builds its context in the hidden task.
+    #[tokio::test]
+    async fn a_prediction_sees_no_case_of_its_own_chat_or_of_a_local_one() {
+        let (url, server) = test_http::serve(vec![(
+            200,
+            r#"{"choices":[{"message":{"content":"Stay"}}]}"#,
+        )]);
+        let (state, _vault, _data) = build_test_state();
+        for (session_id, reason, local_only) in [
+            ("s", "Move: the rent is high.", false),
+            ("local", "Move: the doctor is near.", true),
+            ("other", "Move: the sea is near.", false),
+        ] {
+            let mut store = state.twin_store.write().await;
+            let event = store
+                .append_trace_event(session_id, TraceEventType::FeedbackRecorded, json!({}))
+                .unwrap();
+            let choice = RecordedChoice {
+                pick: RecordedPick::MatchesMe,
+                situation: Vec::new(),
+                options: Vec::new(),
+                picked: Vec::new(),
+                reason: reason.to_string(),
+                session_id: session_id.to_string(),
+                tile_ids: Vec::new(),
+                event,
+                local_only,
+            };
+            let case = store.record_choice(choice).unwrap();
+            store
+                .review_case(&case.id, PromotionState::Endorsed)
+                .unwrap();
+        }
+
+        run_sealed_twin_prediction(
+            state.twin_store.clone(),
+            ModelClient {
+                provider: ModelProviderRoute::OpenRouter,
+                openrouter: Arc::new(RwLock::new(OpenRouterService::with_base_url(url))),
+                ollama: state.ollama.clone(),
+            },
+            "model".to_string(),
+            "s".to_string(),
+            "ep".to_string(),
+            "Move?".to_string(),
+            "Move?".to_string(),
+            vec!["Go".to_string(), "Stay".to_string()],
+            None,
+            None,
+            "ctx".to_string(),
+            None,
+            false,
+        )
+        .await;
+
+        let sent = server.join().unwrap().concat();
+        assert!(sent.contains("the sea is near"));
+        assert!(!sent.contains("the rent is high"), "its own chat");
+        assert!(!sent.contains("the doctor is near"), "a local chat");
     }
 }

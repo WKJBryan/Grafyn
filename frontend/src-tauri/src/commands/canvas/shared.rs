@@ -285,6 +285,14 @@ fn request_provider(
     }
 }
 
+/// Whether any tile of this chat ran on Ollama. What was learned from it then stays local.
+pub(crate) fn has_local_answers(session: &CanvasSession, settings: &UserSettings) -> bool {
+    session
+        .prompt_tiles
+        .iter()
+        .any(|tile| tile_provider(tile, settings) == ModelProviderRoute::Ollama)
+}
+
 /// The provider that answered a saved tile.
 pub(super) fn tile_provider(tile: &PromptTile, settings: &UserSettings) -> ModelProviderRoute {
     provider_or_default(
@@ -372,7 +380,7 @@ pub(super) async fn append_canvas_trace(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::canvas::test_support::{build_tile, ollama_client};
+    use crate::commands::canvas::test_support::{build_session, build_tile, ollama_client};
     use crate::models::canvas::Debate;
     use crate::services::canvas_store::CanvasStore;
 
@@ -881,5 +889,18 @@ mod tests {
         .unwrap_err();
 
         assert!(error.contains("Select an Ollama model"));
+    }
+
+    #[test]
+    fn one_local_answer_makes_the_whole_chat_local() {
+        let settings = UserSettings::default();
+        let tile = |provider: &str| PromptTile {
+            twin_llm_provider: Some(provider.to_string()),
+            ..build_tile(provider, "Prompt", "model", "Answer", None, None)
+        };
+        let mut session = build_session(vec![tile("openrouter")]);
+        assert!(!has_local_answers(&session, &settings));
+        session.prompt_tiles.push(tile("ollama"));
+        assert!(has_local_answers(&session, &settings));
     }
 }

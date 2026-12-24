@@ -21,6 +21,8 @@ export const useTwinStore = defineStore('twin', () => {
   const constitutionItems = ref([])
   const actionGaps = ref([])
   const decisions = ref([])
+  const learnedCases = ref([])
+  const selectedCaseState = ref('candidate')
   const selectedRecordState = ref('candidate')
   const selectedRecordId = ref(null)
   const selectedEvidence = ref([])
@@ -73,6 +75,12 @@ export const useTwinStore = defineStore('twin', () => {
   const pendingOutcomeCount = computed(() =>
     decisions.value.filter(item => !item.episode.outcome).length
   )
+  const pendingCaseCount = computed(() =>
+    learnedCases.value.filter(item => item.state === 'candidate').length
+  )
+  const filteredCases = computed(() =>
+    learnedCases.value.filter(item => item.state === selectedCaseState.value)
+  )
   const healthSummary = computed(() =>
     `${openConstitutionItems.value.length} principles / ${actionGaps.value.length} gaps / ${decisions.value.length} decisions`
   )
@@ -103,19 +111,22 @@ export const useTwinStore = defineStore('twin', () => {
         digest,
         constitution,
         gaps,
-        decisionRows
+        decisionRows,
+        cases
       ] = await Promise.all([
         twinApi.getReview(),
         twinApi.listMemoryDigest(),
         twinApi.listConstitutionItems(),
         twinApi.listActionGaps(),
-        twinApi.listDecisionEpisodes()
+        twinApi.listDecisionEpisodes(),
+        twinApi.listLearnedCases()
       ])
       reviewRecords.value = review
       memoryDigestItems.value = digest
       constitutionItems.value = constitution
       actionGaps.value = gaps
       decisions.value = decisionRows
+      learnedCases.value = cases
     } catch (err) {
       showMessage('error', err.message || 'Failed to load twin workspace')
     }
@@ -182,6 +193,16 @@ export const useTwinStore = defineStore('twin', () => {
       showMessage('success', `Set record to ${statusLabel(promotionState)}`, 1800)
     } catch (err) {
       showMessage('error', err.message || 'Failed to update record')
+    }
+  }
+
+  async function reviewCase(id, state) {
+    try {
+      await twinApi.reviewLearnedCase(id, state)
+      await loadWorkspace()
+      showMessage('success', `Set case to ${statusLabel(state)}`, 1800)
+    } catch (err) {
+      showMessage('error', err.message || err || 'Failed to update case')
     }
   }
 
@@ -321,6 +342,8 @@ export const useTwinStore = defineStore('twin', () => {
     constitutionItems,
     actionGaps,
     decisions,
+    learnedCases,
+    selectedCaseState,
     selectedRecordState,
     selectedRecordId,
     selectedEvidence,
@@ -340,6 +363,8 @@ export const useTwinStore = defineStore('twin', () => {
     activeActionGapCount,
     pendingReviewCount,
     pendingOutcomeCount,
+    pendingCaseCount,
+    filteredCases,
     healthSummary,
     recentDecisions,
     topActionGaps,
@@ -353,6 +378,7 @@ export const useTwinStore = defineStore('twin', () => {
     reviewActionGap,
     reviewMemoryDigestItem,
     setPromotion,
+    reviewCase,
     changeStatement,
     openEvidence,
     updateDecisionOutcome,

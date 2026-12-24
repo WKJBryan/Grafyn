@@ -1,3 +1,6 @@
+use super::cases::{is_app_field, texts_in, CasePrivacy};
+use super::export::{debate_tile_ids, prompt_sources};
+use super::private_text::Words;
 use super::records::{is_fixed_sentence, last_promotion_was_manual};
 use super::shared::{
     count_terms, excerpt, load_or_default, load_or_quarantine, shared_terms, text_contains_any,
@@ -8,8 +11,9 @@ use crate::models::note::Note;
 use crate::models::twin::{
     ActionGap, ActionGapCreate, BeliefChange, ConstitutionInferenceSummary, ConstitutionItem,
     ConstitutionItemCreate, ConstitutionReviewRequest, ConstitutionSetup, ConstitutionStatus,
-    DecisionEpisode, EvidenceRef, MemoryDigestAction, PromotionState, RecordOrigin, TraceEventType,
-    TwinContextRecord, UserRecord, UserRecordCreate, UserRecordKind, Validity, ValidityChange,
+    DecisionEpisode, EvidenceRef, MemoryDigestAction, PastCase, PromotionState, PromptTarget,
+    RecordOrigin, SessionTrace, TraceEventType, TwinContextRecord, UserRecord, UserRecordCreate,
+    UserRecordKind, Validity, ValidityChange,
 };
 use crate::services::canvas_block;
 use anyhow::{Context, Result};
@@ -130,9 +134,9 @@ fn constitution_status_is_private(status: &ConstitutionStatus) -> bool {
 }
 
 /// Whether this item or gap keeps another with the same text from being made. A copy the
-/// twin cannot see does not; one the user closed by review does.
-fn blocks_same_text(status: &ConstitutionStatus, id: &str, hidden_ids: &HashSet<String>) -> bool {
-    !constitution_context_allowed(status) || !hidden_ids.contains(id)
+/// twin does not use does not (`unused_ids`); one the user closed by review does.
+fn blocks_same_text(status: &ConstitutionStatus, id: &str, unused_ids: &HashSet<String>) -> bool {
+    !constitution_context_allowed(status) || !unused_ids.contains(id)
 }
 
 /// Note inference stores the sentence under one of these prefixes.
@@ -142,7 +146,7 @@ const NOTE_CLAIM_PREFIXES: [&str; 3] = [
     "Interview finding: ",
 ];
 
-fn without_note_prefix(content: &str) -> &str {
+pub(super) fn without_note_prefix(content: &str) -> &str {
     NOTE_CLAIM_PREFIXES
         .iter()
         .find_map(|prefix| content.strip_prefix(prefix))
@@ -181,6 +185,101 @@ pub(super) fn is_ranking(record: &UserRecord) -> bool {
 /// Whether the app wrote this text: records with an equal one then share nothing of the user's.
 fn has_app_text(record: &UserRecord) -> bool {
     is_ranking(record) || is_fixed_sentence(record)
+}
+
+fn change_reasons(validity: &Validity) -> impl Iterator<Item = &str> {
+    let changes = validity.validity_history.iter();
+    changes.filter_map(|change| change.why.as_deref())
+}
+
+/// Whether the app made the record's text from a click: it names a model and quotes a question
+/// or a side.
+pub(super) fn is_from_pick(record: &UserRecord) -> bool {
+    record_quotes_judged_response(record) || debate_id(record).is_some()
+}
+
+/// The debate of a verdict that is a record.
+fn debate_id(record: &UserRecord) -> Option<&str> {
+    record.metadata.get("debate_id").and_then(Value::as_str)
+}
+
+/// The tiles and the debate that a click was about.
+fn judged_ids(record: &UserRecord, traces: &[SessionTrace]) -> Vec<String> {
+    let tile_ids = record.evidence_refs.iter().flat_map(|e| e.tile_id.clone());
+    // The evidence has only the first answer of a ranking or a debate.
+    let ranked = record.metadata.get("ranked_responses");
+    let ranked = ranked.and_then(Value::as_array).into_iter().flatten();
+    let ranked = ranked.filter_map(|answer| answer["tile_id"].as_str());
+    let mut ids = tile_ids
+        .chain(ranked.map(str::to_string))
+        .collect::<Vec<_>>();
+    if let Some(debate_id) = debate_id(record) {
+        ids.push(debate_id.to_string());
+        let events = traces.iter().flat_map(|trace| &trace.events);
+        let started = events
+            .filter(|event| event.event_type == TraceEventType::DebateStarted)
+            .filter(|event| event.payload["debate_id"].as_str() == Some(debate_id));
+        ids.extend(started.flat_map(|event| debate_tile_ids(&event.payload)));
+    }
+    ids
+}
+
+fn is_private_record(record: &UserRecord) -> bool {
+    matches!(
+        record.promotion_state,
+        PromotionState::Private | PromotionState::NoTrain
+    )
+}
+
+/// What the user typed for a decision. Many decisions have the option "No" or the stakes "Money",
+/// so short options and single words do not count.
+pub(super) fn decision_texts(decision: &DecisionEpisode) -> impl Iterator<Item = &str> {
+    let options = [&decision.initial_leaning, &decision.chosen_option];
+    let options = options.into_iter().flatten().chain(&decision.options);
+    [
+        &decision.choice_reason,
+        &decision.stakes,
+        &decision.outcome,
+        &decision.lesson,
+        &decision.missed_something,
+        &decision.correction_note,
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|text| !Words::new(text).is_one_word())
+    .chain([&decision.decision])
+    .chain(options.filter(|option| count_terms(option) >= 3))
+    .map(String::as_str)
+}
+
+/// The reasons that the Decision Mirror buttons in `CanvasContainer.vue` send. The last one is
+/// from versions up to 0.5.0.
+const APP_REASONS: [&str; 4] = [
+    "Decision Mirror reflection marked useful",
+    "Decision Mirror reflection marked Not Me",
+    "Decision Mirror pattern rejected",
+    "Saved from Decision Mirror one-click feedback",
+];
+
+/// What the user typed about a record: its text, the note of a click, and why it changed.
+fn typed_texts(record: &UserRecord) -> impl Iterator<Item = &str> {
+    let text = (!has_app_text(record)).then_some(record.content.as_str());
+    let note = record.metadata.get("rationale").and_then(Value::as_str);
+    let note = note.filter(|note| !APP_REASONS.contains(note));
+    text.into_iter()
+        .chain(note)
+        .chain(change_reasons(&record.validity))
+}
+
+/// Every text saved in a record, such as the prompt of the answer it is about, apart from
+/// sentences the app wrote. The reason of a change is not here: it is left out by itself.
+fn saved_texts(record: &UserRecord) -> Vec<&str> {
+    let saved = record.metadata.iter().filter(|(key, _)| !is_app_field(key));
+    let mut texts = texts_in(saved.map(|(_, value)| value));
+    if !has_app_text(record) {
+        texts.push(&record.content);
+    }
+    texts
 }
 
 /// Adds the records with the same text. An item or gap without links has its own source.
@@ -567,7 +666,7 @@ type TwinContext = (
     Vec<TwinContextRecord>,
     Vec<ConstitutionItem>,
     Vec<ActionGap>,
-    Vec<DecisionEpisode>,
+    Vec<PastCase>,
     Vec<BeliefChange>,
 );
 
@@ -580,17 +679,47 @@ pub(super) struct PrivateIds {
     /// The same without records the app wrote. Its sentences are not the user's, so marking
     /// such a record hides no other statement that only has the same words.
     pub(super) user_texts: HashSet<String>,
+    pub(super) cases: CasePrivacy,
+    /// What the user typed in private statements, without the text the app makes of a click.
+    typed_words: Vec<Words>,
+    /// The statements that hold the words of a private case.
+    case_copies: HashSet<String>,
+    /// The clicks behind the learned cases that hold private words.
+    pub(super) case_event_ids: HashSet<String>,
 }
 
-/// Every item and gap with the records its text is copied from.
-fn linked_records<'a>(
+impl PrivateIds {
+    /// Whether a text holds the words of a private case or of a private statement.
+    pub(super) fn words_are_in(&self, text: &str) -> bool {
+        let text = Words::new(text);
+        let mut private = self.cases.private_words.iter().chain(&self.typed_words);
+        private.any(|words| words.are_in(&text))
+    }
+}
+
+fn cited_decision_ids(gap: &ActionGap) -> impl Iterator<Item = &String> {
+    gap.evidence_refs
+        .iter()
+        .filter(|evidence| evidence.source_type.as_deref() == Some("decision"))
+        .filter_map(|evidence| evidence.source_id.as_ref())
+}
+
+/// Every item and gap with what its text is copied from: records or, for a gap without them,
+/// the decision.
+pub(super) fn linked_ids<'a>(
     items: &'a [ConstitutionItem],
     gaps: &'a [ActionGap],
-) -> impl Iterator<Item = (&'a String, &'a Vec<String>)> {
-    items
+) -> impl Iterator<Item = (&'a String, Vec<&'a String>)> {
+    let items = items
         .iter()
-        .map(|item| (&item.id, &item.linked_record_ids))
-        .chain(gaps.iter().map(|gap| (&gap.id, &gap.linked_record_ids)))
+        .map(|item| (&item.id, item.linked_record_ids.iter().collect()));
+    items.chain(gaps.iter().map(|gap| {
+        let mut ids = gap.linked_record_ids.iter().collect::<Vec<_>>();
+        if ids.is_empty() {
+            ids.extend(cited_decision_ids(gap));
+        }
+        (&gap.id, ids)
+    }))
 }
 
 /// Pass the decision being answered as `exclude_episode_id`: an action gap derived from
@@ -921,6 +1050,7 @@ impl TwinStore {
         let existing_gaps = self.list_action_gaps()?;
         let private = self.private_ids(&existing_items, &existing_gaps)?;
         let hidden_ids = self.hidden_ids(&private, &existing_items, &existing_gaps);
+        let unused_ids = self.unused_ids(&private, &existing_items, &existing_gaps);
         let now = Utc::now();
         let records = self
             .record_cache
@@ -955,7 +1085,7 @@ impl TwinStore {
         };
         let mut item_keys = existing_items
             .iter()
-            .filter(|item| blocks_same_text(&item.status, &item.id, &hidden_ids))
+            .filter(|item| blocks_same_text(&item.status, &item.id, &unused_ids))
             .filter(|item| {
                 !constitution_context_allowed(&item.status) || !item.validity.has_ended(now)
             })
@@ -963,7 +1093,7 @@ impl TwinStore {
             .collect::<HashSet<_>>();
         let mut gap_keys = existing_gaps
             .iter()
-            .filter(|gap| blocks_same_text(&gap.status, &gap.id, &hidden_ids))
+            .filter(|gap| blocks_same_text(&gap.status, &gap.id, &unused_ids))
             .map(|gap| action_gap_key(&gap.stated_value, &gap.revealed_behavior))
             .collect::<HashSet<_>>();
 
@@ -1072,7 +1202,7 @@ impl TwinStore {
             }
         }
 
-        for decision in &decisions {
+        for decision in decisions.iter().filter(|d| !hidden_ids.contains(&d.id)) {
             let Some((stated_value, revealed_behavior)) = decision_gap_claim(decision) else {
                 continue;
             };
@@ -1329,12 +1459,50 @@ impl TwinStore {
         // name only the first one, and a newer record is linked at the next inference.
         let mut texts = HashSet::new();
         let mut user_texts = HashSet::new();
+        // What the user typed in private statements, also as a note or a reason.
+        let mut written_texts = Vec::new();
+        // Texts that the app made from a click, also as the claim of an item. The question or the
+        // side in it can be in many other clicks.
+        let mut pick_texts = HashSet::new();
         let mut ids = damaged_ids.clone();
+        let cases = self.case_privacy()?;
+        ids.extend(cases.ids().cloned());
+        // The logs of the chats with a case or a verdict: both can be about answers that repeat
+        // something private.
+        let has_private = !ids.is_empty()
+            || self.record_cache.values().any(is_private_record)
+            || items
+                .iter()
+                .any(|i| is_private(&i.status, &i.linked_record_ids))
+            || gaps
+                .iter()
+                .any(|g| is_private(&g.status, &g.linked_record_ids));
+        let verdicts = self.record_cache.values();
+        let verdicts = verdicts.filter(|record| debate_id(record).is_some());
+        let verdict_chats = verdicts.flat_map(|record| &record.evidence_refs);
+        let verdict_chats = verdict_chats.map(|evidence| &evidence.session_id);
+        let chats = verdict_chats.chain(cases.session_ids());
+        let chats = chats.filter(|_| has_private).cloned();
+        let chats = chats.collect::<HashSet<_>>();
+        let mut traces = Vec::new();
+        // While a log cannot be read, such as a locked one, the cases and verdicts of its chat
+        // count as private. The other chats go on.
+        let mut unread_chats = HashSet::new();
+        for session_id in chats {
+            match self.session_trace(&session_id) {
+                Ok(trace) => traces.push(trace),
+                Err(error) => {
+                    log::error!("Hiding the cases and verdicts of a chat: {error:#}");
+                    unread_chats.insert(session_id);
+                }
+            }
+        }
+        user_texts.extend(cases.private_texts().map(normalize_key_text));
         for record in self.record_cache.values() {
-            if matches!(
-                record.promotion_state,
-                PromotionState::Private | PromotionState::NoTrain
-            ) {
+            if is_from_pick(record) {
+                pick_texts.insert(record.content.trim());
+            }
+            if is_private_record(record) {
                 ids.insert(record.id.clone());
                 texts.extend(copied_texts(&record.content));
                 if !has_app_text(record) {
@@ -1344,6 +1512,8 @@ impl TwinStore {
         }
         for item in items {
             if is_private(&item.status, &item.linked_record_ids) {
+                written_texts.push(item.claim.as_str());
+                written_texts.extend(change_reasons(&item.validity));
                 user_texts.extend(copied_texts(&item.claim));
                 ids.insert(item.id.clone());
                 ids.extend(item.linked_record_ids.iter().cloned());
@@ -1352,6 +1522,7 @@ impl TwinStore {
         let mut private_gaps = Vec::new();
         for gap in gaps {
             if is_private(&gap.status, &gap.linked_record_ids) {
+                written_texts.extend([gap.stated_value.as_str(), &gap.revealed_behavior]);
                 user_texts.insert(action_gap_key(&gap.stated_value, &gap.revealed_behavior));
                 let stated = without_note_prefix(&gap.stated_value);
                 if stated != gap.stated_value {
@@ -1362,6 +1533,15 @@ impl TwinStore {
                 private_gaps.push(gap);
             }
         }
+        // Also when only the item made from a record is private: the item lacks the typed note, and
+        // what follows a judged answer can repeat it.
+        let records = self.record_cache.values();
+        let private_records = records.filter(|record| ids.contains(&record.id));
+        written_texts.extend(private_records.clone().flat_map(typed_texts));
+        let private_picks = private_records.filter(|record| is_from_pick(record));
+        let judged = private_picks.flat_map(|record| judged_ids(record, &traces));
+        let judged = judged.collect::<Vec<_>>();
+        ids.extend(judged);
         texts.extend(user_texts.iter().cloned());
         if !user_texts.is_empty() {
             // Every ranking with the same order has the same text, and each is its own event.
@@ -1371,19 +1551,45 @@ impl TwinStore {
             let copies = statements.filter(|(_, text)| is_copy_of_any(text, &user_texts));
             ids.extend(copies.map(|(id, _)| id.clone()));
         }
-        let decisions = if private_gaps.is_empty() {
-            Vec::new()
-        } else {
+        let records = self.record_cache.values();
+        let records = records.map(|record| (&record.id, saved_texts(record)));
+        let items_and_gaps = items
+            .iter()
+            .map(|item| (&item.id, vec![item.claim.as_str()]))
+            .chain(gaps.iter().map(|gap| {
+                let texts = vec![gap.stated_value.as_str(), &gap.revealed_behavior];
+                (&gap.id, texts)
+            }));
+        let mut case_copies = records
+            .chain(items_and_gaps)
+            .filter(|(_, texts)| cases.words_are_in_any(texts))
+            .map(|(id, _)| id.clone())
+            .collect::<HashSet<_>>();
+        let unread_verdicts = self.record_cache.values().filter(|record| {
+            let mut evidence_refs = record.evidence_refs.iter();
+            debate_id(record).is_some()
+                && evidence_refs.any(|evidence| unread_chats.contains(&evidence.session_id))
+        });
+        case_copies.extend(unread_verdicts.map(|record| record.id.clone()));
+        case_copies.extend(cases.ids_of_chats(&unread_chats).cloned());
+        ids.extend(case_copies.iter().cloned());
+        let decisions = if has_private {
             self.list_decision_episodes()?
+        } else {
+            Vec::new()
         };
+        let decision_copies = decisions.iter().filter(|decision| {
+            let mut texts = decision_texts(decision);
+            texts.any(|text| cases.words_are_in(text) || is_copy_of_any(text, &user_texts))
+        });
+        ids.extend(decision_copies.map(|decision| decision.id.clone()));
+        let in_case =
+            |decision: &&DecisionEpisode| decision_texts(decision).any(|t| cases.words_are_in(t));
+        let decisions_in_case = decisions.iter().filter(in_case);
+        case_copies.extend(decisions_in_case.map(|decision| decision.id.clone()));
         for gap in private_gaps {
             let gap_key = action_gap_key(&gap.stated_value, &gap.revealed_behavior);
-            let cited_ids = gap
-                .evidence_refs
-                .iter()
-                .filter(|evidence| evidence.source_type.as_deref() == Some("decision"))
-                .filter_map(|evidence| evidence.source_id.clone())
-                .collect::<HashSet<_>>();
+            let cited_ids = cited_decision_ids(gap).cloned().collect::<HashSet<_>>();
             let questions = decisions
                 .iter()
                 .filter(|decision| cited_ids.contains(&decision.id))
@@ -1407,16 +1613,84 @@ impl TwinStore {
             ids.extend(cited_ids);
         }
 
-        let copies = linked_records(items, gaps)
-            .filter(|(_, linked_record_ids)| linked_record_ids.iter().any(|id| ids.contains(id)))
+        let copies = linked_ids(items, gaps)
+            .filter(|(_, linked_ids)| linked_ids.iter().any(|id| ids.contains(*id)))
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
+        // Hidden only through records or decisions that only a private case hides.
+        let linked_case_copies = linked_ids(items, gaps)
+            .filter(|(id, linked_ids)| {
+                let mut hidden = linked_ids.iter().filter(|id| ids.contains(**id));
+                !ids.contains(*id) && hidden.all(|id| case_copies.contains(*id))
+            })
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        case_copies.extend(linked_case_copies);
         ids.extend(copies);
-        Ok(PrivateIds {
+        let typed_texts = written_texts
+            .iter()
+            .filter(|text| !pick_texts.contains(text.trim()));
+        let typed_words = typed_texts.map(|text| Words::new(text)).collect();
+        let case_event_ids = cases.hide_cases(written_texts.into_iter(), &mut ids);
+        let private = PrivateIds {
             ids,
             texts,
             user_texts,
-        })
+            cases,
+            typed_words,
+            case_copies,
+            case_event_ids,
+        };
+        self.hide_followers(private, &traces, items, gaps)
+    }
+
+    /// Adds what may repeat something private without its words: the cases and verdicts about
+    /// answers that follow it, and what was made from these verdicts.
+    fn hide_followers(
+        &self,
+        mut private: PrivateIds,
+        traces: &[SessionTrace],
+        items: &[ConstitutionItem],
+        gaps: &[ActionGap],
+    ) -> Result<PrivateIds> {
+        let events = traces.iter().flat_map(|trace| &trace.events);
+        let private_prompts = events
+            .filter(|event| {
+                let prompt = event.payload["prompt"].as_str();
+                // "What do you think?" is asked in many chats.
+                prompt
+                    .is_some_and(|prompt| private.words_are_in(prompt) && count_terms(prompt) >= 3)
+            })
+            .flat_map(|event| ["tile_id", "debate_id"].map(|key| event.payload[key].as_str()))
+            .flatten()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        private.ids.extend(private_prompts);
+        let sources = prompt_sources(traces, |_| false);
+        loop {
+            private.cases.hide_followers(&mut private.ids);
+            let ids = &private.ids;
+            // When only unknown sources are left, the record stays, and the export replaces its
+            // text.
+            let quotes_private = |record: &&UserRecord| {
+                let sources = debate_id(record).and_then(|id| sources.get(id));
+                sources.is_some_and(|sources| !sources.is_disjoint(ids))
+            };
+            let verdicts = self.record_cache.values().filter(quotes_private);
+            let verdicts = verdicts.map(|record| &record.id).collect::<HashSet<_>>();
+            let copies = linked_ids(items, gaps)
+                .filter(|(_, linked_ids)| linked_ids.iter().any(|id| verdicts.contains(*id)))
+                .map(|(id, _)| id);
+            let added = verdicts.iter().copied().chain(copies);
+            let added = added.filter(|id| !ids.contains(*id)).cloned();
+            let added = added.collect::<Vec<_>>();
+            if added.is_empty() {
+                return Ok(private);
+            }
+            // They count again when the mark is lifted, so nothing makes them a second time.
+            private.case_copies.extend(added.iter().cloned());
+            private.ids.extend(added);
+        }
     }
 
     /// The private ids plus the Rejected records, the items and gaps copied from nothing else,
@@ -1427,21 +1701,37 @@ impl TwinStore {
         items: &[ConstitutionItem],
         gaps: &[ActionGap],
     ) -> HashSet<String> {
-        let mut ids = private.ids.clone();
+        let mut ids = self.rejected_ids(items, gaps);
+        ids.extend(private.ids.iter().cloned());
+        ids
+    }
+
+    /// The hidden ids that a new statement with the same text does not continue. What only a
+    /// private case hides counts again when that mark is lifted, so it gets no second copy.
+    pub(super) fn unused_ids(
+        &self,
+        private: &PrivateIds,
+        items: &[ConstitutionItem],
+        gaps: &[ActionGap],
+    ) -> HashSet<String> {
+        let mut ids = self.rejected_ids(items, gaps);
+        ids.extend(private.ids.difference(&private.case_copies).cloned());
+        ids
+    }
+
+    fn rejected_ids(&self, items: &[ConstitutionItem], gaps: &[ActionGap]) -> HashSet<String> {
         let rejected = self
             .record_cache
             .values()
             .filter(|record| record.promotion_state == PromotionState::Rejected)
             .map(|record| record.id.clone())
             .collect::<HashSet<_>>();
-        ids.extend(
-            linked_records(items, gaps)
-                .filter(|(_, linked_record_ids)| {
-                    !linked_record_ids.is_empty()
-                        && linked_record_ids.iter().all(|id| rejected.contains(id))
-                })
-                .map(|(id, _)| id.clone()),
-        );
+        let mut ids = linked_ids(items, gaps)
+            .filter(|(_, linked_ids)| {
+                !linked_ids.is_empty() && linked_ids.iter().all(|id| rejected.contains(*id))
+            })
+            .map(|(id, _)| id.clone())
+            .collect::<HashSet<_>>();
         ids.extend(rejected);
         let retired_copies = items.iter().filter(|item| self.is_retired_copy(item));
         ids.extend(retired_copies.map(|item| item.id.clone()));
@@ -1453,7 +1743,7 @@ impl TwinStore {
         &mut self,
         record_query: &str,
         query: &str,
-        exclude_episode_id: Option<&str>,
+        target: PromptTarget<'_>,
         max_cases: usize,
     ) -> Result<TwinContext> {
         let items = self.list_constitution_items()?;
@@ -1464,9 +1754,8 @@ impl TwinStore {
         self.hide_what_is_not_current(&items, &gaps, &mut hidden_ids);
         let (approved, candidates) = self.select_context_records(record_query, &hidden_ids);
         let (items, gaps) =
-            select_constitution_context(items, gaps, &hidden_ids, query, exclude_episode_id);
-        let cases =
-            self.select_decision_cases(query, exclude_episode_id, max_cases, &hidden_ids)?;
+            select_constitution_context(items, gaps, &hidden_ids, query, target.episode_id);
+        let cases = self.select_decision_cases(query, target, max_cases, &hidden_ids)?;
         Ok((approved, candidates, items, gaps, cases, changes))
     }
 
@@ -1487,8 +1776,8 @@ impl TwinStore {
                 .filter(|(_, validity)| !validity.is_current(now))
                 .map(|(id, _)| id.clone()),
         );
-        let copies = linked_records(items, gaps)
-            .filter(|(_, ids)| !ids.is_empty() && ids.iter().all(|id| hidden_ids.contains(id)))
+        let copies = linked_ids(items, gaps)
+            .filter(|(_, ids)| !ids.is_empty() && ids.iter().all(|id| hidden_ids.contains(*id)))
             .map(|(id, _)| id.clone())
             .collect::<Vec<_>>();
         hidden_ids.extend(copies);
@@ -1585,11 +1874,12 @@ impl TwinStore {
         let gaps = self.list_action_gaps()?;
         let private = self.private_ids(&items, &gaps)?;
         let hidden_ids = self.hidden_ids(&private, &items, &gaps);
+        let unused_ids = self.unused_ids(&private, &items, &gaps);
         // A line for something that has an end means the user says it is true again. Closing
         // does not undo a review: what is private or rejected still keeps its line out.
         let mut created_keys = items
             .iter()
-            .filter(|item| blocks_same_text(&item.status, &item.id, &hidden_ids))
+            .filter(|item| blocks_same_text(&item.status, &item.id, &unused_ids))
             .filter(|item| !constitution_context_allowed(&item.status) || !item.validity.has_end())
             .map(|item| constitution_key(&item.dimension, &item.claim))
             .collect::<HashSet<_>>();

@@ -21,7 +21,17 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const EXCERPT_MAX_CHARS: usize = 220;
+pub(super) const EXCERPT_MAX_CHARS: usize = 220;
+
+/// Written by `twin_source_ids` in `commands/canvas/streaming.rs`.
+pub(crate) const TWIN_SOURCE_KEYS: [&str; 6] = [
+    "approved_twin_record_ids",
+    "candidate_twin_record_ids",
+    "constitution_item_ids",
+    "action_gap_ids",
+    "decision_case_ids",
+    "belief_change_ids",
+];
 
 /// Outcome of attempting to load a single JSON file within a per-file directory listing.
 pub(super) enum FileLoadOutcome<T> {

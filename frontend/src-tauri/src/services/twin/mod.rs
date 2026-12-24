@@ -9,6 +9,8 @@
 //! - `decisions` -- decision episodes, reflection cards, and sealed twin
 //!   predictions (seal-integrity logic intact, see `attach_prediction`).
 //! - `validity` -- when a statement was true, and what changes of mind teach.
+//! - `cases` -- past choices with a typed reason, and their review.
+//! - `private_text` -- whether a text holds the words of a private one.
 //! - `digest` -- memory digest clustering and review.
 //! - `export` -- the JSONL/manifest export bundle.
 //!
@@ -17,15 +19,17 @@
 //! all of the above (private items defined in a parent module are visible to
 //! descendant modules in Rust -- no `pub(super)` needed for these).
 
+mod cases;
 mod constitution;
 mod decisions;
+mod private_text;
 mod records;
 pub(crate) mod shared;
 mod traces;
 mod validity;
 // The mcp binary (grafyn-mcp) compiles this whole module tree but has no
-// caller for this re-export -- only the desktop app's commands/canvas/context.rs
-// imports `crate::services::twin::parse_twin_prediction`.
+// caller for this re-export -- only sealed_prediction.rs and shadow_predictions.rs in
+// the desktop app's commands/canvas/ import it.
 #[allow(unused_imports)]
 pub use decisions::parse_twin_prediction;
 mod digest;
@@ -47,6 +51,7 @@ pub struct TwinStore {
     traces_path: PathBuf,
     records_path: PathBuf,
     decisions_path: PathBuf,
+    cases_path: PathBuf,
     reflections_path: PathBuf,
     constitution_path: PathBuf,
     action_gaps_path: PathBuf,
@@ -65,6 +70,7 @@ impl TwinStore {
         let traces_path = root_path.join("traces");
         let records_path = root_path.join("records");
         let decisions_path = root_path.join("decisions");
+        let cases_path = root_path.join("cases");
         let reflections_path = root_path.join("reflections");
         let constitution_path = root_path.join("constitution");
         let action_gaps_path = root_path.join("action_gaps");
@@ -75,6 +81,7 @@ impl TwinStore {
         std::fs::create_dir_all(&traces_path).ok();
         std::fs::create_dir_all(&records_path).ok();
         std::fs::create_dir_all(&decisions_path).ok();
+        std::fs::create_dir_all(&cases_path).ok();
         std::fs::create_dir_all(&reflections_path).ok();
         std::fs::create_dir_all(&constitution_path).ok();
         std::fs::create_dir_all(&action_gaps_path).ok();
@@ -85,6 +92,7 @@ impl TwinStore {
             traces_path,
             records_path,
             decisions_path,
+            cases_path,
             reflections_path,
             constitution_path,
             action_gaps_path,

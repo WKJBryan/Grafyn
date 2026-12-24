@@ -32,6 +32,7 @@ export default defineComponent({
   emits: ['update-outcome'],
   setup(props, { emit }) {
     const episodeOptions = props.item.episode.options || []
+    const choiceReason = ref('')
     const outcome = ref('')
     const lesson = ref('')
     const regretScore = ref('')
@@ -43,6 +44,7 @@ export default defineComponent({
       const episode = props.item.episode
       const savedChoice = episode.chosen_option || ''
       const choiceInList = savedChoice && episodeOptions.includes(savedChoice)
+      choiceReason.value = episode.choice_reason || ''
       outcome.value = episode.outcome || ''
       lesson.value = episode.lesson || ''
       regretScore.value = episode.regret_score ?? ''
@@ -56,6 +58,7 @@ export default defineComponent({
     const textOrClear = (text, saved) => text || (saved ? '' : null)
     const ifChanged = (value, saved) => value === saved ? null : value
     const save = () => emit('update-outcome', props.item.episode.id, {
+      choice_reason: textOrClear(choiceReason.value.trim(), props.item.episode.choice_reason),
       outcome: textOrClear(outcome.value.trim(), props.item.episode.outcome),
       lesson: textOrClear(lesson.value.trim(), props.item.episode.lesson),
       regret_score: regretScore.value === ''
@@ -184,6 +187,12 @@ export default defineComponent({
                   onInput: event => { chosenOther.value = event.target.value }
                 }))
               : null,
+            outcomeField('Why?', h('input', {
+              class: 'choice-reason',
+              value: choiceReason.value,
+              placeholder: 'Why you chose it, in your own words',
+              onInput: event => { choiceReason.value = event.target.value }
+            })),
             outcomeField('Outcome', h('input', {
               value: outcome.value,
               placeholder: 'What actually happened',

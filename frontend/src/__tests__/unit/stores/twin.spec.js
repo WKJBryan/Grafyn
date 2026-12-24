@@ -18,6 +18,7 @@ describe('Twin Store', () => {
     vi.spyOn(apiClient.twin, 'listConstitutionItems').mockResolvedValue([
       { id: 'c1', dimension: 'values', status: 'active' }
     ])
+    vi.spyOn(apiClient.twin, 'listLearnedCases').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'listActionGaps').mockResolvedValue([{ id: 'g1', status: 'candidate' }])
     vi.spyOn(apiClient.twin, 'listDecisionEpisodes').mockResolvedValue([
       { episode: { id: 'e1', outcome: null } }
@@ -50,6 +51,7 @@ describe('Twin Store', () => {
     vi.spyOn(apiClient.twin, 'getReview').mockRejectedValue(new Error('boom'))
     vi.spyOn(apiClient.twin, 'listMemoryDigest').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'listConstitutionItems').mockResolvedValue([])
+    vi.spyOn(apiClient.twin, 'listLearnedCases').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'listActionGaps').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'listDecisionEpisodes').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'getConstitutionSetup').mockResolvedValue({})
@@ -64,6 +66,7 @@ describe('Twin Store', () => {
     vi.spyOn(apiClient.twin, 'getReview').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'listMemoryDigest').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'listConstitutionItems').mockResolvedValue([])
+    vi.spyOn(apiClient.twin, 'listLearnedCases').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'listActionGaps').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'listDecisionEpisodes').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'getConstitutionSetup').mockResolvedValue({})
@@ -95,7 +98,7 @@ describe('Twin Store', () => {
   })
 
   it('changeStatement takes over a moved setup line and keeps typed text', async () => {
-    for (const name of ['getReview', 'listMemoryDigest', 'listConstitutionItems', 'listActionGaps', 'listDecisionEpisodes']) {
+    for (const name of ['getReview', 'listMemoryDigest', 'listConstitutionItems', 'listActionGaps', 'listDecisionEpisodes', 'listLearnedCases']) {
       vi.spyOn(apiClient.twin, name).mockResolvedValue([])
     }
     const setup = vi.spyOn(apiClient.twin, 'getConstitutionSetup')
@@ -115,7 +118,7 @@ describe('Twin Store', () => {
 
   it('changeStatement counts as saved when only the setup reload fails', async () => {
     const review = vi.spyOn(apiClient.twin, 'getReview').mockResolvedValue([])
-    for (const name of ['listMemoryDigest', 'listConstitutionItems', 'listActionGaps', 'listDecisionEpisodes']) {
+    for (const name of ['listMemoryDigest', 'listConstitutionItems', 'listActionGaps', 'listDecisionEpisodes', 'listLearnedCases']) {
       vi.spyOn(apiClient.twin, name).mockResolvedValue([])
     }
     const setup = vi.spyOn(apiClient.twin, 'getConstitutionSetup').mockResolvedValue({ values: ['Closed line'] })
@@ -144,6 +147,7 @@ describe('Twin Store', () => {
     vi.spyOn(apiClient.twin, 'getReview').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'listMemoryDigest').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'listConstitutionItems').mockResolvedValue([])
+    vi.spyOn(apiClient.twin, 'listLearnedCases').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'listActionGaps').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'listDecisionEpisodes').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'getConstitutionSetup').mockResolvedValue({})
@@ -162,6 +166,7 @@ describe('Twin Store', () => {
     vi.spyOn(apiClient.twin, 'getReview').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'listMemoryDigest').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'listConstitutionItems').mockResolvedValue([])
+    vi.spyOn(apiClient.twin, 'listLearnedCases').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'listActionGaps').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'listDecisionEpisodes').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'getConstitutionSetup').mockResolvedValue({})
@@ -221,6 +226,7 @@ describe('Twin Store', () => {
     vi.spyOn(apiClient.twin, 'getReview').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'listMemoryDigest').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'listConstitutionItems').mockResolvedValue([])
+    vi.spyOn(apiClient.twin, 'listLearnedCases').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'listActionGaps').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'listDecisionEpisodes').mockResolvedValue([])
     vi.spyOn(apiClient.twin, 'getConstitutionSetup').mockResolvedValue({})

@@ -260,6 +260,15 @@ describe('API Client (Tauri)', () => {
         update: { outcome: 'shipped' }
       })
 
+      await twin.listLearnedCases()
+      expect(mockInvoke).toHaveBeenLastCalledWith('list_learned_cases', {})
+
+      await twin.reviewLearnedCase('case-1', 'endorsed')
+      expect(mockInvoke).toHaveBeenLastCalledWith('review_learned_case', {
+        id: 'case-1',
+        promotionState: 'endorsed'
+      })
+
       await twin.listMemoryDigest()
       expect(mockInvoke).toHaveBeenLastCalledWith('list_memory_digest', {})
 

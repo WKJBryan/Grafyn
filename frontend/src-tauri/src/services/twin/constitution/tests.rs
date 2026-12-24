@@ -106,7 +106,7 @@ fn an_active_copy_of_a_fixed_sentence_stays_only_when_the_user_reviewed_it() {
     assert_eq!(shown.len(), 1);
     assert_eq!(&shown[0].id, kept);
     let (_, _, selected, ..) = store
-        .select_twin_context("lunch", "lunch", None, 0)
+        .select_twin_context("lunch", "lunch", PromptTarget::default(), 0)
         .expect("context should select");
     assert_eq!(selected.len(), 1);
     assert_eq!(&selected[0].id, kept);
@@ -639,7 +639,12 @@ fn items_and_gaps_copied_from_hidden_records_leave_the_context() {
             .run_constitution_inference_with_notes(&[])
             .expect("constitution inference should run");
         let (_, _, items, gaps, ..) = store
-            .select_twin_context("early mornings", "early mornings", None, 0)
+            .select_twin_context(
+                "early mornings",
+                "early mornings",
+                PromptTarget::default(),
+                0,
+            )
             .expect("context should select");
         assert_eq!((items.len(), gaps.len()), (1, 1));
 
@@ -647,7 +652,12 @@ fn items_and_gaps_copied_from_hidden_records_leave_the_context() {
             .set_user_record_promotion(&record.id, state, None)
             .expect("promotion should change");
         let (_, _, items, gaps, ..) = store
-            .select_twin_context("early mornings", "early mornings", None, 0)
+            .select_twin_context(
+                "early mornings",
+                "early mornings",
+                PromptTarget::default(),
+                0,
+            )
             .expect("context should select");
         assert_eq!((items.len(), gaps.len()), (0, 0));
     }
@@ -685,7 +695,12 @@ fn a_private_item_or_gap_hides_its_record_and_siblings_until_taken_back() {
         );
         assert_eq!(stored, (1, 1), "inference must not copy the record again");
         let (approved, _, items, gaps, ..) = store
-            .select_twin_context("early mornings", "early mornings", None, 0)
+            .select_twin_context(
+                "early mornings",
+                "early mornings",
+                PromptTarget::default(),
+                0,
+            )
             .expect("context should select");
         (approved.len(), items.len(), gaps.len())
     };
@@ -743,7 +758,12 @@ fn a_private_item_gap_or_record_hides_every_record_with_its_text() {
         }
         let visible = |store: &mut TwinStore| {
             let (approved, _, items, gaps, ..) = store
-                .select_twin_context("early mornings", "early mornings", None, 0)
+                .select_twin_context(
+                    "early mornings",
+                    "early mornings",
+                    PromptTarget::default(),
+                    0,
+                )
                 .expect("context should select");
             (approved.len(), items.len(), gaps.len())
         };
@@ -834,7 +854,12 @@ fn a_private_ranking_hides_no_other_ranking_with_the_same_order() {
         .expect("constitution inference should run");
     let other_ranking = |store: &mut TwinStore| {
         let (approved, ..) = store
-            .select_twin_context("preference ranking", "preference ranking", None, 0)
+            .select_twin_context(
+                "preference ranking",
+                "preference ranking",
+                PromptTarget::default(),
+                0,
+            )
             .expect("context should select");
         let ids = approved.iter().map(|record| record.id.as_str());
         assert_eq!(ids.collect::<Vec<_>>(), [rankings[1].id.as_str()]);
@@ -887,7 +912,7 @@ fn a_hidden_copy_does_not_keep_the_same_text_from_a_new_source_away() {
                 .run_constitution_inference()
                 .expect("constitution inference should run");
             let (_, _, items, ..) = store
-                .select_twin_context(claim, claim, None, 0)
+                .select_twin_context(claim, claim, PromptTarget::default(), 0)
                 .expect("context should select");
             assert_eq!(items.len(), 1, "from_setup: {from_setup}");
         }
@@ -964,9 +989,13 @@ fn a_decision_does_not_see_its_own_outcome_as_an_action_gap() {
         .run_constitution_inference()
         .expect("constitution inference should run");
 
-    let mut gaps_for = |episode| {
+    let mut gaps_for = |episode_id| {
+        let target = PromptTarget {
+            episode_id,
+            ..Default::default()
+        };
         store
-            .select_twin_context("Oslo or Lisbon", "Oslo or Lisbon", episode, 0)
+            .select_twin_context("Oslo or Lisbon", "Oslo or Lisbon", target, 0)
             .expect("context should select")
             .3
     };

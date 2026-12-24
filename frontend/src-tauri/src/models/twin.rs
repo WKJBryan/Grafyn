@@ -472,6 +472,9 @@ pub struct DecisionEpisode {
     pub selected_response: Option<CanvasResponseRef>,
     #[serde(default)]
     pub chosen_option: Option<String>,
+    /// Why the user chose it, in their own words.
+    #[serde(default)]
+    pub choice_reason: Option<String>,
     #[serde(default)]
     pub confidence: Option<f32>,
     #[serde(default)]
@@ -621,6 +624,8 @@ pub struct DecisionOutcomeUpdate {
     #[serde(default)]
     pub chosen_option: Option<String>,
     #[serde(default)]
+    pub choice_reason: Option<String>,
+    #[serde(default)]
     pub confidence: Option<f32>,
     #[serde(default)]
     pub review_date: Option<String>,
@@ -636,6 +641,117 @@ pub struct DecisionOutcomeUpdate {
     pub primitive_assessment: Option<PrimitiveDecisionAssessment>,
     #[serde(default)]
     pub correction_note: Option<String>,
+}
+
+/// A passage as it was written, never reworded. A model's answer is cut at its end, with "...".
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CaseQuote {
+    pub text: String,
+    /// Who wrote it. `None` is the user.
+    #[serde(default)]
+    pub speaker: Option<String>,
+    /// In a ranking of answers to several questions: the index in `situation` of the one that
+    /// this answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<usize>,
+}
+
+/// What the user clicked. The text of what they picked is a model's, not theirs.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordedPick {
+    DebateSide,
+    MatchesMe,
+    NotMe,
+    Ranking,
+}
+
+/// A click with the reason the user typed, on its way to a `LearnedCase`.
+#[derive(Debug, Clone)]
+pub struct RecordedChoice {
+    pub pick: RecordedPick,
+    pub situation: Vec<CaseQuote>,
+    pub options: Vec<CaseQuote>,
+    pub picked: Vec<CaseQuote>,
+    pub reason: String,
+    pub session_id: String,
+    /// The tiles whose answers the case shows.
+    pub tile_ids: Vec<String>,
+    pub event: TraceEvent,
+    pub local_only: bool,
+}
+
+/// A past choice with the user's own reason. It counts for the twin once the user approves it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LearnedCase {
+    pub id: String,
+    pub state: PromotionState,
+    pub pick: RecordedPick,
+    #[serde(default)]
+    pub situation: Vec<CaseQuote>,
+    #[serde(default)]
+    pub options: Vec<CaseQuote>,
+    /// Best first in a ranking. Empty when no debate side convinced the user.
+    #[serde(default)]
+    pub picked: Vec<CaseQuote>,
+    #[serde(default)]
+    pub reasons: Vec<CaseQuote>,
+    pub decided_at: DateTime<Utc>,
+    pub session_id: String,
+    /// The tiles whose answers the case is about.
+    #[serde(default)]
+    pub tile_ids: Vec<String>,
+    pub event_id: String,
+    /// The chat has answers from Ollama, so this never goes to OpenRouter.
+    pub local_only: bool,
+    pub found_by: String,
+    /// Ids of what the answers can repeat: the twin sources in their prompts, their own tiles
+    /// or debate, and what these follow. `None` when not known.
+    #[serde(default)]
+    pub context_refs: Option<Vec<String>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    /// When the user gave it its present state. `None` while it waits for review.
+    #[serde(default)]
+    pub reviewed_at: Option<DateTime<Utc>>,
+}
+
+/// A learned case as the workspace gets it.
+#[derive(Debug, Clone, Serialize)]
+pub struct ShownCase {
+    #[serde(flatten)]
+    pub case: LearnedCase,
+    /// Privacy keeps it out of prompts and the export.
+    pub is_hidden: bool,
+    /// `None` when the chat was deleted.
+    pub source_title: Option<String>,
+}
+
+/// A past choice for a twin prompt.
+#[derive(Debug, Clone)]
+pub enum PastCase {
+    Decision(Box<DecisionEpisode>),
+    Learned(Box<LearnedCase>),
+}
+
+impl PastCase {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Decision(episode) => &episode.id,
+            Self::Learned(case) => &case.id,
+        }
+    }
+}
+
+/// What a twin prompt is for, and so what it must leave out.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PromptTarget<'a> {
+    /// The decision being answered: what the user chose there gives the answer away.
+    pub episode_id: Option<&'a str>,
+    /// The chat of a decision prompt: its cases can give the answer away too.
+    pub session_id: Option<&'a str>,
+    /// The prompt goes to Ollama. Otherwise cases from local chats stay out.
+    pub runs_locally: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -954,6 +1070,7 @@ pub struct ExportBundle {
     pub candidate_user_records: ExportFileSummary,
     pub rejected_user_records: ExportFileSummary,
     pub belief_changes: ExportFileSummary,
+    pub learned_cases: ExportFileSummary,
     pub decision_mirror_benchmark: ExportFileSummary,
     pub constitution_items: ExportFileSummary,
     pub action_gaps: ExportFileSummary,

@@ -1,5 +1,8 @@
 use super::*;
-use crate::models::twin::{ConstitutionReviewRequest, MemoryDigestAction};
+use crate::models::twin::{
+    ConstitutionReviewRequest, MemoryDigestAction, PastCase, PromotionState, PromptTarget,
+    RecordedChoice, RecordedPick, TraceEventType,
+};
 use crate::services::debate::extract_json_object;
 use std::collections::HashSet;
 use tempfile::tempdir;
@@ -338,7 +341,7 @@ fn decision_cases_rank_relevance_above_correction_notes() {
     let cases = store
         .select_decision_cases(
             "Denver relocation salary decision",
-            None,
+            PromptTarget::default(),
             5,
             &HashSet::new(),
         )
@@ -346,27 +349,30 @@ fn decision_cases_rank_relevance_above_correction_notes() {
     assert_eq!(cases.len(), 2);
     // The strongly relevant case outranks the weakly relevant one even
     // though the weak one carries a correction note.
-    assert_eq!(cases[0].id, "case-relevant");
-    assert_eq!(cases[1].id, "case-correction");
-    assert!(cases.iter().all(|case| case.id != "case-undecided"));
+    assert_eq!(cases[0].id(), "case-relevant");
+    assert_eq!(cases[1].id(), "case-correction");
+    assert!(cases.iter().all(|case| case.id() != "case-undecided"));
 
     let excluded = store
         .select_decision_cases(
             "Denver relocation salary decision",
-            Some("case-relevant"),
+            PromptTarget {
+                episode_id: Some("case-relevant"),
+                ..Default::default()
+            },
             5,
             &HashSet::new(),
         )
         .expect("exclusion should apply");
-    assert!(excluded.iter().all(|case| case.id != "case-relevant"));
+    assert!(excluded.iter().all(|case| case.id() != "case-relevant"));
 
     // Zero overlap: most recent decided cases, capped at two.
     let recent = store
-        .select_decision_cases("zzz qqq xyzzy", None, 5, &HashSet::new())
+        .select_decision_cases("zzz qqq xyzzy", PromptTarget::default(), 5, &HashSet::new())
         .expect("fallback should select");
     assert!(!recent.is_empty());
     assert!(recent.len() <= 2);
-    assert!(recent.iter().all(|case| case.chosen_option.is_some()));
+    assert!(recent.iter().all(|case| case.id() != "case-undecided"));
 }
 
 #[test]
@@ -418,7 +424,7 @@ fn a_private_action_gap_hides_the_decisions_it_quotes() {
             .review_action_gap(&gaps[0].id, request)
             .expect("review should apply");
         let (.., cases, _) = store
-            .select_twin_context("Relocation", "Relocation", None, 5)
+            .select_twin_context("Relocation", "Relocation", PromptTarget::default(), 5)
             .expect("context should select");
         assert_eq!(cases.len(), expected);
     }
@@ -427,12 +433,9 @@ fn a_private_action_gap_hides_the_decisions_it_quotes() {
     let cited_file = temp_dir.path().join(format!("decisions/{cited}.json"));
     std::fs::write(cited_file, "{ not json").expect("file should write");
     let (.., cases, _) = store
-        .select_twin_context("Relocation", "Relocation", None, 5)
+        .select_twin_context("Relocation", "Relocation", PromptTarget::default(), 5)
         .expect("context should select");
-    let ids = cases
-        .iter()
-        .map(|case| case.id.as_str())
-        .collect::<Vec<_>>();
+    let ids = cases.iter().map(|case| case.id()).collect::<Vec<_>>();
     assert_eq!(ids, ["case-other"]);
 }
 
@@ -865,6 +868,7 @@ fn blank_outcome_text_clears_the_saved_field() {
             .update_decision_outcome(
                 "decision-1",
                 DecisionOutcomeUpdate {
+                    choice_reason: text.clone(),
                     outcome: text.clone(),
                     lesson: text.clone(),
                     correction_note: text,
@@ -872,13 +876,18 @@ fn blank_outcome_text_clears_the_saved_field() {
                 },
             )
             .expect("outcome should update");
-        [episode.outcome, episode.lesson, episode.correction_note]
+        [
+            episode.choice_reason,
+            episode.outcome,
+            episode.lesson,
+            episode.correction_note,
+        ]
     };
 
-    let saved = [(); 3].map(|_| Some("noted".to_string()));
+    let saved = [(); 4].map(|_| Some("noted".to_string()));
     assert_eq!(update(Some("noted")), saved);
     assert_eq!(update(None), saved, "a missing field means no change");
-    assert_eq!(update(Some(" ")), [None, None, None]);
+    assert_eq!(update(Some(" ")), [None, None, None, None]);
 }
 
 #[test]
@@ -1320,4 +1329,51 @@ fn attach_prediction_seals_shadows_and_refuses_duplicates_and_late_arrivals() {
     assert_eq!(late.shadow_predictions.len(), 1);
     assert_eq!(late.agreement, Some(true));
     assert_eq!(late.prediction_status.as_deref(), Some("sealed"));
+}
+
+#[test]
+fn decisions_and_learned_cases_share_one_limit() {
+    let temp_dir = tempdir().expect("temp dir should be created");
+    let mut store = TwinStore::new(temp_dir.path().to_path_buf());
+    for index in 0..3 {
+        decided_episode(
+            &mut store,
+            &format!("decision-{index}"),
+            "Sell the van?",
+            "Option A",
+            None,
+        );
+        let event = store
+            .append_trace_event(
+                "chat",
+                TraceEventType::FeedbackRecorded,
+                serde_json::json!({}),
+            )
+            .expect("event should append");
+        let choice = RecordedChoice {
+            pick: RecordedPick::MatchesMe,
+            situation: Vec::new(),
+            options: Vec::new(),
+            picked: Vec::new(),
+            reason: "I sell the van because I never drive.".to_string(),
+            session_id: "chat".to_string(),
+            tile_ids: Vec::new(),
+            event,
+            local_only: false,
+        };
+        let case = store.record_choice(choice).expect("case should save");
+        store
+            .review_case(&case.id, PromotionState::Endorsed)
+            .expect("case should be approved");
+    }
+    let found = |query| {
+        let cases = store
+            .select_decision_cases(query, PromptTarget::default(), 5, &HashSet::new())
+            .expect("cases should select");
+        let learned = |case: &&PastCase| matches!(case, PastCase::Learned(_));
+        (cases.len(), cases.iter().filter(learned).count())
+    };
+    assert_eq!(found("sell van drive").0, 5);
+    // With no word in common, the latest two decisions and no case.
+    assert_eq!(found("zzz qqq xyzzy"), (2, 0));
 }

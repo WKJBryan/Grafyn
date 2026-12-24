@@ -86,6 +86,7 @@ impl TwinStore {
             initial_leaning: create.initial_leaning,
             selected_response: None,
             chosen_option: None,
+            choice_reason: None,
             confidence: None,
             review_date: create.review_date,
             outcome: None,
@@ -247,6 +248,9 @@ impl TwinStore {
         }
         // Blank text clears the field; a missing one means no change.
         let blank_as_none = |text: String| (!text.trim().is_empty()).then_some(text);
+        if let Some(choice_reason) = update.choice_reason {
+            episode.choice_reason = blank_as_none(choice_reason);
+        }
         if let Some(outcome) = update.outcome {
             episode.outcome = blank_as_none(outcome);
         }
@@ -298,6 +302,7 @@ impl TwinStore {
                 "tile_id": episode.tile_id,
                 "selected_response": episode.selected_response,
                 "chosen_option": episode.chosen_option,
+                "choice_reason": episode.choice_reason,
                 "confidence": episode.confidence,
                 "review_date": episode.review_date,
                 "outcome": episode.outcome,
