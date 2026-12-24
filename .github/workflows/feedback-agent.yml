@@ -71,7 +71,7 @@ jobs:
             ppa.launchpadcontent.net:443
             packages.microsoft.com:443
 
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false   # no token left in .git/config for the agent
 
@@ -85,13 +85,13 @@ jobs:
 
       - name: Set up Node.js
         if: steps.collect.outputs.count != '0'
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
           node-version: '20'
           cache: 'npm'
           cache-dependency-path: frontend/package-lock.json
 
-      - uses: dtolnay/rust-toolchain@1.97.0
+      - uses: dtolnay/rust-toolchain@1.120.0
         if: steps.collect.outputs.count != '0'
 
       - uses: Swatinem/rust-cache@v2
@@ -132,7 +132,7 @@ jobs:
 
       - name: Upload agent output
         if: steps.collect.outputs.count != '0'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: agent-out
           path: ${{ runner.temp }}/agent-out
@@ -149,7 +149,7 @@ jobs:
       issues: write
       pull-requests: write
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.repository.default_branch }}
           fetch-depth: 0
@@ -158,7 +158,7 @@ jobs:
           # makes CI run on agent PRs. Branch protection must still block main.
           token: ${{ secrets.FEEDBACK_AGENT_PR_TOKEN || github.token }}
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: agent-out
           path: ${{ runner.temp }}/agent-out
