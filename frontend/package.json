@@ -48,7 +48,7 @@
     "@vitest/ui": "^4.0.16",
     "@vue/test-utils": "^2.4.0",
     "eslint": "^8.55.0",
-    "eslint-plugin-vue": "^9.19.0",
+    "eslint-plugin-vue": "^10.13.0",
     "jsdom": "^29.1.1",
     "prettier": "^3.1.0",
     "sharp": "^0.35.4",
